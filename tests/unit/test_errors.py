@@ -70,3 +70,26 @@ def test_apierror_str_is_het_bericht():
 
 def test_notloggedin_heeft_nederlandse_standaardtekst():
     assert str(NotLoggedIn()) == "Niet ingelogd bij motomo."
+
+
+def test_nestjs_error_veld_is_geen_code():
+    fout = error_from(
+        json_response(
+            404, {"statusCode": 404, "code": "NO_DB_LOGIN", "message": "Geen database-login.", "error": "Not Found"}
+        )
+    )
+    assert fout.code == "NO_DB_LOGIN"
+    assert fout.message == "Geen database-login."
+    assert "error" not in fout.details or fout.details["error"] == "Not Found"
+
+
+def test_nestjs_standaarduitzondering_zonder_code():
+    fout = error_from(json_response(404, {"statusCode": 404, "message": "Cannot GET /x", "error": "Not Found"}))
+    assert fout.code is None
+    assert fout.message == "Cannot GET /x"
+
+
+def test_oauth_fout_blijft_werken():
+    fout = error_from(json_response(400, {"error": "authorization_pending", "error_description": "wacht"}))
+    assert fout.code == "authorization_pending"
+    assert fout.message == "wacht"

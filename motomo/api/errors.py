@@ -68,7 +68,7 @@ def error_from(response: Response) -> ApiError:
 
     - backend: {"statusCode", "code"?, "message"}
     - raster:  {"error": {"code", "message", ...extra velden naar details}}
-    - OAuth:   {"error": "<code>", "error_description"?}
+    - OAuth:   {"error": "<code>", "error_description"?} (zonder statusCode)
     """
     status = response.status
     retry = _retry_after(response.headers)
@@ -81,7 +81,8 @@ def error_from(response: Response) -> ApiError:
         code = fout.get("code")
         bericht = fout.get("message")
         details = {k: v for k, v in fout.items() if k not in ("code", "message")}
-    elif isinstance(fout, str):
+    elif isinstance(fout, str) and "statusCode" not in data:
+        # OAuth; een NestJS-antwoord heeft statusCode en een `error` met de statusnaam ("Not Found"), geen code.
         code = fout
         bericht = data.get("error_description")
         details = {k: v for k, v in data.items() if k not in ("error", "error_description")}
