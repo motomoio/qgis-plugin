@@ -118,15 +118,26 @@ Een CA-bundel in de plugin, als die ooit nodig is, hoort bij de vertrouwde worte
 De volgorde a → b in één proces zegt niets over b: QGIS hergebruikt de verbinding van a (de `connectionInfo()` van
 beide is gelijk, `sslrootcert` valt eruit). Daarom zijn e en f elk in een eigen proces gemeten.
 
+## Proef op de echte omgeving
+
+Gedaan door de eigenaar op 2026-12-16 met QGIS 3.44.8 uit de macOS-installer, tegen een gehoste database van motomo,
+met de plugin zoals op de branch: inloggen en de sessie hervatten werkten; "Zet op in QGIS" gaf 5 geldige lagen met
+`sslmode=verify-full`, zonder `PGSSLROOTCERT` in de omgeving, met `authcfg` in de bron en zonder wachtwoord; de stijl
+tekende; een tweede "Zet op" voegde niets dubbel toe. Op macOS geeft Qt de systeemwortels dus door aan QgsAuthManager
+(de weg uit "TLS" werkt daar).
+
+Wat de proef verder opleverde (opgelost in fix-ronde 1): de lagen kwamen in een dubbele groep (het bronproject heeft
+een hoofdgroep met de projectnaam), één gevulde entiteit had geen laag in het project van motomo zonder dat de plugin
+dat zei, en zonder gekozen project waren de knoppen grijs zonder uitleg.
+
 ## Open
 
-- **Windows en macOS** (installer): niet te meten in Docker. Te proberen door de eigenaar op zijn eigen machine,
-  zonder `PGSSLROOTCERT` in de omgeving: geeft "Zet op in QGIS" geldige lagen tegen de gehoste database? Dat hangt af
-  van of Qt daar de systeemwortels aan QgsAuthManager doorgeeft (Instellingen → Opties → Authenticatie →
-  Certificaatbeheer → Authorities moet de systeemwortels tonen). Lukt het niet: de uitweg is een CA-bundel in de
-  plugin, via `ensure_tls_roots` (zie hierboven), niet `PGSSLROOTCERT`.
+- **QGIS 4.x op macOS** en **QGIS op Windows** (installer): niet gemeten. Te proberen zonder `PGSSLROOTCERT` in de
+  omgeving: geeft "Zet op in QGIS" geldige lagen? Dat hangt af van of Qt daar de systeemwortels aan QgsAuthManager
+  doorgeeft (Instellingen → Opties → Authenticatie → Certificaatbeheer → Authorities moet de systeemwortels tonen).
+  Lukt het niet: de uitweg is een CA-bundel in de plugin, via `ensure_tls_roots` (zie hierboven), niet
+  `PGSSLROOTCERT`.
 - De versie van de gebundelde libpq op Windows en macOS.
-- De proef op de echte omgeving (Step 7): wacht op toestemming van de eigenaar.
 
 ## Niet gemeten
 
