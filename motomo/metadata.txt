@@ -1,6 +1,7 @@
 [general]
 name=motomo
 qgisMinimumVersion=3.44
+qgisMaximumVersion=4.99
 description=Het Register van motomo in QGIS
 version=0.1.0
 author=Motomo BV
