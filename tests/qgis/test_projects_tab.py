@@ -175,11 +175,12 @@ def test_de_knoppen_van_een_uitgelogd_tabblad_loggen_in_en_vragen_toegang_aan():
 # -- laden en tonen --------------------------------------------------------------------------------------
 
 
-def test_het_tabblad_laadt_op_een_werkthread_en_pas_als_het_getoond_wordt():
+def test_het_tabblad_laadt_bij_inloggen_op_een_werkthread_ook_zonder_getoond_te_worden():
     o = Opzet()
-    QCoreApplication.processEvents()
-    assert o.routes.calls == []
+    pomp(lambda: not o.tab.bezig and o.tab.boom.topLevelItemCount() > 0)
+    assert not o.tab.isVisible()
     o.laad()
+    assert len(o.routes.calls) == 3  # tonen laadt niet nog eens
     assert o.routes.calls[:3] == [f"{BASIS}/projects", f"{BASIS}/entities", f"{BASIS}/delivery"]
     assert o.routes.threads and all(t is not threading.main_thread() for t in o.routes.threads)
 
@@ -527,9 +528,22 @@ class FakeSession:
         self.huidig = None
 
 
-def dock_opzet(iface, routes=None):
+class HervattendeSessie(FakeSession):
+    """Een bewaarde sessie die bij het opstarten stil wordt hervat, zoals OAuthSession dat doet."""
+
+    def has_stored_session(self):
+        return True
+
+    def refresh(self):
+        self.huidig = Session("t", time.time() + 3600, "Gemeente Utrecht", "Mila")
+        if self.on_session_changed is not None:
+            self.on_session_changed()
+        return True
+
+
+def dock_opzet(iface, routes=None, sessie=None):
     routes = routes or Routes()
-    sessie = FakeSession()
+    sessie = sessie or FakeSession()
     dock = MotomoDock(sessie, ApiClient(routes, FakeTokens("t")), lambda tekst: None, parent=iface.mainWindow())
     iface.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
     return dock, sessie, routes
@@ -572,3 +586,36 @@ def test_het_sluiten_van_het_dock_annuleert_de_taken_van_beide_tabbladen(iface):
     assert dock.projecten._volgnummer == nummers[1] + 1
     dock.shutdown()
     assert dock.register._beheer.gesloten and dock.projecten._beheer.gesloten
+
+
+def _register_met_twee_records(dock):
+    from motomo.api.records import Record
+
+    dock.register._toevoegen(Record("pand", "Pand", "", (), None, None, (), None))
+    dock.register._toevoegen(Record("kerk", "Kerk", "", (), None, None, (), None))
+    return lambda i: dock.register.lijst.itemWidget(dock.register.lijst.item(i))
+
+
+def test_inloggen_vanaf_het_register_zet_het_label_zonder_mijn_projecten_te_openen(iface):
+    dock, sessie, routes = dock_opzet(iface)
+    rij = _register_met_twee_records(dock)
+    iface.mainWindow().show()
+    assert dock.tabs.currentWidget() is dock.register  # het Register blijft het actieve tabblad
+    sessie.huidig = Session("t", time.time() + 3600, "Gemeente Utrecht", "Mila")
+    dock.login.sessie_gewijzigd.emit()
+    pomp(lambda: not rij(0).in_catalogus.isHidden())
+    assert rij(1).in_catalogus.isHidden()
+    assert dock.tabs.currentWidget() is dock.register
+    dock.shutdown()
+    iface.mainWindow().hide()
+
+
+def test_een_stil_hervatte_sessie_zet_het_label_zonder_mijn_projecten_te_openen(iface):
+    iface.mainWindow().show()
+    dock, sessie, routes = dock_opzet(iface, sessie=HervattendeSessie())
+    rij = _register_met_twee_records(dock)
+    pomp(lambda: not rij(0).in_catalogus.isHidden())
+    assert rij(1).in_catalogus.isHidden()
+    assert dock.tabs.currentWidget() is dock.register
+    dock.shutdown()
+    iface.mainWindow().hide()

@@ -194,10 +194,9 @@ class ProjectsTab(QWidget):
             return
         self._was_ingelogd = ingelogd
         if ingelogd:
-            self._geladen = False
-            if self.isVisible():
-                self._geladen = True
-                self.vernieuwen()
+            # Altijd laden, ook onzichtbaar: het Register heeft de ids voor "in je catalogus" nodig.
+            self._geladen = True
+            self.vernieuwen()
         else:
             self.annuleer()
             self._geladen = False
