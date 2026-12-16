@@ -167,3 +167,25 @@ def test_antwoord_zonder_featurelijst_is_een_onverwacht_antwoord():
     with pytest.raises(ApiError) as fout:
         search(c, "entiteiten")
     assert "onverwacht" in fout.value.message
+
+
+@pytest.mark.parametrize(
+    ("href", "verwacht"),
+    [
+        ("https://motomo.nl/data/x", "https://motomo.nl/data/x"),
+        ("http://motomo.nl/data/x", None),
+        ("javascript:alert(1)", None),
+        ("file:///etc/passwd", None),
+        ("http://localhost:3000/data/x", "http://localhost:3000/data/x"),
+    ],
+)
+def test_alleen_een_https_link_naar_de_website_wordt_getoond(href, verwacht):
+    kaal = {
+        "id": "x",
+        "type": "Feature",
+        "geometry": None,
+        "properties": {},
+        "links": [{"rel": "alternate", "type": "text/html", "href": href}],
+    }
+    c, _ = client(antwoord([kaal], matched=1))
+    assert search(c, "entiteiten").items[0].web_url == verwacht
