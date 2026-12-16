@@ -24,6 +24,7 @@ from qgis.PyQt.QtCore import Qt
 from qgis.PyQt.QtGui import QBrush, QColor
 from qgis.PyQt.QtWidgets import (
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QPushButton,
     QTreeWidget,
@@ -51,6 +52,7 @@ ONVERWACHT_GEBIED = "Het gebied tonen is mislukt."
 GEEN_GEBIED_TIP = "Dit project heeft geen gebied"
 GEEN_GEBIED_MELDING = "Dit project heeft geen gebied om te tonen."
 KIES_EERST = "Kies eerst een project."
+KIES_REGEL = "Kies een project."
 WERKGEBIED = "werkgebied"
 
 LEVERING = {
@@ -115,10 +117,20 @@ def zet_op_foutmelding(fout: BaseException) -> str:
     return ZET_OP_MISLUKT
 
 
-def lagen_toegevoegd(n: int) -> str:
+def lagen_toegevoegd(n: int, weggehaald: bool = False) -> str:
+    """`weggehaald`: er ontbreken lagen die de gebruiker eerder weghaalde (daar is de knop om ze terug te zetten)."""
     if n == 0:
-        return "Geen lagen toegevoegd; ze staan er al."
+        return "Geen lagen toegevoegd." if weggehaald else "Geen lagen toegevoegd; ze staan er al."
     return "1 laag toegevoegd" if n == 1 else f"{n} lagen toegevoegd"
+
+
+def zonder_laag_tekst(titels: list[str]) -> str:
+    """ "Nog geen laag voor: A, B, C en 2 andere." of leeg."""
+    if not titels:
+        return ""
+    if len(titels) > 3:
+        return f"Nog geen laag voor: {', '.join(titels[:3])} en {len(titels) - 3} andere."
+    return f"Nog geen laag voor: {', '.join(titels)}."
 
 
 def terugzetten_tekst(m: int) -> str:
@@ -170,6 +182,7 @@ class ProjectsTab(QWidget):
         self._entiteiten: tuple[Entity, ...] = ()
         self._nieuw: dict[str, int] = {}  # per opgezet project: het aantal nieuwe lagen in het .qgz
         self._opnieuw: dict[str, tuple[str, ...]] = {}  # per project: weggehaalde lagen uit de laatste Zet op
+        self._regel: dict[str, str] = {}  # per project: de uitkomst van de laatste actie of een stille weigering
         self._controle_nummer = 0
         self.bezig = False
         self.gebied_bezig = False
@@ -188,6 +201,10 @@ class ProjectsTab(QWidget):
         self.boom.setHeaderLabels(["Project", "Stand"])
         self.boom.setSelectionMode(QTreeWidget.SelectionMode.SingleSelection)
         self.boom.setRootIsDecorated(True)
+        kop = self.boom.header()
+        kop.setStretchLastSection(False)
+        kop.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        kop.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         self.vernieuwen_knop = QPushButton("Vernieuwen", self)
         self.toon_gebied = QPushButton("Toon gebied", self)
         self.gebied_aanpassen = QPushButton("Gebied aanpassen op motomo.nl", self)
@@ -195,6 +212,9 @@ class ProjectsTab(QWidget):
         self.nieuw = QLabel(self)
         self.toevoegen = QPushButton(TOEVOEGEN, self)
         self.terugzetten = QPushButton(self)
+        self.kies_regel = QLabel(KIES_REGEL, self)
+        self.regel = QLabel(self)
+        self.regel.setWordWrap(True)
 
         uit = QHBoxLayout()
         uit.setContentsMargins(0, 0, 0, 0)
@@ -225,8 +245,10 @@ class ProjectsTab(QWidget):
         kolom.addWidget(self.levering)
         kolom.addWidget(self.status)
         kolom.addWidget(self.boom, 1)
+        kolom.addWidget(self.kies_regel)
         kolom.addWidget(self._knoppen)
         kolom.addWidget(self._opzetten)
+        kolom.addWidget(self.regel)
 
         self.inloggen.clicked.connect(lambda: inloggen())
         self.toegang.clicked.connect(lambda: self._open_url(config.REQUEST_MAILTO))
@@ -237,6 +259,7 @@ class ProjectsTab(QWidget):
         self.toevoegen.clicked.connect(lambda: self._zet_op())
         self.terugzetten.clicked.connect(self._terugzetten)
         self.boom.itemSelectionChanged.connect(self._knoppen_bijwerken)
+        self.boom.currentItemChanged.connect(lambda *_: self._knoppen_bijwerken())
         self.destroyed.connect(self._beheer.sluit)
         self._weergave_bijwerken()
         self._knoppen_bijwerken()
@@ -273,7 +296,8 @@ class ProjectsTab(QWidget):
         self._volgnummer += 1
         volgnummer = self._volgnummer
         self.bezig = True
-        self.status.setText(BEZIG)
+        self._zet_status(BEZIG)
+        self._regel = {}
         self.vernieuwen_knop.setEnabled(False)
         client = self._client
 
@@ -297,7 +321,7 @@ class ProjectsTab(QWidget):
         self._controle_nummer += 1
         if not self._projecten:
             self._geladen = False
-        self.status.setText("")
+        self._zet_status("")
         self.vernieuwen_knop.setEnabled(True)
         self._knoppen_bijwerken()
 
@@ -311,7 +335,7 @@ class ProjectsTab(QWidget):
             return
         self.bezig = False
         self.vernieuwen_knop.setEnabled(True)
-        self.status.setText("")
+        self._zet_status("")
         if fout is not None:
             self._melding(foutmelding(fout))
             return
@@ -328,9 +352,15 @@ class ProjectsTab(QWidget):
         ingelogd = self._ingelogd()
         for widget in (self.uitleg, self._uit):
             widget.setVisible(not ingelogd)
-        for widget in (self.status, self.boom, self._knoppen, self._opzetten):
+        for widget in (self.boom, self._knoppen, self._opzetten):
             widget.setVisible(ingelogd)
+        # Een leeg label neemt geen ruimte in.
+        self.status.setVisible(ingelogd and bool(self.status.text()))
         self.levering.setVisible(ingelogd and bool(self.levering.text()))
+
+    def _zet_status(self, tekst: str) -> None:
+        self.status.setText(tekst)
+        self.status.setVisible(self._ingelogd() and bool(tekst))
 
     def _wissen(self) -> None:
         self.boom.clear()
@@ -338,17 +368,18 @@ class ProjectsTab(QWidget):
         self._entiteiten = ()
         self._nieuw = {}
         self._opnieuw = {}
+        self._regel = {}
         self.levering.setText("")
-        self.status.setText("")
+        self._zet_status("")
 
     def _weergeven(self, projecten: Iterable[Project], entiteiten: Iterable[Entity], levering: Delivery) -> None:
         entiteiten = tuple(entiteiten)
         per_naam = {e.entity: e for e in entiteiten}
         gekozen = self._gekozen_id()
-        nieuw, opnieuw = self._nieuw, self._opnieuw
+        nieuw, opnieuw, regel = self._nieuw, self._opnieuw, self._regel
         self._wissen()
         self._entiteiten = entiteiten
-        self._nieuw, self._opnieuw = nieuw, opnieuw
+        self._nieuw, self._opnieuw, self._regel = nieuw, opnieuw, regel
         self.levering.setText(levering_tekst(levering))
         for project in projecten:
             self._projecten[project.id] = project
@@ -361,7 +392,10 @@ class ProjectsTab(QWidget):
             item.setExpanded(True)
             if project.id == gekozen:
                 self.boom.setCurrentItem(item)
-        self.status.setText("" if self._projecten else GEEN_PROJECTEN)
+        if self.boom.currentItem() is None and self.boom.topLevelItemCount() > 0:
+            # De knoppen werken op het gekozen project: zonder keuze het eerste.
+            self.boom.setCurrentItem(self.boom.topLevelItem(0))
+        self._zet_status("" if self._projecten else GEEN_PROJECTEN)
         self._weergave_bijwerken()
         self._knoppen_bijwerken()
 
@@ -410,6 +444,11 @@ class ProjectsTab(QWidget):
         self.terugzetten.setText(terugzetten_tekst(len(opnieuw)) if opnieuw else "")
         self.terugzetten.setVisible(bool(opnieuw))
         self.terugzetten.setEnabled(not self.zet_op_bezig)
+        ingelogd = self._ingelogd()
+        self.kies_regel.setVisible(ingelogd and project is None and bool(self._projecten))
+        regel = self._regel.get(project.id, "") if project else ""
+        self.regel.setText(regel)
+        self.regel.setVisible(ingelogd and bool(regel))
         if project is None:
             self.toon_gebied.setEnabled(False)
             self.toon_gebied.setToolTip(KIES_EERST)
@@ -448,6 +487,7 @@ class ProjectsTab(QWidget):
         if project is None or self.zet_op_bezig or not self._ingelogd():
             return
         self.zet_op_bezig = True
+        self._regel.pop(project.id, None)
         self._knoppen_bijwerken()
         client = self._client
 
@@ -463,9 +503,9 @@ class ProjectsTab(QWidget):
             self.zet_op_bezig = False
             try:
                 if fout is not None:
-                    self._melding(zet_op_foutmelding(fout))
+                    self._actie_mislukt(project, zet_op_foutmelding(fout))
                 elif isinstance(resultaat, Delivery):
-                    self._melding(levering_tekst(resultaat) or LEVERING_ONBEKEND)
+                    self._actie_mislukt(project, levering_tekst(resultaat) or LEVERING_ONBEKEND)
                 elif resultaat is not None:
                     database_id, login, qgz = resultaat
                     self._opzetten_in_project(project, database_id, login, qgz, only)
@@ -484,12 +524,28 @@ class ProjectsTab(QWidget):
         except Exception as fout:  # noqa: BLE001 - elke fout wordt een melding, nooit een traceback in QGIS
             if not isinstance(fout, (layers.ProjectFileError, layers.AuthStoreError)):
                 QgsMessageLog.logMessage(f"Zet op in QGIS: {type(fout).__name__}", "motomo", Qgis.MessageLevel.Warning)
-            self._melding(zet_op_foutmelding(fout))
+            self._actie_mislukt(project, zet_op_foutmelding(fout))
             return
         self._opnieuw[project.id] = uitkomst.offered_again
         self._nieuw.pop(project.id, None)
         self._standen_bijwerken()
-        self._succes(lagen_toegevoegd(len(uitkomst.added)))
+        tekst = lagen_toegevoegd(len(uitkomst.added), bool(uitkomst.offered_again))
+        zonder = zonder_laag_tekst(self._zonder_laag(project, qgz))
+        if zonder:
+            tekst = f"{tekst}. {zonder}" if not tekst.endswith(".") else f"{tekst} {zonder}"
+        self._regel[project.id] = tekst
+        self._succes(tekst)
+
+    def _actie_mislukt(self, project: Project, tekst: str) -> None:
+        """Een actie van de gebruiker: de uitleg in de berichtenbalk én als regel bij het project."""
+        self._regel[project.id] = tekst
+        self._melding(tekst)
+
+    def _zonder_laag(self, project: Project, qgz: bytes) -> list[str]:
+        """De titels van de entiteiten van het project waarvoor het .qgz geen laag heeft (op tabelnaam)."""
+        per_naam = {e.entity: e for e in self._entiteiten}
+        van_project = [per_naam[n] for n in project.entities if n in per_naam]
+        return [e.title or e.entity for e in layers.entities_without_layer(layers.read_layers(qgz), van_project)]
 
     def project_geopend(self) -> None:
         """Aanroepen als de gebruiker een QGIS-project opent: kijk of er voor een opgezet project nieuwe lagen zijn."""
@@ -526,17 +582,18 @@ class ProjectsTab(QWidget):
             if nummer != self._controle_nummer:
                 return
             self.controle_bezig = False
+            # Stil controleren: een weigering komt als regel bij het project, niet in de berichtenbalk.
             if fout is not None:
-                self._melding(zet_op_foutmelding(fout))
-                return
+                for pid in ids:
+                    self._regel[pid] = zet_op_foutmelding(fout)
             for pid, qgz, fout_project in resultaat or ():
                 if fout_project is not None:
-                    self._melding(zet_op_foutmelding(fout_project))
+                    self._regel[pid] = zet_op_foutmelding(fout_project)
                     continue
                 try:
                     ontbrekend = layers.missing_layers(qgz, QgsProject.instance(), pid)
                 except layers.ProjectFileError as kapot:
-                    self._melding(str(kapot))
+                    self._regel[pid] = str(kapot)
                     continue
                 weg = set(layers.removed_keys(QgsProject.instance(), pid))
                 self._nieuw[pid] = len([s for s in ontbrekend if s.key not in weg])

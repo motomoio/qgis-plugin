@@ -9,7 +9,7 @@ from fakes import json_response
 from qgis.core import QgsApplication, QgsProject
 from qgis.PyQt.QtCore import QCoreApplication
 from test_layers import met_extra_laag
-from test_projects_tab import BASIS, ENTITEITEN, PID, Opzet, Routes, pomp
+from test_projects_tab import BASIS, ENTITEITEN, PID, Opzet, Routes, pomp, project
 
 from motomo import config
 from motomo.api.transport import Response
@@ -29,6 +29,9 @@ LOGIN = {
 DB_URL = f"{config.API_URL}/databases/db1/credentials?role=mijn"
 
 
+ENTITEITEN_MET_LAAG = [{**e, "table": "pand_actueel"} if e["entity"] == "pand" else e for e in ENTITEITEN]
+
+
 def qgz_antwoord(qgz=ZONDER_WHEN):
     return Response(200, {"content-type": "application/zip"}, qgz)
 
@@ -37,6 +40,8 @@ class ZetOpRoutes(Routes):
     """De catalogusroutes plus het QGIS-project en de databaselogin."""
 
     def __init__(self, qgz=None, login=None, **antwoorden):
+        # Pand met de tabel uit het project van motomo, zodat elke entiteit met een tabel een laag heeft.
+        antwoorden.setdefault("entities", json_response(200, ENTITEITEN_MET_LAAG))
         super().__init__(**antwoorden)
         self.antwoorden.setdefault(f"/projects/{PID}/qgis", qgz or qgz_antwoord())
         self.login = login or json_response(200, LOGIN)
@@ -114,8 +119,7 @@ def test_zet_op_haalt_netwerk_op_een_werkthread_en_wijzigt_het_project_op_de_hoo
 
 
 def test_de_lagen_krijgen_de_entiteit_uit_de_catalogus():
-    entiteiten = [{**e, "table": "pand_actueel"} if e["entity"] == "pand" else e for e in ENTITEITEN]
-    o = ZetOpOpzet(ZetOpRoutes(entities=json_response(200, entiteiten)))
+    o = ZetOpOpzet()
     o.laad()
     zet_op(o)
     pand = [la for la in motomo_lagen() if la.customProperty(layers.KEY_PROPERTY) == "pand_actueel|geometrie|"]
@@ -233,7 +237,7 @@ def test_eerder_verwijderde_lagen_krijgen_een_knop_om_ze_terug_te_zetten():
             project.removeMapLayer(laag.id())
     assert o.tab.terugzetten.isHidden()
     zet_op(o, 2)
-    assert o.succes[-1] == "Geen lagen toegevoegd; ze staan er al."
+    assert o.succes[-1] == "Geen lagen toegevoegd."
     assert not o.tab.terugzetten.isHidden()
     assert o.tab.terugzetten.text() == "2 eerder verwijderde lagen terugzetten"
     o.tab.terugzetten.click()
@@ -313,12 +317,159 @@ def test_een_verwijderde_laag_telt_niet_als_nieuw():
     assert o.projecten()[0].text(1) == "werkgebied"
 
 
-def test_een_fout_bij_het_bijhouden_is_een_melding():
+def test_een_weigering_bij_het_stille_controleren_is_een_regel_bij_het_project_en_geen_melding():
     routes = ZetOpRoutes()
     o = ZetOpOpzet(routes)
     o.laad()
     zet_op(o)
     routes.antwoorden[f"/projects/{PID}/qgis"] = weigering("DB_UNAVAILABLE", 503)
+    n = len(routes.calls)
     o.tab.vernieuwen()
-    pomp(lambda: o.meldingen)
-    assert o.meldingen == ["De database is nu niet bereikbaar. Probeer het straks opnieuw."]
+    pomp(lambda: f"{BASIS}/projects/{PID}/qgis" in routes.calls[n:] and not o.tab.controle_bezig)
+    QCoreApplication.processEvents()
+    assert o.meldingen == []
+    o.kies(0)
+    assert not o.tab.regel.isHidden()
+    assert o.tab.regel.text() == "De database is nu niet bereikbaar. Probeer het straks opnieuw."
+    o.kies(1)
+    assert o.tab.regel.isHidden()
+
+
+# -- uitkomst en entiteiten zonder laag ------------------------------------------------------------------
+
+
+def entiteit(naam, titel, tabel):
+    return {
+        "entity": naam,
+        "known": True,
+        "refresh": "auto",
+        "title": titel,
+        "table": tabel,
+        "aspects": [],
+        "projectIds": [PID],
+    }
+
+
+def test_de_melding_noemt_de_entiteiten_zonder_laag_op_tabelnaam():
+    entiteiten = ENTITEITEN_MET_LAAG + [entiteit("fauna", "Faunavoorzieningen", "faunavoorziening")]
+    projecten = [project(entiteiten=("pand", "perceel", "fauna"), werkgebied=True)]
+    o = ZetOpOpzet(ZetOpRoutes(entities=json_response(200, entiteiten), projects=json_response(200, projecten)))
+    o.laad()
+    zet_op(o)
+    assert o.succes == ["9 lagen toegevoegd. Nog geen laag voor: Faunavoorzieningen."]
+
+
+def test_meer_dan_drie_entiteiten_zonder_laag_worden_ingekort():
+    extra = [entiteit(f"e{i}", f"Entiteit {i}", f"tabel_{i}") for i in range(1, 6)]
+    projecten = [project(entiteiten=("pand",) + tuple(e["entity"] for e in extra))]
+    o = ZetOpOpzet(
+        ZetOpRoutes(entities=json_response(200, ENTITEITEN_MET_LAAG + extra), projects=json_response(200, projecten))
+    )
+    o.laad()
+    zet_op(o)
+    assert o.succes == ["9 lagen toegevoegd. Nog geen laag voor: Entiteit 1, Entiteit 2, Entiteit 3 en 2 andere."]
+
+
+def test_de_uitkomst_staat_ook_als_regel_bij_het_project_tot_vernieuwen():
+    o = ZetOpOpzet()
+    o.laad()
+    zet_op(o)
+    o.kies(0)
+    assert not o.tab.regel.isHidden() and o.tab.regel.text() == "9 lagen toegevoegd"
+    o.kies(1)
+    assert o.tab.regel.isHidden()
+    o.kies(0)
+    o.tab.vernieuwen()
+    pomp(lambda: not o.tab.bezig and not o.tab.controle_bezig)
+    QCoreApplication.processEvents()
+    assert o.tab.regel.isHidden()
+
+
+def test_een_weigering_bij_zet_op_staat_in_de_balk_en_als_regel():
+    o = ZetOpOpzet(ZetOpRoutes(qgz=weigering("NO_QGIS_PROJECT")))
+    o.laad()
+    zet_op(o)
+    assert o.meldingen == ["Het QGIS-project verschijnt zodra de eerste data is ontvangen."]
+    assert o.tab.regel.text() == o.meldingen[0] and not o.tab.regel.isHidden()
+
+
+def test_een_nieuwe_actie_wist_de_vorige_uitkomst():
+    poort = threading.Event()
+    routes = ZetOpRoutes()
+    o = ZetOpOpzet(routes)
+    o.laad()
+    zet_op(o)
+
+    def traag():
+        poort.wait(5)
+        return qgz_antwoord()
+
+    routes.antwoorden[f"/projects/{PID}/qgis"] = traag
+    o.tab.zet_op.click()
+    pomp(lambda: o.tab.zet_op_bezig)
+    assert o.tab.regel.isHidden()
+    poort.set()
+    pomp(lambda: not o.tab.zet_op_bezig and len(o.succes) == 2)
+
+
+# -- kiezen ----------------------------------------------------------------------------------------------
+
+
+def test_na_het_laden_is_het_eerste_project_gekozen():
+    o = ZetOpOpzet()
+    o.laad()
+    assert o.tab.boom.currentItem() is o.projecten()[0]
+    assert o.tab.zet_op.isEnabled()
+    assert o.tab.kies_regel.isHidden()
+
+
+def test_vernieuwen_houdt_de_keuze_op_project_id():
+    o = ZetOpOpzet()
+    o.laad()
+    o.kies(1)
+    o.tab.vernieuwen()
+    pomp(lambda: not o.tab.bezig)
+    assert o.tab.boom.currentItem() is o.projecten()[1]
+
+
+def test_een_entiteit_kiezen_maakt_zet_op_bruikbaar():
+    o = ZetOpOpzet()
+    o.laad()
+    o.tab.boom.clearSelection()
+    o.tab.boom.setCurrentItem(o.projecten()[0].child(0))
+    assert o.tab.zet_op.isEnabled() and o.tab.kies_regel.isHidden()
+
+
+def test_zonder_keuze_staat_er_kies_een_project():
+    o = ZetOpOpzet()
+    o.laad()
+    o.tab.boom.clearSelection()
+    o.tab.boom.setCurrentItem(None)
+    assert not o.tab.kies_regel.isHidden()
+    assert o.tab.kies_regel.text() == "Kies een project."
+    o.kies(0)
+    assert o.tab.kies_regel.isHidden()
+
+
+# -- weergave --------------------------------------------------------------------------------------------
+
+
+def test_de_projectkolom_rekt_mee_en_de_standkolom_past_zich_aan():
+    from qgis.PyQt.QtWidgets import QHeaderView
+
+    o = ZetOpOpzet()
+    kop = o.tab.boom.header()
+    assert kop.sectionResizeMode(0) == QHeaderView.ResizeMode.Stretch
+    assert kop.sectionResizeMode(1) == QHeaderView.ResizeMode.ResizeToContents
+    assert not kop.stretchLastSection()
+
+
+def test_lege_labels_boven_de_boom_nemen_geen_ruimte():
+    o = ZetOpOpzet()
+    o.laad()
+    assert o.tab.status.text() == "" and o.tab.status.isHidden()
+    assert o.tab.levering.isHidden()
+    o.tab.vernieuwen()
+    assert not o.tab.status.isHidden()  # "Bezig met laden…"
+    pomp(lambda: not o.tab.bezig)
+    assert o.tab.status.isHidden()
