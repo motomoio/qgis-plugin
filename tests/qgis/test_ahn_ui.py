@@ -299,3 +299,26 @@ def test_unload_breekt_een_lopende_uitsnede_af(tmp_path):
     pomp(lambda: not o.tab._beheer.taken, 10)
     assert len(routes.raster_calls) == 1
     assert list(tmp_path.iterdir()) == [] and QgsProject.instance().mapLayers() == {}
+
+
+@pytest.mark.parametrize(
+    "gebied, stap, advies",
+    [
+        ("project", 0.5, "Kies een grotere stap of het kaartbeeld."),
+        ("kaartbeeld", 0.5, "Kies een grotere stap of zoom verder in."),
+        ("kaartbeeld", 1.0, "Kies een grotere stap of zoom verder in."),
+        ("project", 5.0, "Kies het kaartbeeld."),  # de grootste stap staat al: geen "grotere stap" meer
+        ("kaartbeeld", 5.0, "Zoom verder in."),
+    ],
+)
+def test_te_groot_advies_hangt_af_van_gebied_en_stap(tmp_path, gebied, stap, advies):
+    o = AhnOpzet(RasterRoutes(TE_GROOT), tmp_path)
+    d = o.open()
+    d.gebied_kaartbeeld.setChecked(gebied == "kaartbeeld")
+    d.gebied_project.setChecked(gebied == "project")
+    d.stap.setCurrentIndex(d.stap.findData(stap))
+    o.aanvragen(d)
+    verwacht = f"De uitsnede is naar schatting 2,5 GB; het maximum is 0,5 GB. {advies}"
+    assert d.fout.text() == verwacht  # het venster en de berichtenbalk geven dezelfde tekst
+    assert o.meldingen == [verwacht] and o.tab.regel.text() == verwacht
+    d.reject()

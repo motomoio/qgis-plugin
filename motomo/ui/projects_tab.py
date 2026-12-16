@@ -724,7 +724,7 @@ class ProjectsTab(QWidget):
             project, dialoog, _taak, keuze = lopend
             naam = laagnaam(keuze.variant, keuze.step_m)
             if fout is not None:
-                tekst = ahn_foutmelding(fout)
+                tekst = ahn_foutmelding(fout, keuze)
                 if not isinstance(fout, (ApiError, NotLoggedIn, UitsnedeFout)):
                     QgsMessageLog.logMessage(
                         f"AHN-uitsnede: {type(fout).__name__}", "motomo", Qgis.MessageLevel.Warning

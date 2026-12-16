@@ -60,21 +60,28 @@ def _getal(waarde: float) -> str:
     return f"{waarde:g}".replace(".", ",")
 
 
-def te_groot_tekst(fout: ApiError) -> str:
+def te_groot_advies(gebied: str, step_m: float | None) -> str:
+    """Wat de gebruiker kan doen: een grotere stap (niet als de grootste al staat) en een kleiner gebied
+    (bij het project het kaartbeeld, bij het kaartbeeld verder inzoomen)."""
+    kleiner = "het kaartbeeld" if gebied == "project" else "zoom verder in"
+    if step_m is not None and step_m >= max(waarde for waarde, _ in STAPPEN):
+        return f"Kies {kleiner}." if gebied == "project" else "Zoom verder in."
+    return f"Kies een grotere stap of {kleiner}."
+
+
+def te_groot_tekst(fout: ApiError, keuze: AhnKeuze | None = None) -> str:
     geschat, maximum = fout.details.get("geschat_gb"), fout.details.get("max_gb")
     if all(isinstance(w, (int, float)) and not isinstance(w, bool) for w in (geschat, maximum)):
-        return (
-            f"De uitsnede is naar schatting {_getal(geschat)} GB; het maximum is {_getal(maximum)} GB. "
-            "Kies een grotere stap of het kaartbeeld."
-        )
+        advies = te_groot_advies(keuze.gebied if keuze else "project", keuze.step_m if keuze else None)
+        return f"De uitsnede is naar schatting {_getal(geschat)} GB; het maximum is {_getal(maximum)} GB. {advies}"
     return fout.message
 
 
-def ahn_foutmelding(fout: BaseException) -> str:
-    """De tekst voor de gebruiker bij een mislukte uitsnede."""
+def ahn_foutmelding(fout: BaseException, keuze: AhnKeuze | None = None) -> str:
+    """De tekst voor de gebruiker bij een mislukte uitsnede; `keuze` stemt het advies bij TE_GROOT af."""
     if isinstance(fout, ApiError):
         if fout.code == "TE_GROOT":
-            return te_groot_tekst(fout)
+            return te_groot_tekst(fout, keuze)
         if fout.status == 503:  # BEZET, ook na de herhalingen
             return BEZET_TEKST
         if fout.status == 404 and fout.code == "NOT_FOUND":
