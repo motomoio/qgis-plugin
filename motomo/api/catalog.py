@@ -1,0 +1,257 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""De catalogus van de organisatie: projecten, entiteiten met de stand van de vulling, de levering aan de
+gehoste database, het gebied van een project, het QGIS-project en de eigen databaselogin.
+Importeert bewust niets uit qgis."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+from urllib.parse import quote
+
+from .. import config
+from .client import ApiClient
+from .errors import ApiError, onverwacht_antwoord
+
+NO_DATABASE = "NO_DATABASE"
+NO_QGIS_PROJECT = "NO_QGIS_PROJECT"
+DB_UNAVAILABLE = "DB_UNAVAILABLE"
+NO_DB_LOGIN = "NO_DB_LOGIN"
+SHAPE_NOT_FOUND = "shape_not_found"
+
+UITLEG = {
+    NO_DATABASE: "Je organisatie heeft nog geen gehoste database.",
+    NO_QGIS_PROJECT: (
+        "Er is nog geen QGIS-project voor dit project. "
+        "Het verschijnt zodra de database de data van het project heeft ontvangen."
+    ),
+    DB_UNAVAILABLE: "De database is nog niet bereikbaar. Probeer het over een paar minuten opnieuw.",
+    NO_DB_LOGIN: "Je hebt op deze database nog geen eigen login.",
+}
+
+
+@dataclass(frozen=True)
+class TableState:
+    filled: bool
+    updated_at: str | None
+    rows: int | None
+    failed: bool
+    update: str | None = None  # 'pending' | 'waiting' | 'running' | None
+    idle: str | None = None
+
+
+@dataclass(frozen=True)
+class Aspect:
+    aspect: str
+    title: str | None
+    table: str | None
+    state: TableState | None
+
+
+@dataclass(frozen=True)
+class Entity:
+    entity: str
+    title: str | None
+    geometry: str | None
+    table: str | None
+    state: TableState | None
+    aspects: tuple[Aspect, ...]
+    project_ids: tuple[str, ...]
+    source: str | None = None  # de titel van de bron
+
+
+@dataclass(frozen=True)
+class Project:
+    id: str
+    name: str
+    area_kind: str
+    has_shape: bool
+    entities: tuple[str, ...]
+    work_area: bool
+    description: str | None
+
+
+@dataclass(frozen=True)
+class Delivery:
+    state: str
+    database_id: str | None
+    reason: str | None
+
+
+@dataclass(frozen=True)
+class DbLogin:
+    username: str
+    password: str = field(repr=False)  # nooit in een repr, logregel of foutmelding
+    host: str = ""
+    port: int = 5432
+    database: str = ""
+    ssl_mode: str = "verify-full"
+
+
+def projects(client: ApiClient) -> tuple[Project, ...]:
+    data = client.get_json(f"{config.API_URL}/org-catalog/projects")
+    return tuple(p for p in (_project(item) for item in _lijst(data)) if p is not None)
+
+
+def entities(client: ApiClient) -> tuple[Entity, ...]:
+    data = client.get_json(f"{config.API_URL}/org-catalog/entities")
+    return tuple(e for e in (_entity(item) for item in _lijst(data)) if e is not None)
+
+
+def delivery(client: ApiClient) -> Delivery:
+    data = client.get_json(f"{config.API_URL}/org-catalog/delivery")
+    if not isinstance(data, dict) or not isinstance(data.get("state"), str):
+        raise _onverwacht()
+    return Delivery(state=data["state"], database_id=_tekst(data.get("databaseId")), reason=_tekst(data.get("reason")))
+
+
+def project_shape(client: ApiClient, project_id: str) -> dict | None:
+    """De vereenvoudigde vorm van het project als GeoJSON-geometrie in EPSG:4326; None zonder geldige vorm."""
+    url = f"{config.API_URL}/org-catalog/projects/{quote(project_id, safe='')}/shape"
+    try:
+        data = client.get_json(url)
+    except ApiError as fout:
+        if fout.status == 404 and fout.code == SHAPE_NOT_FOUND:
+            return None
+        raise
+    geometrie = data.get("geometry") if isinstance(data, dict) else None
+    if not isinstance(geometrie, dict):
+        raise _onverwacht()
+    return geometrie
+
+
+def qgis_project(client: ApiClient, project_id: str) -> bytes:
+    """Het `.qgz` van het project. Een weigering komt als ApiError met `code` NO_DATABASE, NO_QGIS_PROJECT of
+    DB_UNAVAILABLE; de backend stuurt die codes niet mee, dus ze volgen uit de status en de vaste tekst."""
+    url = f"{config.API_URL}/org-catalog/projects/{quote(project_id, safe='')}/qgis"
+    try:
+        return client.get_bytes(url).body
+    except ApiError as fout:
+        code = _qgis_code(fout)
+        if code == fout.code:
+            raise
+        raise ApiError(fout.status, code, fout.message, fout.retry_after_s, fout.details) from None
+
+
+def db_login(client: ApiClient, database_id: str) -> DbLogin:
+    """De eigen login van de aanroeper op de database. Zonder login: ApiError met `code` NO_DB_LOGIN."""
+    url = f"{config.API_URL}/databases/{quote(database_id, safe='')}/credentials?role=mijn"
+    data = client.get_json(url)
+    if not isinstance(data, dict):
+        raise _onverwacht()
+    velden = {k: data.get(k) for k in ("username", "password", "host", "database")}
+    poort = data.get("port")
+    if (
+        not all(isinstance(v, str) and v for v in velden.values())
+        or not isinstance(poort, int)
+        or isinstance(poort, bool)
+    ):
+        raise _onverwacht()  # bewust zonder de inhoud: die bevat het wachtwoord
+    ssl_mode = data.get("sslMode")
+    return DbLogin(
+        username=velden["username"],
+        password=velden["password"],
+        host=velden["host"],
+        port=poort,
+        database=velden["database"],
+        ssl_mode=ssl_mode if isinstance(ssl_mode, str) and ssl_mode else "verify-full",
+    )
+
+
+def uitleg(fout: ApiError) -> str:
+    """Een eigen uitleg voor elke weigering die de gebruiker kan oplossen; anders de tekst van de fout."""
+    return UITLEG.get(fout.code or "", fout.message)
+
+
+# -- intern -----------------------------------------------------------------------------------------------
+
+
+def _onverwacht() -> ApiError:
+    return ApiError(200, None, onverwacht_antwoord(200))
+
+
+def _qgis_code(fout: ApiError) -> str | None:
+    if fout.code:
+        return fout.code
+    if fout.status == 503:
+        return DB_UNAVAILABLE
+    if fout.status == 404 and "geen gehoste database" in fout.message:
+        return NO_DATABASE
+    if fout.status == 404 and "geen QGIS-project" in fout.message:
+        return NO_QGIS_PROJECT
+    return None
+
+
+def _lijst(data: Any) -> list:
+    if not isinstance(data, list):
+        raise _onverwacht()
+    return data
+
+
+def _tekst(waarde: Any) -> str | None:
+    return waarde if isinstance(waarde, str) and waarde else None
+
+
+def _teksten(waarde: Any) -> tuple[str, ...]:
+    return tuple(w for w in waarde if isinstance(w, str)) if isinstance(waarde, list) else ()
+
+
+def _project(item: Any) -> Project | None:
+    if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+        return None
+    gebied = item.get("area")
+    soort = gebied.get("kind") if isinstance(gebied, dict) else None
+    naam = _tekst(item.get("name"))
+    return Project(
+        id=item["id"],
+        name=naam if naam else item["id"],
+        area_kind=soort if isinstance(soort, str) else "none",
+        has_shape=isinstance(item.get("shape"), dict),
+        entities=_teksten(item.get("entities")),
+        work_area=item.get("workArea") is True,
+        description=_tekst(item.get("description")),
+    )
+
+
+def _state(data: Any) -> TableState | None:
+    if not isinstance(data, dict):
+        return None
+    rijen = data.get("rows")
+    update = data.get("update")
+    soort = update.get("kind") if isinstance(update, dict) else None
+    return TableState(
+        filled=data.get("filled") is True,
+        updated_at=_tekst(data.get("updatedAt")),
+        rows=rijen if isinstance(rijen, int) and not isinstance(rijen, bool) else None,
+        failed=data.get("failed") is True,
+        update=soort if isinstance(soort, str) else None,
+        idle=_tekst(data.get("idle")),
+    )
+
+
+def _aspect(item: Any) -> Aspect | None:
+    if not isinstance(item, dict) or not isinstance(item.get("aspect"), str):
+        return None
+    return Aspect(
+        aspect=item["aspect"],
+        title=_tekst(item.get("title")),
+        table=_tekst(item.get("table")),
+        state=_state(item.get("state")),
+    )
+
+
+def _entity(item: Any) -> Entity | None:
+    if not isinstance(item, dict) or not isinstance(item.get("entity"), str):
+        return None
+    bron = item.get("source")
+    aspecten = item.get("aspects")
+    return Entity(
+        entity=item["entity"],
+        title=_tekst(item.get("title")),
+        geometry=_tekst(item.get("geometry")),
+        table=_tekst(item.get("table")),
+        state=_state(item.get("state")),
+        aspects=tuple(a for a in (_aspect(x) for x in aspecten) if a is not None) if isinstance(aspecten, list) else (),
+        project_ids=_teksten(item.get("projectIds")),
+        source=_tekst(bron.get("title")) if isinstance(bron, dict) else None,
+    )
