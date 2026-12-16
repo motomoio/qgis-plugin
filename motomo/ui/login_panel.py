@@ -16,6 +16,7 @@ from ..auth.loopback import LoginCancelled, LoginTimedOut
 from ..auth.oauth import OAuthSession
 
 NIET_INGELOGD = "Niet ingelogd"
+HERVATTEN = "Sessie hervatten…"
 BEZIG = "Bezig met inloggen in je browser…"
 TE_LANG = "Inloggen duurde te lang. Probeer het opnieuw."
 MISLUKT = "Inloggen is mislukt."
@@ -40,6 +41,7 @@ class BrowserOpener(QObject):
 
 class LoginPanel(QWidget):
     sessie_verlopen = pyqtSignal(str)
+    sessie_gewijzigd = pyqtSignal()
 
     def __init__(
         self,
@@ -51,6 +53,7 @@ class LoginPanel(QWidget):
         self._session = session
         self._open_url = open_url
         self._task: QgsTask | None = None
+        self._hervat_taak: QgsTask | None = None
 
         self.status = QLabel(self)
         self.melding = QLabel(self)
@@ -75,13 +78,34 @@ class LoginPanel(QWidget):
         self.wissel.clicked.connect(self._wisselen)
         self.annuleren.clicked.connect(self._annuleren)
         self.sessie_verlopen.connect(self._verlopen)
+        self.sessie_gewijzigd.connect(self.refresh_state)
+        # De callbacks komen uit een werkthread; een signal brengt ze naar de hoofdthread.
         session.on_logged_out = self.sessie_verlopen.emit
+        session.on_session_changed = self.sessie_gewijzigd.emit
+        self.hervat()
+        self.refresh_state()
+
+    def hervat(self) -> None:
+        """Ligt er een refresh token, dan de sessie stil hervatten in een taak (geen netwerk op de hoofdthread)."""
+        if self._hervat_taak is not None or self._task is not None or not self._session.has_stored_session():
+            return
+        self._hervat_taak = QgsTask.fromFunction(
+            "motomo: sessie hervatten", lambda task: self._session.refresh(), on_finished=self._hervat_klaar
+        )
+        QgsApplication.taskManager().addTask(self._hervat_taak)
+
+    def _hervat_klaar(self, fout: BaseException | None, resultaat=None) -> None:
+        # Geen melding bij een mislukking: een verlopen sessie meldt `sessie_verlopen` zelf.
+        self._hervat_taak = None
         self.refresh_state()
 
     def refresh_state(self) -> None:
         bezig = self._task is not None
-        sessie = None if bezig else self._session.session()
-        if bezig:
+        hervatten = self._hervat_taak is not None and not bezig
+        sessie = None if bezig or hervatten else self._session.session()
+        if hervatten:
+            self.status.setText(HERVATTEN)
+        elif bezig:
             self.status.setText(BEZIG)
         elif sessie is not None:
             delen = [d for d in (sessie.user_name, sessie.org_name) if d]
@@ -89,14 +113,17 @@ class LoginPanel(QWidget):
         else:
             self.status.setText(NIET_INGELOGD)
         self.melding.setVisible(bool(self.melding.text()))
-        self.inloggen.setHidden(bezig or sessie is not None)
-        self.toegang.setHidden(bezig or sessie is not None)
-        self.wissel.setHidden(bezig or sessie is None)
+        self.inloggen.setHidden(bezig or hervatten or sessie is not None)
+        self.toegang.setHidden(bezig or hervatten or sessie is not None)
+        self.wissel.setHidden(bezig or hervatten or sessie is None)
         self.annuleren.setHidden(not bezig)
 
     def shutdown(self) -> None:
         """Bij het uitladen van de plugin: een lopende login afbreken en niets meer terugkoppelen."""
         self._session.on_logged_out = None
+        self._session.on_session_changed = None
+        if self._hervat_taak is not None:
+            self._hervat_taak.cancel()
         if self._task is not None:
             self._task.cancel()
 
@@ -104,7 +131,7 @@ class LoginPanel(QWidget):
         self.melding.setText(tekst)
 
     def _inloggen(self) -> None:
-        if self._task is not None:
+        if self._task is not None or self._hervat_taak is not None:
             return
         self._melding("")
 

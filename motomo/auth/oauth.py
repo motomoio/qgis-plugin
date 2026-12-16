@@ -66,6 +66,8 @@ class OAuthSession:
         self._lock = threading.RLock()
         # Wordt aangeroepen (vanuit een willekeurige thread) als verversen de sessie wist; krijgt een melding.
         self.on_logged_out: Callable[[str], None] | None = None
+        # Wordt aangeroepen (ook vanuit een werkthread) als er een sessie ontstaat of verdwijnt.
+        self.on_session_changed: Callable[[], None] | None = None
 
     # -- publieke interface ---------------------------------------------------------------------------------
 
@@ -83,6 +85,10 @@ class OAuthSession:
             if not self.refresh():
                 return None
             return self._session.access_token if self._session is not None else None
+
+    def has_stored_session(self) -> bool:
+        """Is er een refresh token bewaard, zodat `refresh()` de sessie kan hervatten? Geen netwerk."""
+        return bool((self._store.load() or {}).get("refresh_token"))
 
     def login(self, cancelled: Callable[[], bool] = lambda: False) -> Session:
         endpoints = self._discover()
@@ -126,6 +132,7 @@ class OAuthSession:
         with self._lock:
             self._store.save(nieuw)
             self._session = sessie
+        self._changed()
         return sessie
 
     def refresh(self) -> bool:
@@ -140,6 +147,7 @@ class OAuthSession:
         with self._lock:
             self._session = None
             self._forget_refresh_token()
+        self._changed()
 
     # -- intern ---------------------------------------------------------------------------------------------
 
@@ -165,13 +173,22 @@ class OAuthSession:
                 self._forget_refresh_token()
                 if self.on_logged_out is not None:
                     self.on_logged_out(SESSIE_VERLOPEN)
+                self._changed()
             return False
         sessie = _session_from(antwoord)
         nieuw_token = antwoord.get("refresh_token")
         if isinstance(nieuw_token, str) and nieuw_token and nieuw_token != refresh_token:
             self._store.save({**data, "refresh_token": nieuw_token})
         self._session = sessie
+        self._changed()
         return True
+
+    def _changed(self) -> None:
+        if self.on_session_changed is not None:
+            try:
+                self.on_session_changed()
+            except Exception:
+                pass  # een luisteraar mag een login of verversing nooit laten mislukken
 
     def _forget_refresh_token(self) -> None:
         data = self._store.load() or {}

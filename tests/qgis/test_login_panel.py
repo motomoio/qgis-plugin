@@ -15,6 +15,10 @@ class FakeSession:
     def __init__(self, ingelogd=False):
         self.huidig = Session("t", time.time() + 3600, "Gemeente Utrecht", "Mila") if ingelogd else None
         self.on_logged_out = None
+        self.on_session_changed = None
+        self.opgeslagen = False
+        self.refresh_resultaat = False
+        self.refreshes = 0
         self.logins = 0
         self.logouts = 0
         self.fout = None
@@ -35,6 +39,15 @@ class FakeSession:
             raise self.fout
         self.huidig = self.volgende
         return self.huidig
+
+    def has_stored_session(self):
+        return self.opgeslagen
+
+    def refresh(self):
+        self.refreshes += 1
+        if self.refresh_resultaat:
+            self.huidig = self.volgende
+        return self.refresh_resultaat
 
     def logout(self):
         self.logouts += 1
@@ -149,3 +162,40 @@ def test_shutdown_breekt_een_lopende_login_af():
     pomp(lambda: sessie.logins == 1)
     p.shutdown()
     pomp(lambda: p._task is None)
+
+
+def test_opstart_met_refresh_token_hervat_stil_en_toont_daarna_ingelogd():
+    sessie = FakeSession()
+    sessie.opgeslagen = True
+    sessie.refresh_resultaat = True
+    p = panel(sessie)
+    assert p.status.text() == "Sessie hervatten…"
+    assert not any(knoppen(p).values())
+    pomp(lambda: knoppen(p)["wissel"])
+    assert p.status.text() == "Sem · Provincie Utrecht"
+    assert sessie.refreshes == 1
+
+
+def test_opstart_met_mislukte_hervatting_toont_niet_ingelogd_zonder_melding():
+    sessie = FakeSession()
+    sessie.opgeslagen = True
+    p = panel(sessie)
+    pomp(lambda: knoppen(p)["inloggen"])
+    assert p.status.text() == "Niet ingelogd"
+    assert p.melding.isHidden()
+
+
+def test_opstart_zonder_refresh_token_doet_geen_netwerk():
+    sessie = FakeSession()
+    p = panel(sessie)
+    assert sessie.refreshes == 0
+    assert p.status.text() == "Niet ingelogd"
+
+
+def test_sessie_die_ontstaat_door_verversen_werkt_het_paneel_bij():
+    sessie = FakeSession()
+    p = panel(sessie)
+    sessie.huidig = sessie.volgende
+    sessie.on_session_changed()
+    pomp(lambda: knoppen(p)["wissel"])
+    assert p.status.text() == "Sem · Provincie Utrecht"

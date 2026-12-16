@@ -289,3 +289,35 @@ def test_discovery_zonder_registration_endpoint_is_een_leesbare_fout():
     with pytest.raises(ApiError) as e:
         OAuthSession(transport, MemoryStore(), Browser()).login()
     assert "registratie" in e.value.message
+
+
+def test_has_stored_session_kijkt_naar_het_refresh_token():
+    assert OAuthSession(FakeTransport(), opgeslagen(), Browser()).has_stored_session() is True
+    assert (
+        OAuthSession(FakeTransport(), MemoryStore({"client_id": "c", "port": 1}), Browser()).has_stored_session()
+        is False
+    )
+    assert OAuthSession(FakeTransport(), MemoryStore(), Browser()).has_stored_session() is False
+
+
+def test_on_session_changed_bij_login_verversen_en_wissen():
+    meldingen = []
+    transport = FakeTransport(
+        *discovery(), token_antwoord(), token_antwoord(), json_response(400, {"error": "invalid_grant"})
+    )
+    sessie = OAuthSession(transport, opgeslagen(), Browser())
+    sessie.on_session_changed = lambda: meldingen.append(sessie.session())
+    assert sessie.refresh() is True
+    assert len(meldingen) == 1 and meldingen[0] is not None
+    assert sessie.refresh() is True
+    assert len(meldingen) == 2
+    assert sessie.refresh() is False
+    assert len(meldingen) == 3 and meldingen[2] is None
+
+
+def test_on_session_changed_niet_bij_een_netwerkfout():
+    meldingen = []
+    sessie = OAuthSession(FakeTransport(ConnectionError("x")), opgeslagen(), Browser())
+    sessie.on_session_changed = lambda: meldingen.append(1)
+    assert sessie.refresh() is False
+    assert meldingen == []

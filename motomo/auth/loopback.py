@@ -4,8 +4,10 @@ callback ontvangt. Importeert bewust niets uit qgis."""
 
 from __future__ import annotations
 
+import errno
 import hmac
 import os
+import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -32,9 +34,18 @@ class LoginTimedOut(Exception):
     """De browser kwam niet terug binnen de tijd."""
 
 
+def _is_bezet(port: int) -> bool:
+    """Luistert er een proces op deze poort (op 127.0.0.1 of op alle adressen)? Een poort in TIME_WAIT
+    van een vorige login accepteert geen verbindingen en geldt dus als vrij."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.settimeout(1)
+        return probe.connect_ex((ADRES, port)) == 0
+
+
 class _Server(ThreadingHTTPServer):
     daemon_threads = True
-    # Op POSIX laat dit een poort in TIME_WAIT hergebruiken (de volgende login), niet een poort waar iemand op luistert.
+    # Op POSIX laat dit een poort in TIME_WAIT hergebruiken (de volgende login). Op macOS laat het ook binden naast
+    # een proces dat op *:poort luistert, dus de poort wordt eerst met een verbinding getoetst (_is_bezet).
     # Op Windows zou het dubbel binden toestaan.
     allow_reuse_address = os.name != "nt"
 
@@ -42,6 +53,8 @@ class _Server(ThreadingHTTPServer):
         self.state: str | None = None
         self.uitkomst: tuple[str, str] | None = None  # ("code", waarde) of ("error", waarde)
         self.lock = threading.Lock()
+        if port and _is_bezet(port):
+            raise OSError(errno.EADDRINUSE, "poort is bezet")
         super().__init__((ADRES, port), _Handler)
 
 

@@ -141,3 +141,25 @@ def test_een_callback_voor_wait_met_expect_wordt_ook_gehonoreerd():
     server.expect("s")
     get(f"{server.redirect_uri}?code=vroeg&state=s")
     assert server.wait("s", timeout_s=2) == "vroeg"
+
+
+def test_poort_waar_een_ander_proces_op_alle_adressen_luistert_is_bezet():
+    vreemd = socket.socket()
+    vreemd.bind(("0.0.0.0", 0))
+    vreemd.listen()
+    try:
+        with pytest.raises(OSError):
+            LoopbackServer(vreemd.getsockname()[1])
+    finally:
+        vreemd.close()
+
+
+def test_een_net_vrijgegeven_eigen_poort_is_niet_bezet():
+    eerste = LoopbackServer()
+    poort = eerste.port
+    server_draad, _ = in_thread(lambda: eerste.wait("s", timeout_s=5))
+    eerste.expect("s")
+    get(f"{eerste.redirect_uri}?code=x&state=s")
+    server_draad.join(5)
+    tweede = LoopbackServer(poort)
+    tweede.close()
