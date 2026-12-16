@@ -191,53 +191,27 @@ def test_qgis_project_geeft_de_bytes():
     assert t.calls[0].url == f"{BASIS}/projects/{PROJECT_ID}/qgis"
 
 
-# Wat de backend echt stuurt: Nest-uitzonderingen met een tekst en dus zonder `code`.
-BACKEND_NO_DATABASE = {
-    "statusCode": 404,
-    "message": "Deze organisatie heeft nog geen gehoste database.",
-    "error": "Not Found",
-}
-BACKEND_NO_PROJECT = {
-    "statusCode": 404,
-    "message": (
-        "Er is nog geen QGIS-project voor dit project. "
-        "Het verschijnt zodra de database de data van het project heeft ontvangen."
-    ),
-    "error": "Not Found",
-}
-BACKEND_UNREACHABLE = {
-    "statusCode": 503,
-    "message": "De database is nog niet bereikbaar.",
-    "error": "Service Unavailable",
-}
-
-
 @pytest.mark.parametrize(
-    "status, body, code",
+    "status, code, tekst",
     [
-        (404, BACKEND_NO_DATABASE, "NO_DATABASE"),
-        (404, BACKEND_NO_PROJECT, "NO_QGIS_PROJECT"),
-        (503, BACKEND_UNREACHABLE, "DB_UNAVAILABLE"),
-        # Met een code in het antwoord zelf wint die.
-        (404, {"statusCode": 404, "code": "NO_DATABASE", "message": "x"}, "NO_DATABASE"),
-        (404, {"statusCode": 404, "code": "NO_QGIS_PROJECT", "message": "x"}, "NO_QGIS_PROJECT"),
-        (503, {"statusCode": 503, "code": "DB_UNAVAILABLE", "message": "x"}, "DB_UNAVAILABLE"),
+        (404, "NO_DATABASE", "Deze organisatie heeft nog geen gehoste database."),
+        (404, "NO_QGIS_PROJECT", "Er is nog geen QGIS-project voor dit project."),
+        (503, "DB_UNAVAILABLE", "De database is nog niet bereikbaar."),
     ],
 )
-def test_qgis_project_geeft_de_weigering_door_met_een_code(status, body, code):
-    c, _ = client(json_response(status, body))
+def test_qgis_project_laat_de_weigering_met_code_door(status, code, tekst):
+    c, _ = client(json_response(status, {"statusCode": status, "code": code, "message": tekst}))
     with pytest.raises(ApiError) as fout:
         catalog.qgis_project(c, PROJECT_ID)
-    assert fout.value.code == code
-    assert fout.value.status == status
-    assert fout.value.message == body["message"]
+    assert (fout.value.status, fout.value.code, fout.value.message) == (status, code, tekst)
 
 
-def test_qgis_project_laat_een_onbekend_project_een_gewone_404_blijven():
-    c, _ = client(json_response(404, {"statusCode": 404, "message": "Project niet gevonden", "error": "Not Found"}))
+def test_een_weigering_zonder_code_van_een_oudere_server_blijft_zonder_code():
+    body = {"statusCode": 404, "message": "Deze organisatie heeft nog geen gehoste database.", "error": "Not Found"}
+    c, _ = client(json_response(404, body))
     with pytest.raises(ApiError) as fout:
         catalog.qgis_project(c, PROJECT_ID)
-    assert fout.value.code is None
+    assert fout.value.code is None and fout.value.status == 404
 
 
 LOGIN = {

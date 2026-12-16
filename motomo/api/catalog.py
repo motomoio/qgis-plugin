@@ -122,15 +122,9 @@ def project_shape(client: ApiClient, project_id: str) -> dict | None:
 
 def qgis_project(client: ApiClient, project_id: str) -> bytes:
     """Het `.qgz` van het project. Een weigering komt als ApiError met `code` NO_DATABASE, NO_QGIS_PROJECT of
-    DB_UNAVAILABLE; de backend stuurt die codes niet mee, dus ze volgen uit de status en de vaste tekst."""
+    DB_UNAVAILABLE; een oudere server stuurt geen code mee en geeft `code is None`."""
     url = f"{config.API_URL}/org-catalog/projects/{quote(project_id, safe='')}/qgis"
-    try:
-        return client.get_bytes(url).body
-    except ApiError as fout:
-        code = _qgis_code(fout)
-        if code == fout.code:
-            raise
-        raise ApiError(fout.status, code, fout.message, fout.retry_after_s, fout.details) from None
+    return client.get_bytes(url).body
 
 
 def db_login(client: ApiClient, database_id: str) -> DbLogin:
@@ -168,18 +162,6 @@ def uitleg(fout: ApiError) -> str:
 
 def _onverwacht() -> ApiError:
     return ApiError(200, None, onverwacht_antwoord(200))
-
-
-def _qgis_code(fout: ApiError) -> str | None:
-    if fout.code:
-        return fout.code
-    if fout.status == 503:
-        return DB_UNAVAILABLE
-    if fout.status == 404 and "geen gehoste database" in fout.message:
-        return NO_DATABASE
-    if fout.status == 404 and "geen QGIS-project" in fout.message:
-        return NO_QGIS_PROJECT
-    return None
 
 
 def _lijst(data: Any) -> list:
