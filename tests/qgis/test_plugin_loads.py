@@ -39,3 +39,14 @@ def test_metadata_bevat_vaste_waarden():
     regels = METADATA.read_text(encoding="utf-8").splitlines()
     for verwacht in ("qgisMinimumVersion=3.44", "experimental=True", "license=GPL-2.0-or-later"):
         assert verwacht in regels
+
+
+def test_dock_heeft_de_statusregel_onderin_onder_de_tabs(iface):
+    plugin = classFactory(iface)
+    plugin.initGui()
+    dock = find_dock(iface)
+    kolom = dock.widget().layout()
+    assert kolom.itemAt(0).widget() is dock.tabs
+    assert kolom.itemAt(kolom.count() - 1).widget() is dock.login
+    assert dock.login.status.text() == "Niet ingelogd"
+    plugin.unload()
