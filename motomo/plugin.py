@@ -38,12 +38,17 @@ class MotomoPlugin:
             succes=self._succes,
         )
         self.iface.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.dock)
+        QgsProject.instance().readProject.connect(self._project_geopend)
 
     def _melding(self, tekst):
         self.iface.messageBar().pushWarning("motomo", tekst)
 
     def _succes(self, tekst):
         self.iface.messageBar().pushSuccess("motomo", tekst)
+
+    def _project_geopend(self, *_):
+        if self.dock is not None:
+            self.dock.projecten.project_geopend()
 
     def _kaartbeeld(self):
         return kaartbeeld_wgs84(self.iface.mapCanvas())
@@ -57,6 +62,10 @@ class MotomoPlugin:
             self._volger = None
         if self.dock is None:
             return
+        try:
+            QgsProject.instance().readProject.disconnect(self._project_geopend)
+        except (TypeError, RuntimeError):
+            pass
         self.dock.shutdown()
         self.iface.removeDockWidget(self.dock)
         self.dock.setParent(None)

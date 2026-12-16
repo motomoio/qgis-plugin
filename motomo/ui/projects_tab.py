@@ -320,6 +320,7 @@ class ProjectsTab(QWidget):
         projecten, entiteiten, levering = resultaat
         self._weergeven(projecten, entiteiten, levering)
         self._in_catalogus(frozenset(e.entity for e in entiteiten))
+        self._controleer()
 
     # -- weergave ----------------------------------------------------------------------------------------
 
@@ -489,6 +490,60 @@ class ProjectsTab(QWidget):
         self._nieuw.pop(project.id, None)
         self._standen_bijwerken()
         self._succes(lagen_toegevoegd(len(uitkomst.added)))
+
+    def project_geopend(self) -> None:
+        """Aanroepen als de gebruiker een QGIS-project opent: kijk of er voor een opgezet project nieuwe lagen zijn."""
+        self._nieuw = {}
+        self._opnieuw = {}
+        self._standen_bijwerken()
+        self._knoppen_bijwerken()
+        self._controleer()
+
+    def _controleer(self) -> None:
+        """Haalt het .qgz op van elk project dat in het open QGIS-project staat en telt de nieuwe lagen; voegt niets
+        toe."""
+        if not self._ingelogd() or not self._projecten:
+            return
+        opgezet = layers.project_ids_in(QgsProject.instance())
+        ids = [pid for pid in self._projecten if pid in opgezet]
+        if not ids:
+            return
+        self._controle_nummer += 1
+        nummer = self._controle_nummer
+        self.controle_bezig = True
+        client = self._client
+
+        def werk(task: QgsTask):
+            uit = []
+            for pid in ids:
+                try:
+                    uit.append((pid, catalog.qgis_project(client, pid), None))
+                except (ApiError, NotLoggedIn) as fout:
+                    uit.append((pid, None, fout))
+            return uit
+
+        def klaar(fout: BaseException | None, resultaat) -> None:
+            if nummer != self._controle_nummer:
+                return
+            self.controle_bezig = False
+            if fout is not None:
+                self._melding(zet_op_foutmelding(fout))
+                return
+            for pid, qgz, fout_project in resultaat or ():
+                if fout_project is not None:
+                    self._melding(zet_op_foutmelding(fout_project))
+                    continue
+                try:
+                    ontbrekend = layers.missing_layers(qgz, QgsProject.instance(), pid)
+                except layers.ProjectFileError as kapot:
+                    self._melding(str(kapot))
+                    continue
+                weg = set(layers.removed_keys(QgsProject.instance(), pid))
+                self._nieuw[pid] = len([s for s in ontbrekend if s.key not in weg])
+            self._standen_bijwerken()
+            self._knoppen_bijwerken()
+
+        self._beheer.start("motomo: nieuwe lagen zoeken", werk, klaar)
 
     def _gebied_aanpassen(self) -> None:
         project = self._gekozen_project()

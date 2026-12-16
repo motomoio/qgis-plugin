@@ -7,6 +7,8 @@ from pathlib import Path
 import pytest
 from fakes import json_response
 from qgis.core import QgsApplication, QgsProject
+from qgis.PyQt.QtCore import QCoreApplication
+from test_layers import met_extra_laag
 from test_projects_tab import BASIS, ENTITEITEN, PID, Opzet, Routes, pomp
 
 from motomo import config
@@ -239,3 +241,84 @@ def test_eerder_verwijderde_lagen_krijgen_een_knop_om_ze_terug_te_zetten():
     assert o.succes[-1] == "2 lagen toegevoegd"
     assert len(motomo_lagen()) == 9
     assert o.tab.terugzetten.isHidden()
+
+
+# -- bijhouden -------------------------------------------------------------------------------------------
+
+
+def test_vernieuwen_toont_nieuwe_lagen_bij_een_opgezet_project_en_toevoegen_voegt_ze_toe():
+    routes = ZetOpRoutes()
+    o = ZetOpOpzet(routes)
+    o.laad()
+    zet_op(o)
+    routes.antwoorden[f"/projects/{PID}/qgis"] = qgz_antwoord(met_extra_laag(ZONDER_WHEN))
+    o.tab.vernieuwen()
+    pomp(lambda: "nieuwe laag" in o.projecten()[0].text(1))
+    assert o.projecten()[0].text(1) == "werkgebied · 1 nieuwe laag beschikbaar"
+    o.kies(0)
+    assert not o.tab.toevoegen.isHidden() and o.tab.toevoegen.isEnabled()
+    assert o.tab.nieuw.text() == "1 nieuwe laag beschikbaar"
+    assert len(motomo_lagen()) == 9  # niets ongevraagd toegevoegd
+    o.kies(1)
+    assert o.tab.toevoegen.isHidden()  # het andere project heeft niets nieuws
+    o.kies(0)
+    o.tab.toevoegen.click()
+    pomp(lambda: len(o.succes) == 2 and not o.tab.zet_op_bezig)
+    assert o.succes[-1] == "1 laag toegevoegd"
+    assert len(motomo_lagen()) == 10
+    assert o.projecten()[0].text(1) == "werkgebied"
+    assert o.tab.toevoegen.isHidden()
+
+
+def test_zonder_verschil_geen_regel_en_een_niet_opgezet_project_wordt_niet_opgehaald():
+    routes = ZetOpRoutes()
+    o = ZetOpOpzet(routes)
+    o.laad()
+    assert f"{BASIS}/projects/{PID}/qgis" not in routes.calls  # nog niet opgezet: niets ophalen
+    zet_op(o)
+    n = len(routes.calls)
+    o.tab.vernieuwen()
+    pomp(lambda: f"{BASIS}/projects/{PID}/qgis" in routes.calls[n:] and not o.tab.bezig and not o.tab.controle_bezig)
+    QCoreApplication.processEvents()
+    assert o.projecten()[0].text(1) == "werkgebied"
+    o.kies(0)
+    assert o.tab.toevoegen.isHidden()
+
+
+def test_een_project_openen_met_een_motomo_groep_kijkt_naar_nieuwe_lagen(tmp_path):
+    routes = ZetOpRoutes()
+    o = ZetOpOpzet(routes)
+    o.laad()
+    zet_op(o)
+    pad = tmp_path / "opgezet.qgz"
+    assert QgsProject.instance().write(str(pad))
+    QgsProject.instance().clear()
+    routes.antwoorden[f"/projects/{PID}/qgis"] = qgz_antwoord(met_extra_laag(ZONDER_WHEN))
+    assert QgsProject.instance().read(str(pad))
+    o.tab.project_geopend()
+    pomp(lambda: "nieuwe laag" in o.projecten()[0].text(1))
+
+
+def test_een_verwijderde_laag_telt_niet_als_nieuw():
+    routes = ZetOpRoutes()
+    o = ZetOpOpzet(routes)
+    o.laad()
+    zet_op(o)
+    pand = [la for la in motomo_lagen() if la.customProperty(layers.KEY_PROPERTY) == "pand_actueel|geometrie|"][0]
+    QgsProject.instance().removeMapLayer(pand.id())
+    n = len(routes.calls)
+    o.tab.vernieuwen()
+    pomp(lambda: f"{BASIS}/projects/{PID}/qgis" in routes.calls[n:] and not o.tab.controle_bezig)
+    QCoreApplication.processEvents()
+    assert o.projecten()[0].text(1) == "werkgebied"
+
+
+def test_een_fout_bij_het_bijhouden_is_een_melding():
+    routes = ZetOpRoutes()
+    o = ZetOpOpzet(routes)
+    o.laad()
+    zet_op(o)
+    routes.antwoorden[f"/projects/{PID}/qgis"] = weigering("DB_UNAVAILABLE", 503)
+    o.tab.vernieuwen()
+    pomp(lambda: o.meldingen)
+    assert o.meldingen == ["De database is nu niet bereikbaar. Probeer het straks opnieuw."]

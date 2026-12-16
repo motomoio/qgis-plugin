@@ -102,3 +102,23 @@ def test_de_plugin_houdt_weggehaalde_motomo_lagen_bij_tot_unload(iface):
     project.removeMapLayer(motomo_laag("b||").id())
     assert layers.removed_keys(project, "p1") == ["a||"]
     project.clear()
+
+
+def test_een_project_openen_laat_mijn_projecten_naar_nieuwe_lagen_kijken(iface, monkeypatch, tmp_path):
+    from qgis.core import QgsProject
+
+    from motomo.ui.projects_tab import ProjectsTab
+
+    geopend = []
+    monkeypatch.setattr(ProjectsTab, "project_geopend", lambda self: geopend.append(self))
+    pad = tmp_path / "leeg.qgz"
+    QgsProject.instance().clear()
+    assert QgsProject.instance().write(str(pad))
+    plugin = classFactory(iface)
+    plugin.initGui()
+    assert QgsProject.instance().read(str(pad))
+    assert len(geopend) == 1
+    plugin.unload()
+    assert QgsProject.instance().read(str(pad))
+    assert len(geopend) == 1
+    QgsProject.instance().clear()
