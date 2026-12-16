@@ -1,0 +1,397 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Het tabblad "Mijn projecten": de projecten van de organisatie met hun entiteiten, de stand van de vulling
+en het gebied. Alleen met een sessie; zonder toont het de uitleg en de knoppen om in te loggen."""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from typing import Callable
+from urllib.parse import quote
+
+from qgis.core import (
+    QgsCoordinateReferenceSystem,
+    QgsCoordinateTransform,
+    QgsFeature,
+    QgsGeometry,
+    QgsProject,
+    QgsRectangle,
+    QgsTask,
+    QgsVectorLayer,
+)
+from qgis.PyQt.QtCore import Qt
+from qgis.PyQt.QtGui import QBrush, QColor
+from qgis.PyQt.QtWidgets import (
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QTreeWidget,
+    QTreeWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .. import config
+from ..api import catalog
+from ..api.catalog import Delivery, Entity, Project
+from ..api.client import ApiClient
+from ..api.errors import ApiError, NotLoggedIn
+from ..core.fill_state import fill_label
+from ..core.geometry import geojson_to_wkt
+from .login_panel import open_url_in_browser
+from .taken import TaakBeheer
+
+UITLEG = "Log in om de projecten van je organisatie te zien, met wat er in elk project zit en hoe ver de vulling is."
+BEZIG = "Bezig met laden…"
+GEEN_PROJECTEN = "Je organisatie heeft nog geen projecten."
+ONVERWACHT = "Je projecten laden is mislukt."
+ONVERWACHT_GEBIED = "Het gebied tonen is mislukt."
+GEEN_GEBIED_TIP = "Dit project heeft geen gebied"
+GEEN_GEBIED_MELDING = "Dit project heeft geen gebied om te tonen."
+KIES_EERST = "Kies eerst een project."
+WERKGEBIED = "werkgebied"
+
+LEVERING = {
+    "no-database": "Je organisatie heeft nog geen gehoste database. Lagen laden kan daarom niet.",
+    "no-right": "Je abonnement levert geen catalogus.",
+    "organization-off": "Je organisatie staat uit.",
+}
+LEVERING_ONBEKEND = "De catalogus wordt op dit moment niet geleverd."
+LEVERING_WACHT = "De catalogus past nog niet in je database en wordt geleverd zodra hij past."
+
+EIGENSCHAP = "motomo/gebied_project"  # waaraan we de eigen gebiedslaag herkennen, niet aan de naam
+KLEUREN = {
+    "ok": "#2e7d32",
+    "bezig": "#1565c0",
+    "wacht": "#8a6100",
+    "stil": "#616161",
+    "fout": "#c62828",
+    "leeg": "#616161",
+}
+PROJECT_ID = Qt.ItemDataRole.UserRole
+
+
+def project_url(project_id: str) -> str:
+    """De projectpagina op motomo.nl. Het oude adres stuurt door naar het project bij de actieve organisatie."""
+    return f"{config.WEB_URL}/mijn-data/projecten/{quote(project_id, safe='')}"
+
+
+def levering_tekst(levering: Delivery) -> str:
+    if levering.state == "not-delivering":
+        return LEVERING.get(levering.reason or "", LEVERING_ONBEKEND)
+    if levering.state == "waiting":
+        return LEVERING_WACHT
+    return ""
+
+
+def foutmelding(fout: BaseException) -> str:
+    if isinstance(fout, ApiError):
+        return catalog.uitleg(fout)
+    if isinstance(fout, NotLoggedIn):
+        return fout.message
+    return ONVERWACHT
+
+
+def zoom_naar_wgs84(canvas, extent: QgsRectangle) -> None:
+    """Zoomt de kaart naar een rechthoek in EPSG:4326, met wat marge."""
+    doel = canvas.mapSettings().destinationCrs()
+    bron = QgsCoordinateReferenceSystem("EPSG:4326")
+    if doel.isValid() and doel != bron:
+        extent = QgsCoordinateTransform(bron, doel, QgsProject.instance()).transformBoundingBox(extent)
+    extent = QgsRectangle(extent)
+    extent.scale(1.1)
+    canvas.setExtent(extent)
+    canvas.refresh()
+
+
+class ProjectsTab(QWidget):
+    def __init__(
+        self,
+        client: ApiClient,
+        melding: Callable[[str], None],
+        ingelogd: Callable[[], bool],
+        inloggen: Callable[[], None] = lambda: None,
+        in_catalogus: Callable[[frozenset[str]], None] = lambda ids: None,
+        toon_op_kaart: Callable[[QgsRectangle], None] = lambda extent: None,
+        open_url: Callable[[str], None] = open_url_in_browser,
+        parent: QWidget | None = None,
+    ):
+        super().__init__(parent)
+        self._client = client
+        self._melding = melding
+        self._ingelogd = ingelogd
+        self._in_catalogus = in_catalogus
+        self._toon_op_kaart = toon_op_kaart
+        self._open_url = open_url
+        self._beheer = TaakBeheer()
+        self._volgnummer = 0  # alleen het antwoord op de laatste aanvraag mag de boom bijwerken
+        self._geladen = False
+        self._was_ingelogd: bool | None = None
+        self._projecten: dict[str, Project] = {}
+        self.bezig = False
+        self.gebied_bezig = False
+
+        self.uitleg = QLabel(UITLEG, self)
+        self.uitleg.setWordWrap(True)
+        self.inloggen = QPushButton("Inloggen", self)
+        self.toegang = QPushButton("Toegang aanvragen", self)
+        self.levering = QLabel(self)
+        self.levering.setWordWrap(True)
+        self.status = QLabel(self)
+        self.boom = QTreeWidget(self)
+        self.boom.setColumnCount(2)
+        self.boom.setHeaderLabels(["Project", "Stand"])
+        self.boom.setSelectionMode(QTreeWidget.SelectionMode.SingleSelection)
+        self.boom.setRootIsDecorated(True)
+        self.vernieuwen_knop = QPushButton("Vernieuwen", self)
+        self.toon_gebied = QPushButton("Toon gebied", self)
+        self.gebied_aanpassen = QPushButton("Gebied aanpassen op motomo.nl", self)
+
+        uit = QHBoxLayout()
+        uit.setContentsMargins(0, 0, 0, 0)
+        uit.addWidget(self.inloggen)
+        uit.addWidget(self.toegang)
+        uit.addStretch(1)
+        self._uit = QWidget(self)
+        self._uit.setLayout(uit)
+        knoppen = QHBoxLayout()
+        knoppen.setContentsMargins(0, 0, 0, 0)
+        knoppen.addWidget(self.vernieuwen_knop)
+        knoppen.addWidget(self.toon_gebied)
+        knoppen.addWidget(self.gebied_aanpassen)
+        self._knoppen = QWidget(self)
+        self._knoppen.setLayout(knoppen)
+        kolom = QVBoxLayout(self)
+        kolom.addWidget(self.uitleg)
+        kolom.addWidget(self._uit)
+        kolom.addWidget(self.levering)
+        kolom.addWidget(self.status)
+        kolom.addWidget(self.boom, 1)
+        kolom.addWidget(self._knoppen)
+
+        self.inloggen.clicked.connect(lambda: inloggen())
+        self.toegang.clicked.connect(lambda: self._open_url(config.REQUEST_MAILTO))
+        self.vernieuwen_knop.clicked.connect(self.vernieuwen)
+        self.toon_gebied.clicked.connect(self._toon_gebied)
+        self.gebied_aanpassen.clicked.connect(self._gebied_aanpassen)
+        self.boom.itemSelectionChanged.connect(self._knoppen_bijwerken)
+        self.destroyed.connect(self._beheer.sluit)
+        self._weergave_bijwerken()
+        self._knoppen_bijwerken()
+
+    # -- sessie en laden ---------------------------------------------------------------------------------
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if not self._geladen and self._ingelogd():
+            self._geladen = True
+            self.vernieuwen()
+
+    def sessie_bijgewerkt(self) -> None:
+        """Aanroepen als de sessie kan zijn gewijzigd: laadt bij inloggen, ruimt op bij uitloggen. Een verversing
+        van het token (zelfde toestand) doet niets."""
+        ingelogd = self._ingelogd()
+        if ingelogd == self._was_ingelogd:
+            return
+        self._was_ingelogd = ingelogd
+        if ingelogd:
+            self._geladen = False
+            if self.isVisible():
+                self._geladen = True
+                self.vernieuwen()
+        else:
+            self.annuleer()
+            self._geladen = False
+            self._wissen()
+            self._in_catalogus(frozenset())
+        self._weergave_bijwerken()
+
+    def vernieuwen(self) -> None:
+        if not self._ingelogd():
+            return
+        self._volgnummer += 1
+        volgnummer = self._volgnummer
+        self.bezig = True
+        self.status.setText(BEZIG)
+        self.vernieuwen_knop.setEnabled(False)
+        client = self._client
+
+        def werk(task: QgsTask):
+            # Buiten de hoofdthread: geen widgets aanraken.
+            return catalog.projects(client), catalog.entities(client), catalog.delivery(client)
+
+        def klaar(fout: BaseException | None, resultaat) -> None:
+            self._klaar(volgnummer, fout, resultaat)
+
+        self._beheer.start("motomo: projecten laden", werk, klaar)
+
+    def annuleer(self) -> None:
+        """Lopende taken afbreken (dock gesloten); een latere terugroep raakt het tabblad niet meer."""
+        self._beheer.annuleer()
+        self._volgnummer += 1
+        self.bezig = False
+        self.gebied_bezig = False
+        if not self._projecten:
+            self._geladen = False
+        self.status.setText("")
+        self.vernieuwen_knop.setEnabled(True)
+        self._knoppen_bijwerken()
+
+    def sluit(self) -> None:
+        """Bij unload: annuleren en daarna nooit meer een terugroep uitvoeren."""
+        self._beheer.sluit()
+
+    def _klaar(self, volgnummer: int, fout: BaseException | None, resultaat) -> None:
+        # Op de hoofdthread. Een oudere aanvraag is ingehaald: zijn antwoord en zijn fout zijn niet meer van belang.
+        if volgnummer != self._volgnummer:
+            return
+        self.bezig = False
+        self.vernieuwen_knop.setEnabled(True)
+        self.status.setText("")
+        if fout is not None:
+            self._melding(foutmelding(fout))
+            return
+        if resultaat is None:  # de taak is afgebroken
+            return
+        projecten, entiteiten, levering = resultaat
+        self._weergeven(projecten, entiteiten, levering)
+        self._in_catalogus(frozenset(e.entity for e in entiteiten))
+
+    # -- weergave ----------------------------------------------------------------------------------------
+
+    def _weergave_bijwerken(self) -> None:
+        ingelogd = self._ingelogd()
+        for widget in (self.uitleg, self._uit):
+            widget.setVisible(not ingelogd)
+        for widget in (self.status, self.boom, self._knoppen):
+            widget.setVisible(ingelogd)
+        self.levering.setVisible(ingelogd and bool(self.levering.text()))
+
+    def _wissen(self) -> None:
+        self.boom.clear()
+        self._projecten = {}
+        self.levering.setText("")
+        self.status.setText("")
+
+    def _weergeven(self, projecten: Iterable[Project], entiteiten: Iterable[Entity], levering: Delivery) -> None:
+        per_naam = {e.entity: e for e in entiteiten}
+        gekozen = self._gekozen_id()
+        self._wissen()
+        self.levering.setText(levering_tekst(levering))
+        for project in projecten:
+            self._projecten[project.id] = project
+            item = QTreeWidgetItem(self.boom, [project.name, WERKGEBIED if project.work_area else ""])
+            item.setData(0, PROJECT_ID, project.id)
+            if project.description:
+                item.setToolTip(0, project.description)
+            for naam in project.entities:
+                self._entiteit_item(item, naam, per_naam.get(naam))
+            item.setExpanded(True)
+            if project.id == gekozen:
+                self.boom.setCurrentItem(item)
+        self.status.setText("" if self._projecten else GEEN_PROJECTEN)
+        self._weergave_bijwerken()
+        self._knoppen_bijwerken()
+
+    def _entiteit_item(self, ouder: QTreeWidgetItem, naam: str, entiteit: Entity | None) -> None:
+        item = QTreeWidgetItem(ouder, [(entiteit.title if entiteit and entiteit.title else naam), ""])
+        self._stand(item, entiteit.state if entiteit else None)
+        if entiteit is None:
+            return
+        tips = [t for t in (entiteit.source, entiteit.table, entiteit.state and entiteit.state.updated_at) if t]
+        item.setToolTip(0, "\n".join(tips))
+        for aspect in entiteit.aspects:
+            kind = QTreeWidgetItem(item, [aspect.title or aspect.aspect, ""])
+            self._stand(kind, aspect.state)
+
+    @staticmethod
+    def _stand(item: QTreeWidgetItem, state) -> None:
+        tekst, soort = fill_label(state)
+        item.setText(1, tekst)
+        item.setForeground(1, QBrush(QColor(KLEUREN[soort])))
+
+    # -- knoppen -----------------------------------------------------------------------------------------
+
+    def _gekozen_id(self) -> str | None:
+        items = self.boom.selectedItems() or ([self.boom.currentItem()] if self.boom.currentItem() else [])
+        if not items:
+            return None
+        item = items[0]
+        while item.parent() is not None:
+            item = item.parent()
+        waarde = item.data(0, PROJECT_ID)
+        return waarde if isinstance(waarde, str) else None
+
+    def _gekozen_project(self) -> Project | None:
+        return self._projecten.get(self._gekozen_id() or "")
+
+    def _knoppen_bijwerken(self) -> None:
+        project = self._gekozen_project()
+        if project is None:
+            self.toon_gebied.setEnabled(False)
+            self.toon_gebied.setToolTip(KIES_EERST)
+            self.gebied_aanpassen.setEnabled(False)
+            self.gebied_aanpassen.setToolTip(KIES_EERST)
+            return
+        geen_gebied = project.area_kind == "none"
+        self.toon_gebied.setEnabled(not geen_gebied and not self.gebied_bezig)
+        self.toon_gebied.setToolTip(GEEN_GEBIED_TIP if geen_gebied else "")
+        self.gebied_aanpassen.setEnabled(True)
+        self.gebied_aanpassen.setToolTip("")
+
+    def _gebied_aanpassen(self) -> None:
+        project = self._gekozen_project()
+        if project is not None:
+            self._open_url(project_url(project.id))
+
+    def _toon_gebied(self) -> None:
+        project = self._gekozen_project()
+        if project is None or project.area_kind == "none" or self.gebied_bezig:
+            return
+        self.gebied_bezig = True
+        self._knoppen_bijwerken()
+        client = self._client
+
+        def werk(task: QgsTask):
+            return catalog.project_shape(client, project.id)
+
+        def klaar(fout: BaseException | None, geometrie) -> None:
+            self.gebied_bezig = False
+            self._knoppen_bijwerken()
+            if fout is not None:
+                self._melding(foutmelding(fout))
+            elif geometrie is None:
+                self._melding(GEEN_GEBIED_MELDING)
+            else:
+                self._gebied_tekenen(project, geometrie)
+
+        self._beheer.start("motomo: gebied ophalen", werk, klaar)
+
+    def _gebied_tekenen(self, project: Project, geometrie: dict) -> None:
+        wkt = geojson_to_wkt(geometrie)
+        vorm = QgsGeometry.fromWkt(wkt) if wkt else QgsGeometry()
+        if vorm.isNull() or vorm.isEmpty():
+            self._melding(ONVERWACHT_GEBIED)
+            return
+        naam = f"motomo: gebied {project.name}"
+        laag = eigen_gebiedslaag(project.id)
+        if laag is None:
+            laag = QgsVectorLayer("MultiPolygon?crs=EPSG:4326", naam, "memory")
+            laag.setCustomProperty(EIGENSCHAP, project.id)
+            QgsProject.instance().addMapLayer(laag)
+        else:
+            laag.setName(naam)
+            laag.dataProvider().truncate()  # alleen de eigen laag van de plugin
+        veld = QgsFeature(laag.fields())
+        veld.setGeometry(vorm)
+        laag.dataProvider().addFeatures([veld])
+        laag.updateExtents()
+        laag.triggerRepaint()
+        self._toon_op_kaart(laag.extent())
+
+
+def eigen_gebiedslaag(project_id: str) -> QgsVectorLayer | None:
+    """De gebiedslaag die de plugin zelf voor dit project maakte, herkend aan een eigenschap."""
+    for laag in QgsProject.instance().mapLayers().values():
+        if laag.customProperty(EIGENSCHAP) == project_id:
+            return laag
+    return None

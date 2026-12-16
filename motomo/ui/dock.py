@@ -3,17 +3,33 @@ from qgis.gui import QgsDockWidget
 from qgis.PyQt.QtWidgets import QTabWidget, QVBoxLayout, QWidget
 
 from .login_panel import LoginPanel
+from .projects_tab import ProjectsTab
 from .register_tab import RegisterTab
 
 
 class MotomoDock(QgsDockWidget):
-    def __init__(self, session, client, melding, kaartbeeld=lambda: None, parent=None):
+    def __init__(
+        self, session, client, melding, kaartbeeld=lambda: None, toon_op_kaart=lambda extent: None, parent=None
+    ):
         super().__init__("motomo", parent)
         self.setObjectName("MotomoDock")
         self.tabs = QTabWidget(self)
         self.register = RegisterTab(client, melding, kaartbeeld, parent=self)
         self.tabs.addTab(self.register, "Register")
         self.login = LoginPanel(session, self)
+        self.projecten = ProjectsTab(
+            client,
+            melding,
+            ingelogd=lambda: session.session() is not None,
+            inloggen=self.login.inloggen.click,
+            in_catalogus=self.register.markeer_in_catalogus,
+            toon_op_kaart=toon_op_kaart,
+            parent=self,
+        )
+        self.tabs.addTab(self.projecten, "Mijn projecten")
+        self.login.sessie_gewijzigd.connect(self.projecten.sessie_bijgewerkt)
+        self.login.sessie_verlopen.connect(lambda _: self.projecten.sessie_bijgewerkt())
+        self.projecten.sessie_bijgewerkt()
         inhoud = QWidget(self)
         kolom = QVBoxLayout(inhoud)
         kolom.setContentsMargins(0, 0, 0, 0)
@@ -24,9 +40,11 @@ class MotomoDock(QgsDockWidget):
     def closeEvent(self, event) -> None:
         # Een gesloten dock heeft geen lopende aanvragen meer; het tabblad laadt opnieuw bij het volgende tonen.
         self.register.annuleer()
+        self.projecten.annuleer()
         super().closeEvent(event)
 
     def shutdown(self) -> None:
         """Bij het uitladen van de plugin: alle lopende taken afbreken en niets meer terugkoppelen."""
         self.register.sluit()
+        self.projecten.sluit()
         self.login.shutdown()

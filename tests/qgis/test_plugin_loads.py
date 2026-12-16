@@ -18,14 +18,15 @@ def test_classfactory_geeft_plugin(iface):
     assert hasattr(plugin, "unload")
 
 
-def test_initgui_maakt_dock_met_het_register_als_eerste_tabblad(iface):
+def test_initgui_maakt_dock_met_het_register_en_mijn_projecten(iface):
     plugin = classFactory(iface)
     plugin.initGui()
     dock = find_dock(iface)
     assert dock is not None
     assert isinstance(dock.tabs, QTabWidget)
-    assert dock.tabs.count() == 1
+    assert dock.tabs.count() == 2
     assert dock.tabs.tabText(0) == "Register"
+    assert dock.tabs.tabText(1) == "Mijn projecten"
     plugin.unload()
 
 

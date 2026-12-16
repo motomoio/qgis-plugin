@@ -7,6 +7,7 @@ from .auth.oauth import OAuthSession
 from .auth.store import QgsAuthStore
 from .ui.dock import MotomoDock
 from .ui.login_panel import BrowserOpener
+from .ui.projects_tab import zoom_naar_wgs84
 from .ui.register_tab import kaartbeeld_wgs84
 
 
@@ -26,6 +27,7 @@ class MotomoPlugin:
             ApiClient(transport, self.session),
             self._melding,
             self._kaartbeeld,
+            self._toon_op_kaart,
             self.iface.mainWindow(),
         )
         self.iface.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.dock)
@@ -35,6 +37,9 @@ class MotomoPlugin:
 
     def _kaartbeeld(self):
         return kaartbeeld_wgs84(self.iface.mapCanvas())
+
+    def _toon_op_kaart(self, extent):
+        zoom_naar_wgs84(self.iface.mapCanvas(), extent)
 
     def unload(self):
         if self.dock is None:
