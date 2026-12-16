@@ -143,8 +143,8 @@ def test_annuleren_tijdens_het_pollen_laat_geen_bestand_achter(tmp_path):
     class Annuleert(FakeTransport):
         taak = None
 
-        def request(self, method, url, headers, body, timeout_s=30):
-            antwoord = super().request(method, url, headers, body, timeout_s)
+        def download(self, method, url, headers, path, **kw):
+            antwoord = super().download(method, url, headers, path, **kw)
             if len(self.calls) == 3:  # de tweede poll
                 self.taak.cancel()
             return antwoord

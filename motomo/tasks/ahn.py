@@ -109,6 +109,8 @@ class AhnTask(QgsTask):
 
     def run(self) -> bool:
         try:
+            if not self._folder.is_dir():
+                raise UitsnedeFout(MAP_ONTBREEKT)
             geometry = self._geometry
             if self._project_id is not None:
                 geometry = catalog.project_shape(self._client, self._project_id)
@@ -125,11 +127,23 @@ class AhnTask(QgsTask):
             if self.isCanceled():
                 raise _Geannuleerd
             self.aangevraagd.emit(cutout)
-            self.pad = self._schrijf(self._ophalen(cutout))
+            tijdelijk = self._tijdelijk_bestand()
+            try:
+                self._ophalen(cutout, tijdelijk)
+                if self.isCanceled():
+                    raise _Geannuleerd
+                self.pad = self._hernoem(tijdelijk)
+            finally:
+                try:
+                    os.unlink(tijdelijk)  # na een geslaagde hernoeming is er niets meer te ruimen
+                except OSError:
+                    pass
             return True
         except _Geannuleerd:
             return False
         except Exception as fout:  # noqa: BLE001 - elke fout wordt een melding, nooit een traceback in QGIS
+            if self.isCanceled():  # een afgebroken download of aanvraag is geen fout voor de gebruiker
+                return False
             self.fout = fout
             return False
 
@@ -145,15 +159,20 @@ class AhnTask(QgsTask):
                 herhalingen[0] += 1
                 self._wacht(fout.retry_after_s or STANDAARD_BEZET_WACHT_S)
 
-    def _ophalen(self, cutout: raster.Cutout) -> bytes:
+    def _ophalen(self, cutout: raster.Cutout, tijdelijk: Path) -> None:
+        """Pollt tot de GeoTIFF in `tijdelijk` staat. Elke poll is één GET: een 200 verbruikt de link, dus die
+        stroomt meteen naar het bestand (zie raster.poll_cutout_to_file)."""
         begin = self._monotonic()
         herhalingen = [0]
         while True:
             if self.isCanceled():
                 raise _Geannuleerd
-            antwoord = self._herhaal_bij_bezet(lambda: raster.poll_cutout(self._client, cutout.url), herhalingen)
-            if isinstance(antwoord, bytes):
-                return antwoord
+            antwoord = self._herhaal_bij_bezet(
+                lambda: raster.poll_cutout_to_file(self._client, cutout.url, tijdelijk, geannuleerd=self.isCanceled),
+                herhalingen,
+            )
+            if antwoord is None:
+                return
             if self._monotonic() - begin + antwoord > self._max_wacht_s:
                 raise ApiError(0, TIJDSLIMIET, TIJDSLIMIET_TEKST)
             self._wacht(antwoord)
@@ -171,10 +190,16 @@ class AhnTask(QgsTask):
         if self.isCanceled():
             raise _Geannuleerd
 
-    def _schrijf(self, data: bytes) -> Path:
-        """Schrijft onder een tijdelijke naam in dezelfde map en hernoemt pas als alles er staat."""
-        if not self._folder.is_dir():
-            raise UitsnedeFout(MAP_ONTBREEKT)
+    def _tijdelijk_bestand(self) -> Path:
+        """Een eigen tijdelijke naam in de doelmap: wat daar niet door onszelf is hernoemd, ruimen we op."""
+        try:
+            fd, naam = tempfile.mkstemp(dir=self._folder, prefix=".ahn-", suffix=".part")
+        except OSError as fout:
+            raise UitsnedeFout(f"In {self._folder} schrijven is mislukt: {fout.strerror or fout}.") from None
+        os.close(fd)
+        return Path(naam)
+
+    def _hernoem(self, tijdelijk: Path) -> Path:
         tijd = self._now().strftime("%Y%m%d-%H%M%S")
         basis = f"ahn-{self._variant}-{stap_tekst(self._step_m)}m-{tijd}"
         doel = self._folder / f"{basis}.tif"
@@ -182,23 +207,10 @@ class AhnTask(QgsTask):
         while doel.exists():
             teller += 1
             doel = self._folder / f"{basis}-{teller}.tif"
-        tijdelijk: str | None = None
         try:
-            with tempfile.NamedTemporaryFile(dir=self._folder, suffix=".part", delete=False) as bestand:
-                tijdelijk = bestand.name
-                bestand.write(data)
-            if self.isCanceled():
-                raise _Geannuleerd
             os.rename(tijdelijk, doel)
-            tijdelijk = None
         except OSError as fout:
             raise UitsnedeFout(f"De uitsnede opslaan in {self._folder} is mislukt: {fout.strerror or fout}.") from None
-        finally:
-            if tijdelijk is not None:
-                try:
-                    os.unlink(tijdelijk)
-                except OSError:
-                    pass
         return doel
 
     # -- hoofdthread -------------------------------------------------------------------------------------

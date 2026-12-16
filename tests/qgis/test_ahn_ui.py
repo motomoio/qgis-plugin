@@ -2,6 +2,7 @@
 """De knop "AHN" in het tabblad Mijn projecten en het venster ervan."""
 
 import threading
+from pathlib import Path
 
 import pytest
 from fakes import json_response
@@ -41,6 +42,13 @@ class RasterRoutes(Routes):
                 antwoord = antwoord()
             return antwoord
         return super().request(method, url, headers, body, timeout_s)
+
+    def download(self, method, url, headers, path, *, stil_s=30, geannuleerd=None):
+        antwoord = self.request(method, url, headers, None)
+        if antwoord.status == 200:
+            Path(path).write_bytes(antwoord.body)
+            return Response(200, antwoord.headers, b"")
+        return antwoord
 
 
 class AhnOpzet(Opzet):
