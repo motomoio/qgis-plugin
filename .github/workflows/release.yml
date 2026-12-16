@@ -1,0 +1,77 @@
+name: release
+
+# Op een tag v<versie>: eerst dezelfde tests als ci.yml, dan de zip als GitHub-release, en daarna
+# (alleen als het geheim QGIS_PLUGINS_TOKEN gezet is) de upload naar plugins.qgis.org.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    runs-on: ubuntu-latest
+    needs: [tests]
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Controleer dat de tag gelijk is aan version in metadata.txt
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          versie="$(sed -n 's/^version=//p' motomo/metadata.txt | head -n 1)"
+          if [ "$TAG" != "v$versie" ]; then
+            echo "tag $TAG is niet gelijk aan v$versie (version in motomo/metadata.txt)" >&2
+            exit 1
+          fi
+          echo "tag en metadata.txt komen overeen: $TAG"
+
+      - name: Pak de zip
+        run: |
+          scripts/package.sh
+          unzip -l dist/motomo-*.zip
+
+      - name: Maak de GitHub-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" dist/motomo-*.zip --title "motomo $TAG" --notes-file CHANGELOG.md --prerelease
+
+      - name: Controleer of het uploadgeheim gezet is
+        id: token
+        env:
+          QGIS_PLUGINS_TOKEN: ${{ secrets.QGIS_PLUGINS_TOKEN }}
+        run: |
+          if [ -n "$QGIS_PLUGINS_TOKEN" ]; then
+            echo "gezet=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "gezet=false" >> "$GITHUB_OUTPUT"
+            echo "Geheim QGIS_PLUGINS_TOKEN is niet gezet: upload naar plugins.qgis.org overgeslagen; de workflow eindigt bij de GitHub-release."
+          fi
+
+      - name: Upload naar plugins.qgis.org
+        if: steps.token.outputs.gezet == 'true'
+        env:
+          QGIS_PLUGINS_TOKEN: ${{ secrets.QGIS_PLUGINS_TOKEN }}
+        run: |
+          # Token per plugin (https://plugins.qgis.org/motomo/tokens/); de plugin moet er al zijn (eerste upload via het webformulier).
+          zip="$(ls dist/motomo-*.zip)"
+          for url in \
+            https://plugins.qgis.org/plugins/api/motomo/version/add/ \
+            https://plugins.qgis.org/plugins/motomo/version/add/api/; do
+            code="$(curl -sS -o antwoord.txt -w '%{http_code}' -X POST \
+              -H "Authorization: Bearer ${QGIS_PLUGINS_TOKEN}" \
+              -F "package=@${zip}" "$url")"
+            echo "$url -> HTTP $code"
+            if [ "$code" != "404" ]; then break; fi
+          done
+          cat antwoord.txt
+          echo
+          case "$code" in 2*) ;; *) exit 1 ;; esac
