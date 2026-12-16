@@ -40,6 +40,7 @@ from ..api.catalog import DbLogin, Entity
 PROJECT_PROPERTY = "motomo/project"
 KEY_PROPERTY = "motomo/key"
 ENTITY_PROPERTY = "motomo/entity"
+TEMP_PROPERTY = "motomo/tijdelijk"  # de groep waarin import_layers de lagen eerst laadt
 GROUP_PROPERTY = "motomo/group"  # de naam van de groep in het bronproject, op een subgroep van de projectgroep
 SCOPE = "motomo"  # QgsProject-eigenschap motomo/removed/p-<project_id>: sleutels die de gebruiker weghaalde
 
@@ -78,6 +79,7 @@ class _Bronlaag:
     layer_id: str
     source: SourceLayer
     tree_index: int  # plaats in de lagenboom van het bronproject
+    group_path: tuple[str, ...] = ()  # de groepen boven de laag in het bronproject, van buiten naar binnen
 
 
 # -- lezen -----------------------------------------------------------------------------------------------
@@ -93,6 +95,18 @@ def missing_layers(qgz: bytes, project: QgsProject, project_id: str) -> list[Sou
     """De lagen uit het `.qgz` die nog niet in het project staan voor dit motomo-project (ook de weggehaalde)."""
     aanwezig = _aanwezige_sleutels(project, project_id)
     return [s for s in read_layers(qgz) if s.key not in aanwezig]
+
+
+def entities_without_layer(sources: Iterable[SourceLayer], entities: Iterable[Entity]) -> list[Entity]:
+    """De entiteiten met een tabel waarvoor het project van motomo geen laag heeft, op tabelnaam (de tabel van de
+    entiteit of een van haar aspecttabellen). Een entiteit zonder tabel heeft nog niets om te tonen en telt niet."""
+    tabellen = {s.table for s in sources}
+    uit = []
+    for e in entities:
+        eigen = {t for t in (e.table, *(a.table for a in e.aspects)) if t}
+        if e.table and not eigen & tabellen:
+            uit.append(e)
+    return uit
 
 
 def removed_keys(project: QgsProject, project_id: str) -> list[str]:
@@ -127,16 +141,16 @@ def _lees(qgz: bytes) -> list[_Bronlaag]:
     boom = wortel.find("layer-tree-group")
     if boom is None:
         raise ProjectFileError("Het QGIS-project heeft geen lagenboom.")
-    in_boom: list[tuple[str, str | None]] = []
+    in_boom: list[tuple[str, tuple[str, ...]]] = []
 
-    def loop(groep, naam: str | None) -> None:
+    def loop(groep, pad: tuple[str, ...]) -> None:
         for kind in groep:
             if kind.tag == "layer-tree-group":
-                loop(kind, kind.get("name"))
+                loop(kind, pad + (kind.get("name") or "",))
             elif kind.tag == "layer-tree-layer" and kind.get("id") in bronnen:
-                in_boom.append((kind.get("id"), naam))
+                in_boom.append((kind.get("id"), pad))
 
-    loop(boom, None)
+    loop(boom, ())
     volgorde = boom.find("custom-order")
     eerst = [i.text for i in volgorde.iter("item")] if volgorde is not None and volgorde.get("enabled") == "1" else []
     plaats = {lid: n for n, (lid, _) in enumerate(in_boom)}
@@ -147,7 +161,9 @@ def _lees(qgz: bytes) -> list[_Bronlaag]:
         bron, naam = bronnen[lid]
         uri = QgsDataSourceUri(bron)
         sleutel = f"{uri.table()}|{uri.geometryColumn()}|{uri.sql()}"
-        uit.append(_Bronlaag(lid, SourceLayer(sleutel, uri.table(), naam, groep_van[lid]), plaats[lid]))
+        pad = groep_van[lid]
+        bron = SourceLayer(sleutel, uri.table(), naam, pad[-1] if pad else None)
+        uit.append(_Bronlaag(lid, bron, plaats[lid], pad))
     return uit
 
 
@@ -217,22 +233,52 @@ def import_layers(
             if not kaartbeeld.isNull() and not kaartbeeld.isEmpty():
                 project.viewSettings().setDefaultViewExtent(kaartbeeld)
 
-    groep = _projectgroep(project, project_id, project_name)
-    for b, laag in zip(nieuw, nieuwe_lagen):
-        laag.setCustomProperty(PROJECT_PROPERTY, project_id)
-        laag.setCustomProperty(KEY_PROPERTY, b.source.key)
-        laag.setCustomProperty(ENTITY_PROPERTY, entiteit_van.get(b.source.table, ""))
-    plaats_in_boom = {b.source.key: b.tree_index for b in bronlagen}
-    for b, laag in sorted(zip(nieuw, nieuwe_lagen), key=lambda paar: paar[0].tree_index):
-        _verplaats(project, laag, _subgroep(groep, b.source.group), plaats_in_boom)
-    project.layerTreeRoot().removeChildNode(tijdelijk)  # leeg: alle lagen zijn verplaatst
-    _tekenvolgorde(project, project_id, [b.source.key for b in bronlagen], {la.id() for la in nieuwe_lagen})
+    groep_bestond = _bestaande_projectgroep(project, project_id) is not None
+    gelukt = False
+    try:
+        groep = _projectgroep(project, project_id, project_name)
+        for b, laag in zip(nieuw, nieuwe_lagen):
+            laag.setCustomProperty(PROJECT_PROPERTY, project_id)
+            laag.setCustomProperty(KEY_PROPERTY, b.source.key)
+            laag.setCustomProperty(ENTITY_PROPERTY, entiteit_van.get(b.source.table, ""))
+        plaats_in_boom = {b.source.key: b.tree_index for b in bronlagen}
+        for b, laag in sorted(zip(nieuw, nieuwe_lagen), key=lambda paar: paar[0].tree_index):
+            _verplaats(project, laag, _subgroep(groep, _doelgroep(b, project_name)), plaats_in_boom)
+        project.layerTreeRoot().removeChildNode(tijdelijk)  # leeg: alle lagen zijn verplaatst
+        _tekenvolgorde(project, project_id, [b.source.key for b in bronlagen], {la.id() for la in nieuwe_lagen})
+        gelukt = True
+    finally:
+        if not gelukt:
+            _ruim_op(project, project_id, groep_bestond)
     toegevoegd = tuple(b.source.key for b in nieuw)
     if weg & set(toegevoegd):
         project.writeEntry(
             SCOPE, _verwijderd_pad(project_id), [k for k in removed_keys(project, project_id) if k not in toegevoegd]
         )
     return ImportResult(toegevoegd, overgeslagen, opnieuw)
+
+
+def _doelgroep(b: _Bronlaag, project_name: str) -> str | None:
+    """De subgroep in de projectgroep. Een hoofdgroep van het bronproject die heet als het project wordt geen
+    subgroep: de lagen daaruit komen direct in de projectgroep (anders `Gelderland/Gelderland`)."""
+    if b.group_path == (project_name,):
+        return None
+    return b.source.group
+
+
+def _ruim_op(project: QgsProject, project_id: str, groep_bestond: bool) -> None:
+    """Na een fout halverwege: de tijdelijke groep met wat erin staat weg, zonder dat het als weghalen door de gebruiker
+    telt, en een projectgroep die deze aanroep maakte en die geen laag kreeg ook."""
+    wortel = project.layerTreeRoot()
+    for groep in [g for g in wortel.findGroups(True) if g.customProperty(TEMP_PROPERTY)]:
+        for knoop in groep.findLayers():
+            if knoop.layer() is not None:
+                for eigenschap in (PROJECT_PROPERTY, KEY_PROPERTY, ENTITY_PROPERTY):
+                    knoop.layer().removeCustomProperty(eigenschap)
+        groep.parent().removeChildNode(groep)
+    groep = _bestaande_projectgroep(project, project_id)
+    if groep is not None and not groep_bestond and not groep.findLayers():
+        groep.parent().removeChildNode(groep)
 
 
 def _entiteit_per_tabel(entities: Iterable[Entity]) -> dict[str, str]:
@@ -263,6 +309,7 @@ def _laad(
         raise ProjectFileError(fout or "Het QGIS-project kon niet worden overgenomen.")
     _zet_authcfg(doc, authcfg)
     tijdelijk = project.layerTreeRoot().addGroup("motomo")
+    tijdelijk.setCustomProperty(TEMP_PROPERTY, "1")
     ok, fout = QgsLayerDefinition.loadLayerDefinition(doc, project, tijdelijk, QgsReadWriteContext())
     geladen = [k.layer() for k in tijdelijk.findLayers()]
     klopt = len(geladen) == len(nieuw) and all(
@@ -300,10 +347,17 @@ def _zet_authcfg(doc: QDomDocument, authcfg: str) -> None:
             element.setAttribute("source", bron(element.attribute("source")))
 
 
-def _projectgroep(project: QgsProject, project_id: str, naam: str) -> QgsLayerTreeGroup:
+def _bestaande_projectgroep(project: QgsProject, project_id: str) -> QgsLayerTreeGroup | None:
     for groep in project.layerTreeRoot().findGroups(True):
         if groep.customProperty(PROJECT_PROPERTY) == project_id:
             return groep
+    return None
+
+
+def _projectgroep(project: QgsProject, project_id: str, naam: str) -> QgsLayerTreeGroup:
+    bestaand = _bestaande_projectgroep(project, project_id)
+    if bestaand is not None:
+        return bestaand
     groep = project.layerTreeRoot().insertGroup(0, naam)
     groep.setCustomProperty(PROJECT_PROPERTY, project_id)
     return groep

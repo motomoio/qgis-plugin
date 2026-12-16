@@ -112,6 +112,24 @@ def met_extra_laag(qgz: bytes) -> bytes:
     return qgz_van(qgs)
 
 
+def met_hoofdgroep(qgz: bytes, naam: str) -> bytes:
+    """zonder-when met alles in één hoofdgroep `naam`, zoals de schrijver van core het project nu maakt; de lagen van
+    Overig staan direct in die hoofdgroep."""
+    import xml.etree.ElementTree as ET
+
+    wortel = ET.fromstring(qgs_van(qgz))
+    boom = wortel.find("layer-tree-group")
+    hoofd = ET.Element("layer-tree-group", {"name": naam, "checked": "Qt::Checked", "expanded": "1"})
+    for kind in [k for k in boom if k.tag == "layer-tree-group"]:
+        boom.remove(kind)
+        if kind.get("name") == "Overig":
+            hoofd.extend(list(kind))
+        else:
+            hoofd.append(kind)
+    boom.insert(0, hoofd)
+    return qgz_van(ET.tostring(wortel, encoding="unicode"))
+
+
 def met_filter(qgz: bytes) -> bytes:
     """zonder-when met een filter op Wegdeel, zoals de schrijver van core het zet (` sql=` als laatste)."""
     qgs = qgs_van(qgz)
@@ -417,6 +435,93 @@ def test_het_wachtwoord_staat_niet_in_het_opgeslagen_project(project, tmp_path):
     assert f"authcfg={AUTHCFG}" in inhoud
     assert not re.search(r"\b(user|password)=", inhoud)
     assert WACHTWOORD not in inhoud
+
+
+# -- een hoofdgroep met de projectnaam en opruimen -------------------------------------------------------
+
+
+def test_een_hoofdgroep_met_de_projectnaam_wordt_geen_subgroep(project):
+    zet_op(project, met_hoofdgroep(ZONDER_WHEN, "Gelderland"), naam="Gelderland")
+    [groep] = projectgroepen(project)
+    assert groep.name() == "Gelderland"
+    subgroepen = [k.name() for k in groep.children() if isinstance(k, QgsLayerTreeGroup)]
+    assert subgroepen == ["BAG", "BGT", "Kadaster"]
+    direct = [k.name() for k in groep.children() if isinstance(k, QgsLayerTreeLayer)]
+    assert direct == ["Meetpunt", "Wijk <'Oost'>", "gebruik", "x"]
+
+
+def test_een_hoofdgroep_met_een_andere_naam_blijft_een_subgroep(project):
+    zet_op(project, met_hoofdgroep(ZONDER_WHEN, "Regio"), naam="Gelderland")
+    [groep] = projectgroepen(project)
+    assert [k.name() for k in groep.children() if isinstance(k, QgsLayerTreeGroup)] == [
+        "BAG",
+        "BGT",
+        "Kadaster",
+        "Regio",
+    ]
+
+
+def test_een_al_dubbel_genest_project_krijgt_niets_erbij_en_niets_verplaatst(project):
+    # Zoals de plugin het eerder deed: de hoofdgroep van het bronproject als subgroep in de projectgroep.
+    bron = met_hoofdgroep(ZONDER_WHEN, "Gelderland")
+    zet_op(project, bron, naam="Gelderland")
+    [groep] = projectgroepen(project)
+    dubbel = groep.addGroup("Gelderland")
+    for knoop in [k for k in groep.children() if isinstance(k, QgsLayerTreeLayer)]:
+        dubbel.addChildNode(knoop.clone())
+        groep.removeChildNode(knoop)
+    voor = boom_beeld(project)
+    uitkomst = zet_op(project, bron, naam="Gelderland")
+    assert uitkomst.added == ()
+    assert boom_beeld(project) == voor
+
+
+def boom_beeld(project):
+    def loop(knoop, pad):
+        for kind in knoop.children():
+            if isinstance(kind, QgsLayerTreeGroup):
+                yield from loop(kind, pad + (kind.name(),))
+            else:
+                yield pad + (kind.name(),)
+
+    return list(loop(project.layerTreeRoot(), ()))
+
+
+def test_een_fout_na_het_laden_laat_geen_tijdelijke_groep_en_geen_verwijderingen_achter(project, monkeypatch):
+    def stuk(*a, **kw):
+        raise RuntimeError("stuk")
+
+    monkeypatch.setattr(layers, "_verplaats", stuk)
+    with pytest.raises(RuntimeError):
+        zet_op(project)
+    assert [g.name() for g in project.layerTreeRoot().findGroups(True)] in ([], ["Utrecht"])
+    assert motomo_lagen(project) == []
+    assert layers.removed_keys(project, PID) == []
+
+
+def test_een_fout_bij_de_tekenvolgorde_ruimt_de_tijdelijke_groep_op(project, monkeypatch):
+    def stuk(*a, **kw):
+        raise RuntimeError("stuk")
+
+    monkeypatch.setattr(layers, "_tekenvolgorde", stuk)
+    with pytest.raises(RuntimeError):
+        zet_op(project)
+    assert "motomo" not in [g.name() for g in project.layerTreeRoot().findGroups(True)]
+
+
+# -- entiteiten zonder laag ------------------------------------------------------------------------------
+
+
+def test_entiteiten_zonder_laag_op_tabelnaam_met_aspecten():
+    bronlagen = layers.read_layers(ZONDER_WHEN)
+    entiteiten = [
+        Entity("pand", "Pand", "geometrie", "pand_actueel", None, (), ()),  # tabel in het project
+        Entity("x", "Iets", None, "ander", None, (Aspect("a", "A", "wijk__x", None),), ()),  # via een aspecttabel
+        Entity("fauna", "Faunavoorzieningen", "geometrie", "faunavoorziening", None, (), ()),
+        Entity("leeg", "Nog niet gevuld", None, None, None, (), ()),  # geen tabel: niets te zeggen
+        Entity("zonder_titel", None, "geometrie", "zonder_titel", None, (), ()),
+    ]
+    assert [e.entity for e in layers.entities_without_layer(bronlagen, entiteiten)] == ["fauna", "zonder_titel"]
 
 
 # -- de login op de database -----------------------------------------------------------------------------
