@@ -1,0 +1,412 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Lagen uit het QGIS-project van motomo (`.qgz`) overnemen in het open project, en bijhouden wat er al staat.
+
+De weg is gemeten (docs/METING.md, "Laag-overname"): het `.qgz` wordt ingelezen in een tweede QgsProject met
+DontResolveLayers, de lagen gaan via `QgsLayerDefinition` (een QLR-document) naar het open project, en `authcfg` komt
+in de bron van dat document vóór er een laag bestaat die verbinding kan maken. Zo blijven stijl, stijlen, filter en
+naam behouden. De tekenvolgorde (`<custom-order>`) en de groepen zet deze module zelf.
+
+Herkennen gaat alleen op de eigenschappen `motomo/project` en `motomo/key`, nooit op een laag- of groepsnaam. Een
+bestaande laag wordt nooit aangeraakt. `read_layers` en `missing_layers` mogen buiten de hoofdthread (ze lezen alleen
+XML en de lagen van het project); `import_layers` niet: die wijzigt het project.
+"""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import zipfile
+from collections.abc import Collection, Iterable
+from dataclasses import dataclass
+from io import BytesIO
+from xml.etree import ElementTree as ET
+
+from qgis.core import (
+    Qgis,
+    QgsDataSourceUri,
+    QgsLayerDefinition,
+    QgsLayerTreeGroup,
+    QgsLayerTreeLayer,
+    QgsMapLayer,
+    QgsProject,
+    QgsReadWriteContext,
+)
+from qgis.PyQt.QtXml import QDomDocument
+
+from ..api.catalog import Entity
+
+PROJECT_PROPERTY = "motomo/project"
+KEY_PROPERTY = "motomo/key"
+ENTITY_PROPERTY = "motomo/entity"
+GROUP_PROPERTY = "motomo/group"  # de naam van de groep in het bronproject, op een subgroep van de projectgroep
+SCOPE = "motomo"  # QgsProject-eigenschap motomo/removed/p-<project_id>: sleutels die de gebruiker weghaalde
+
+
+class ProjectFileError(Exception):
+    """Het `.qgz` is geen leesbaar QGIS-project."""
+
+
+@dataclass(frozen=True)
+class SourceLayer:
+    key: str  # "<tabel>|<geometriekolom>|<filter>"
+    table: str
+    name: str
+    group: str | None
+
+
+@dataclass(frozen=True)
+class ImportResult:
+    added: tuple[str, ...]
+    skipped_present: tuple[str, ...]
+    offered_again: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class _Bronlaag:
+    layer_id: str
+    source: SourceLayer
+    tree_index: int  # plaats in de lagenboom van het bronproject
+
+
+# -- lezen -----------------------------------------------------------------------------------------------
+
+
+def read_layers(qgz: bytes) -> list[SourceLayer]:
+    """De lagen van het project in tekenvolgorde (van boven naar onder): eerst `<custom-order>`, dan de rest
+    (tabellen zonder geometrie) in de volgorde van de lagenboom."""
+    return [b.source for b in _lees(qgz)]
+
+
+def missing_layers(qgz: bytes, project: QgsProject, project_id: str) -> list[SourceLayer]:
+    """De lagen uit het `.qgz` die nog niet in het project staan voor dit motomo-project (ook de weggehaalde)."""
+    aanwezig = _aanwezige_sleutels(project, project_id)
+    return [s for s in read_layers(qgz) if s.key not in aanwezig]
+
+
+def removed_keys(project: QgsProject, project_id: str) -> list[str]:
+    """De sleutels van lagen die de gebruiker uit dit motomo-project weghaalde."""
+    waarden, _ = project.readListEntry(SCOPE, _verwijderd_pad(project_id), [])
+    return list(waarden)
+
+
+def project_ids_in(project: QgsProject) -> set[str]:
+    """De motomo-projecten die in het project zijn opgezet: een groep of een laag met `motomo/project`."""
+    ids = {g.customProperty(PROJECT_PROPERTY) for g in project.layerTreeRoot().findGroups(True)}
+    ids |= {la.customProperty(PROJECT_PROPERTY) for la in project.mapLayers().values()}
+    return {i for i in ids if isinstance(i, str) and i}
+
+
+def _verwijderd_pad(project_id: str) -> str:
+    # Elk deel van het pad wordt een XML-element in het project: een uuid mag niet met een cijfer beginnen.
+    return f"removed/p-{project_id}"
+
+
+def _lees(qgz: bytes) -> list[_Bronlaag]:
+    qgs = _qgs_tekst(qgz)
+    try:
+        wortel = ET.fromstring(qgs)
+    except ET.ParseError as fout:
+        raise ProjectFileError("Het QGIS-project is geen geldige XML.") from fout
+    bronnen = {}
+    for laag in wortel.iter("maplayer"):
+        lid = laag.findtext("id")
+        if lid:
+            bronnen[lid] = (laag.findtext("datasource") or "", laag.findtext("layername") or "")
+    boom = wortel.find("layer-tree-group")
+    if boom is None:
+        raise ProjectFileError("Het QGIS-project heeft geen lagenboom.")
+    in_boom: list[tuple[str, str | None]] = []
+
+    def loop(groep, naam: str | None) -> None:
+        for kind in groep:
+            if kind.tag == "layer-tree-group":
+                loop(kind, kind.get("name"))
+            elif kind.tag == "layer-tree-layer" and kind.get("id") in bronnen:
+                in_boom.append((kind.get("id"), naam))
+
+    loop(boom, None)
+    volgorde = boom.find("custom-order")
+    eerst = [i.text for i in volgorde.iter("item")] if volgorde is not None and volgorde.get("enabled") == "1" else []
+    plaats = {lid: n for n, (lid, _) in enumerate(in_boom)}
+    groep_van = dict(in_boom)
+    ids = [lid for lid in eerst if lid in plaats] + [lid for lid, _ in in_boom if lid not in set(eerst)]
+    uit = []
+    for lid in ids:
+        bron, naam = bronnen[lid]
+        uri = QgsDataSourceUri(bron)
+        sleutel = f"{uri.table()}|{uri.geometryColumn()}|{uri.sql()}"
+        uit.append(_Bronlaag(lid, SourceLayer(sleutel, uri.table(), naam, groep_van[lid]), plaats[lid]))
+    return uit
+
+
+def _qgs_tekst(qgz: bytes) -> str:
+    try:
+        with zipfile.ZipFile(BytesIO(qgz)) as zip_:
+            namen = [n for n in zip_.namelist() if n.lower().endswith(".qgs")]
+            if not namen:
+                raise ProjectFileError("Het QGIS-project bevat geen .qgs.")
+            return zip_.read(namen[0]).decode("utf-8")
+    except (zipfile.BadZipFile, UnicodeDecodeError) as fout:
+        raise ProjectFileError("Het QGIS-project is geen geldig .qgz.") from fout
+
+
+def _aanwezige_sleutels(project: QgsProject, project_id: str) -> set[str]:
+    return {la.customProperty(KEY_PROPERTY) for la in _motomo_lagen(project, project_id)}
+
+
+def _motomo_lagen(project: QgsProject, project_id: str) -> list[QgsMapLayer]:
+    return [la for la in project.mapLayers().values() if la.customProperty(PROJECT_PROPERTY) == project_id]
+
+
+# -- overnemen -------------------------------------------------------------------------------------------
+
+
+def import_layers(
+    qgz: bytes,
+    project: QgsProject,
+    project_id: str,
+    project_name: str,
+    authcfg: str,
+    only: Collection[str] | None = None,
+    *,
+    entities: Iterable[Entity] = (),
+) -> ImportResult:
+    """Voegt de ontbrekende lagen toe in de groep van het project. Zonder `only` alles wat ontbreekt behalve wat de
+    gebruiker weghaalde (dat komt in `offered_again`); met `only` precies die sleutels, ook als ze weggehaald waren.
+    Alleen op de hoofdthread."""
+    bronlagen = _lees(qgz)
+    aanwezig = _aanwezige_sleutels(project, project_id)
+    weg = set(removed_keys(project, project_id))
+    overgeslagen = tuple(b.source.key for b in bronlagen if b.source.key in aanwezig)
+    ontbrekend = [b for b in bronlagen if b.source.key not in aanwezig]
+    if only is None:
+        nieuw = [b for b in ontbrekend if b.source.key not in weg]
+        opnieuw = tuple(b.source.key for b in ontbrekend if b.source.key in weg)
+    else:
+        gevraagd = set(only)
+        nieuw = [b for b in ontbrekend if b.source.key in gevraagd]
+        opnieuw = ()
+    if not nieuw:
+        return ImportResult((), overgeslagen, opnieuw)
+
+    leeg = not project.mapLayers() and not project.isDirty()
+    entiteit_van = _entiteit_per_tabel(entities)
+    with tempfile.TemporaryDirectory(prefix="motomo-") as map_:
+        pad = os.path.join(map_, "motomo.qgz")
+        with open(pad, "wb") as bestand:
+            bestand.write(qgz)
+        bron = QgsProject()
+        if not bron.read(pad, Qgis.ProjectReadFlags(Qgis.ProjectReadFlag.DontResolveLayers)):
+            raise ProjectFileError("Het QGIS-project kon niet worden gelezen.")
+        nieuwe_lagen, tijdelijk = _laad(bron, nieuw, project, authcfg)
+        if leeg:
+            project.setCrs(bron.crs())
+            kaartbeeld = bron.viewSettings().defaultViewExtent()
+            if not kaartbeeld.isNull() and not kaartbeeld.isEmpty():
+                project.viewSettings().setDefaultViewExtent(kaartbeeld)
+
+    groep = _projectgroep(project, project_id, project_name)
+    for b, laag in zip(nieuw, nieuwe_lagen):
+        laag.setCustomProperty(PROJECT_PROPERTY, project_id)
+        laag.setCustomProperty(KEY_PROPERTY, b.source.key)
+        laag.setCustomProperty(ENTITY_PROPERTY, entiteit_van.get(b.source.table, ""))
+    plaats_in_boom = {b.source.key: b.tree_index for b in bronlagen}
+    for b, laag in sorted(zip(nieuw, nieuwe_lagen), key=lambda paar: paar[0].tree_index):
+        _verplaats(project, laag, _subgroep(groep, b.source.group), plaats_in_boom)
+    project.layerTreeRoot().removeChildNode(tijdelijk)  # leeg: alle lagen zijn verplaatst
+    _tekenvolgorde(project, project_id, [b.source.key for b in bronlagen], {la.id() for la in nieuwe_lagen})
+    toegevoegd = tuple(b.source.key for b in nieuw)
+    if weg & set(toegevoegd):
+        project.writeEntry(
+            SCOPE, _verwijderd_pad(project_id), [k for k in removed_keys(project, project_id) if k not in toegevoegd]
+        )
+    return ImportResult(toegevoegd, overgeslagen, opnieuw)
+
+
+def _entiteit_per_tabel(entities: Iterable[Entity]) -> dict[str, str]:
+    uit: dict[str, str] = {}
+    for e in entities:
+        if e.table:
+            uit[e.table] = e.entity
+        for a in e.aspects:
+            if a.table:
+                uit[a.table] = e.entity
+    return uit
+
+
+def _laad(
+    bron: QgsProject, nieuw: list[_Bronlaag], project: QgsProject, authcfg: str
+) -> tuple[list[QgsMapLayer], QgsLayerTreeGroup]:
+    """Laadt de lagen via een QLR-document met authcfg in de bron, in een tijdelijke groep die de aanroeper leeg
+    haalt en weghaalt. Geeft de lagen in de volgorde van `nieuw`."""
+    knopen = []
+    for b in nieuw:
+        knoop = bron.layerTreeRoot().findLayer(b.layer_id)
+        if knoop is None:
+            raise ProjectFileError("Het QGIS-project is onvolledig.")
+        knopen.append(knoop)
+    doc = QDomDocument("qgis-layer-definition")
+    ok, fout = QgsLayerDefinition.exportLayerDefinition(doc, knopen, QgsReadWriteContext())
+    if not ok:
+        raise ProjectFileError(fout or "Het QGIS-project kon niet worden overgenomen.")
+    _zet_authcfg(doc, authcfg)
+    tijdelijk = project.layerTreeRoot().addGroup("motomo")
+    ok, fout = QgsLayerDefinition.loadLayerDefinition(doc, project, tijdelijk, QgsReadWriteContext())
+    geladen = [k.layer() for k in tijdelijk.findLayers()]
+    klopt = len(geladen) == len(nieuw) and all(
+        la is not None and la.name() == b.source.name for la, b in zip(geladen, nieuw)
+    )
+    if not ok or not klopt:
+        project.layerTreeRoot().removeChildNode(tijdelijk)  # haalt ook wat wel geladen was weer weg
+        raise ProjectFileError(fout or "Het QGIS-project kon niet worden overgenomen.")
+    return geladen, tijdelijk
+
+
+def _zet_authcfg(doc: QDomDocument, authcfg: str) -> None:
+    """Zet `authcfg` in elke laagbron van het document; een login in de bron (die er niet hoort) gaat eruit."""
+
+    def bron(tekst: str) -> str:
+        uri = QgsDataSourceUri(tekst)
+        uri.setUsername("")
+        uri.setPassword("")
+        uri.setAuthConfigId(authcfg)
+        return uri.uri(False)
+
+    bronnen = doc.elementsByTagName("datasource")
+    for i in range(bronnen.count()):
+        element = bronnen.at(i).toElement()
+        tekst = element.text()
+        if "table=" not in tekst:
+            continue
+        while element.hasChildNodes():
+            element.removeChild(element.firstChild())
+        element.appendChild(doc.createTextNode(bron(tekst)))
+    boom = doc.elementsByTagName("layer-tree-layer")
+    for i in range(boom.count()):
+        element = boom.at(i).toElement()
+        if "table=" in element.attribute("source"):
+            element.setAttribute("source", bron(element.attribute("source")))
+
+
+def _projectgroep(project: QgsProject, project_id: str, naam: str) -> QgsLayerTreeGroup:
+    for groep in project.layerTreeRoot().findGroups(True):
+        if groep.customProperty(PROJECT_PROPERTY) == project_id:
+            return groep
+    groep = project.layerTreeRoot().insertGroup(0, naam)
+    groep.setCustomProperty(PROJECT_PROPERTY, project_id)
+    return groep
+
+
+def _subgroep(groep: QgsLayerTreeGroup, naam: str | None) -> QgsLayerTreeGroup:
+    if naam is None:
+        return groep
+    for kind in groep.children():
+        if isinstance(kind, QgsLayerTreeGroup) and kind.customProperty(GROUP_PROPERTY) == naam:
+            return kind
+    sub = groep.addGroup(naam)
+    sub.setCustomProperty(GROUP_PROPERTY, naam)
+    return sub
+
+
+def _verplaats(project: QgsProject, laag: QgsMapLayer, doel: QgsLayerTreeGroup, plaats: dict[str, int]) -> None:
+    """Zet de knoop van de laag in `doel`, vóór de eerste motomo-laag die in het bronproject lager in de boom staat."""
+    knoop = project.layerTreeRoot().findLayer(laag.id())
+    eigen = plaats.get(laag.customProperty(KEY_PROPERTY), 0)
+    index = len(doel.children())
+    for n, kind in enumerate(doel.children()):
+        if isinstance(kind, QgsLayerTreeLayer) and kind.layer() is not None and kind.layer() is not laag:
+            andere = plaats.get(kind.layer().customProperty(KEY_PROPERTY))
+            if andere is not None and andere > eigen:
+                index = n
+                break
+    kopie = knoop.clone()
+    doel.insertChildNode(index, kopie)
+    knoop.parent().removeChildNode(knoop)
+
+
+def _tekenvolgorde(project: QgsProject, project_id: str, bronvolgorde: list[str], nieuw: set[str]) -> None:
+    """Zet de nieuwe lagen in de tekenvolgorde naast hun buren uit het bronproject; zonder buren bovenaan. Een project
+    zonder eigen tekenvolgorde krijgt er een die gelijk is aan de huidige, zodat de lagen van de gebruiker niet
+    verschuiven."""
+    wortel = project.layerTreeRoot()
+    huidig = wortel.customLayerOrder() if wortel.hasCustomLayerOrder() else wortel.layerOrder()
+    volgorde = [la for la in huidig if la.id() not in nieuw]
+    per_sleutel: dict[str, list[QgsMapLayer]] = {}
+    for la in project.mapLayers().values():
+        if la.id() in nieuw and la.customProperty(PROJECT_PROPERTY) == project_id:
+            per_sleutel.setdefault(la.customProperty(KEY_PROPERTY), []).append(la)
+
+    def van_project(la: QgsMapLayer, sleutel: str) -> bool:
+        return la.customProperty(PROJECT_PROPERTY) == project_id and la.customProperty(KEY_PROPERTY) == sleutel
+
+    for n, sleutel in enumerate(bronvolgorde):
+        for la in per_sleutel.get(sleutel, []):
+            if not la.isSpatial():
+                continue
+            index = 0
+            for later in bronvolgorde[n + 1 :]:
+                treffer = [i for i, x in enumerate(volgorde) if van_project(x, later)]
+                if treffer:
+                    index = treffer[0]
+                    break
+            else:
+                for eerder in reversed(bronvolgorde[:n]):
+                    treffer = [i for i, x in enumerate(volgorde) if van_project(x, eerder)]
+                    if treffer:
+                        index = treffer[-1] + 1
+                        break
+            volgorde.insert(index, la)
+    wortel.setCustomLayerOrder(volgorde)
+    wortel.setHasCustomLayerOrder(True)
+
+
+# -- bijhouden wat de gebruiker weghaalt -----------------------------------------------------------------
+
+
+class RemovalTracker:
+    """Onthoudt in het project welke motomo-lagen de gebruiker weghaalt (`motomo/removed/<project_id>`), zodat
+    `import_layers` ze niet ongevraagd terugzet. Het project sluiten of een ander openen telt niet als weghalen; een
+    kopie weghalen terwijl het origineel blijft ook niet."""
+
+    def __init__(self, project: QgsProject):
+        self._project = project
+        self._wissen = False
+        project.layersWillBeRemoved.connect(self._weg)
+        project.aboutToBeCleared.connect(self._begin_wissen)
+        project.cleared.connect(self._einde_wissen)
+
+    def detach(self) -> None:
+        for signaal, slot in (
+            (self._project.layersWillBeRemoved, self._weg),
+            (self._project.aboutToBeCleared, self._begin_wissen),
+            (self._project.cleared, self._einde_wissen),
+        ):
+            try:
+                signaal.disconnect(slot)
+            except (TypeError, RuntimeError):
+                pass
+
+    def _begin_wissen(self) -> None:
+        self._wissen = True
+
+    def _einde_wissen(self) -> None:
+        self._wissen = False
+
+    def _weg(self, ids) -> None:
+        if self._wissen:
+            return
+        weg = set(ids)
+        per_project: dict[str, set[str]] = {}
+        for lid in weg:
+            laag = self._project.mapLayer(lid)
+            if laag is None:
+                continue
+            pid, sleutel = laag.customProperty(PROJECT_PROPERTY), laag.customProperty(KEY_PROPERTY)
+            if isinstance(pid, str) and pid and isinstance(sleutel, str) and sleutel:
+                per_project.setdefault(pid, set()).add(sleutel)
+        for pid, sleutels in per_project.items():
+            blijft = {la.customProperty(KEY_PROPERTY) for la in _motomo_lagen(self._project, pid) if la.id() not in weg}
+            lijst = removed_keys(self._project, pid)
+            erbij = [k for k in sorted(sleutels) if k not in blijft and k not in lijst]
+            if erbij:
+                self._project.writeEntry(SCOPE, _verwijderd_pad(pid), lijst + erbij)
