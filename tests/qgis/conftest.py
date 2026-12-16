@@ -17,6 +17,10 @@ class FakeIface:
 
     def __init__(self):
         self.window = QMainWindow()
+        self.brug = None  # de QgsLayerTreeMapCanvasBridge; geen kaart in de meeste tests
+
+    def layerTreeCanvasBridge(self):
+        return self.brug
 
     def mainWindow(self):
         return self.window

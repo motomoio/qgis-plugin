@@ -6,7 +6,8 @@ from pathlib import Path
 
 import pytest
 from fakes import json_response
-from qgis.core import QgsApplication, QgsProject
+from qgis.core import QgsApplication, QgsCoordinateReferenceSystem, QgsProject, QgsVectorLayer
+from qgis.gui import QgsLayerTreeMapCanvasBridge, QgsMapCanvas
 from qgis.PyQt.QtCore import QCoreApplication
 from test_layers import met_extra_laag
 from test_projects_tab import BASIS, ENTITEITEN, PID, Opzet, Routes, pomp, project
@@ -87,6 +88,49 @@ class ZetOpOpzet(Opzet):
 
 
 # -- zet op ----------------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def kaart():
+    """De kaart van QGIS met zijn brug naar de lagenboom. De brug neemt (uitgesteld) het CRS van de eerste laag over
+    in een project zonder lagen, zoals de standaardinstelling "CRS van de eerste laag" in QGIS doet."""
+    canvas = QgsMapCanvas()
+    brug = QgsLayerTreeMapCanvasBridge(QgsProject.instance().layerTreeRoot(), canvas)
+    yield brug
+    brug.deleteLater()
+    canvas.deleteLater()
+
+
+def even_wachten():
+    """Laat de uitgestelde bijwerkingen van de kaart lopen."""
+    for _ in range(20):
+        QCoreApplication.processEvents()
+
+
+def test_een_leeg_project_krijgt_het_crs_van_het_motomo_project_ook_met_de_kaart_erbij(kaart):
+    assert kaart.autoSetupOnFirstLayer()
+    o = ZetOpOpzet()
+    o.tab._kaartbrug = lambda: kaart
+    o.laad()
+    zet_op(o)
+    even_wachten()
+    assert QgsProject.instance().crs().authid() == "EPSG:28992"
+    assert kaart.autoSetupOnFirstLayer()  # na Zet op weer zoals het was
+    QgsProject.instance().addMapLayer(QgsVectorLayer("Point?crs=EPSG:3857", "eigen", "memory"))
+    even_wachten()
+    assert QgsProject.instance().crs().authid() == "EPSG:28992"
+
+
+def test_een_project_met_lagen_van_de_gebruiker_houdt_zijn_crs_ook_met_de_kaart_erbij(kaart):
+    QgsProject.instance().addMapLayer(QgsVectorLayer("Point?crs=EPSG:3857", "eigen", "memory"))
+    even_wachten()
+    QgsProject.instance().setCrs(QgsCoordinateReferenceSystem("EPSG:3857"))
+    o = ZetOpOpzet()
+    o.tab._kaartbrug = lambda: kaart
+    o.laad()
+    zet_op(o)
+    even_wachten()
+    assert QgsProject.instance().crs().authid() == "EPSG:3857"
 
 
 def test_zet_op_haalt_netwerk_op_een_werkthread_en_wijzigt_het_project_op_de_hoofdthread(monkeypatch):
@@ -473,3 +517,32 @@ def test_lege_labels_boven_de_boom_nemen_geen_ruimte():
     assert not o.tab.status.isHidden()  # "Bezig met laden…"
     pomp(lambda: not o.tab.bezig)
     assert o.tab.status.isHidden()
+
+
+LANG = "Faunavoorzieningen langs rijkswegen en rijkswateren: ecoducten, ecotunnels en faunapassages"
+
+
+@pytest.mark.parametrize(
+    "titel, kort",
+    [
+        ("Faunavoorzieningen", "Faunavoorzieningen"),
+        (LANG, "Faunavoorzieningen langs rijkswegen en…"),
+        ("Wegen en water: een heel lange uitleg die niet past", "Wegen en water…"),
+        ("A" * 60, "A" * 39 + "…"),
+        ("x" * 40, "x" * 40),
+    ],
+)
+def test_korte_titel_hooguit_40_tekens(titel, kort):
+    assert projects_tab.korte_titel(titel) == kort
+    assert len(projects_tab.korte_titel(titel)) <= 40
+
+
+def test_een_lange_titel_wordt_ingekort_in_de_melding_en_de_regel():
+    entiteiten = ENTITEITEN_MET_LAAG + [entiteit("fauna", LANG, "faunavoorziening")]
+    projecten = [project(entiteiten=("pand", "perceel", "fauna"), werkgebied=True)]
+    o = ZetOpOpzet(ZetOpRoutes(entities=json_response(200, entiteiten), projects=json_response(200, projecten)))
+    o.laad()
+    zet_op(o)
+    tekst = "9 lagen toegevoegd. Nog geen laag voor: Faunavoorzieningen langs rijkswegen en…"
+    assert o.succes == [tekst]
+    assert o.tab.regel.text() == tekst

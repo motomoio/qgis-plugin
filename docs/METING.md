@@ -13,6 +13,7 @@ Deze meting herhaalt alleen wat de plugin extra nodig heeft.
 ```sh
 scripts/meting/meet.sh /tmp/meting          # ongeveer tien minuten; ruimt eigen containers en netwerk op
 python3 scripts/meting/samenvatting.py /tmp/meting
+scripts/meting/meet-crs.sh /tmp/meting-crs   # het CRS van een leeg project in een echt gestarte QGIS (fix-ronde 2)
 ```
 
 `meet.sh` maakt een eigen CA en een servercertificaat voor `motomo-qgis-meting-pg` (alleen voor deze meting), zet een
@@ -130,13 +131,50 @@ Wat de proef verder opleverde (opgelost in fix-ronde 1): de lagen kwamen in een 
 een hoofdgroep met de projectnaam), één gevulde entiteit had geen laag in het project van motomo zonder dat de plugin
 dat zei, en zonder gekozen project waren de knoppen grijs zonder uitleg.
 
+Daarna, ook door de eigenaar op 2026-12-16, met **QGIS 4.4.0 uit de macOS-installer** tegen dezelfde gehoste
+database: 5 geldige lagen met `sslmode=verify-full` zonder `PGSSLROOTCERT`, de stijl tekende, een tweede "Zet op"
+voegde niets dubbel toe. Eén fout: in een nieuw, onaangeroerd project (0 lagen, EPSG:4326) bleef het project-CRS
+EPSG:4326 in plaats van EPSG:28992 (opgelost in fix-ronde 2, zie hieronder).
+
+### Het CRS van een leeg project (fix-ronde 2)
+
+Gemeten met `scripts/meting/meet-crs.sh`: een echt gestarte QGIS (`xvfb-run qgis --code meet-crs.py`) in
+`qgis/qgis:4.4.0` en `3.44.16`, met de plugin gestart via `classFactory` + `initGui`, een PostGIS onder de hostnaam
+van de fixture zodat de lagen geldig worden, en de fixture `zonder-when` opgezet in een nieuw project (0 lagen,
+EPSG:4326, `isDirty()` onwaar, standaardinstelling "CRS van de eerste laag" = `UseCrsOfFirstLayerAdded`). Elke
+`crsChanged` is vastgelegd met de Python-stapel.
+
+| weg | QGIS vraagt welke transformatie | direct na Zet op | na 3 s | na een eigen laag (EPSG:3857) |
+| --- | --- | --- | --- | --- |
+| zoals vóór de fix | ja (venster, met OK gesloten) | EPSG:4326 | EPSG:4326 | EPSG:4326 |
+| zoals vóór de fix | nee | EPSG:28992 | **EPSG:4326** | EPSG:4326 |
+| met de fix | ja | EPSG:28992 | EPSG:28992 | EPSG:28992 |
+| met de fix | nee | EPSG:28992 | EPSG:28992 | EPSG:28992 |
+
+Gelijk in beide versies. Met de instelling "vooraf ingesteld CRS" (`UsePresetCrs`) bleef EPSG:28992 ook zonder fix.
+
+**Oorzaak:** de plugin zette het CRS goed (`setCrs(EPSG:28992)`), maar de brug tussen lagenboom en kaart van QGIS
+(`QgsLayerTreeMapCanvasBridge`, `autoSetupOnFirstLayer`) neemt bij de eerste lagen in een leeg project uitgesteld,
+in de volgende ronde van de event loop, het CRS van de eerste laag over (de lagen van motomo staan in EPSG:4326) en
+overschrijft daarmee het CRS van het motomo-project; de `crsChanged` naar EPSG:4326 komt met een lege Python-stapel,
+dus uit C++. Opent QGIS een venster voor de transformatie, dan draait die ronde al binnen `setCrs`. In de tests zat
+geen kaart, dus daar bleef het groen.
+
+**Fix:** "Zet op" zet `autoSetupOnFirstLayer` van de brug uit tijdens het opzetten en pas na die uitgestelde ronde
+weer aan (`zonder_crs_van_eerste_laag` in `motomo/ui/projects_tab.py`; de plugin geeft
+`iface.layerTreeCanvasBridge` door). Een project met lagen van de gebruiker houdt zijn CRS: daar zet de plugin geen
+CRS en heeft de brug zijn eerste lagen al gehad. Getest met een echte brug en kaart in `tests/qgis/test_zet_op.py`.
+
+Bijvangst: in een vers profiel vraagt QGIS bij de eerste laag in een ander CRS welke transformatie (RD ↔ WGS 84);
+dat venster hoort bij QGIS en blijft.
+
 ## Open
 
-- **QGIS 4.x op macOS** en **QGIS op Windows** (installer): niet gemeten. Te proberen zonder `PGSSLROOTCERT` in de
-  omgeving: geeft "Zet op in QGIS" geldige lagen? Dat hangt af van of Qt daar de systeemwortels aan QgsAuthManager
-  doorgeeft (Instellingen → Opties → Authenticatie → Certificaatbeheer → Authorities moet de systeemwortels tonen).
-  Lukt het niet: de uitweg is een CA-bundel in de plugin, via `ensure_tls_roots` (zie hierboven), niet
-  `PGSSLROOTCERT`.
+- **QGIS op Windows** (installer): niet gemeten. Te proberen zonder `PGSSLROOTCERT` in de omgeving: geeft "Zet op in
+  QGIS" geldige lagen? Dat hangt af van of Qt daar de systeemwortels aan QgsAuthManager doorgeeft (Instellingen →
+  Opties → Authenticatie → Certificaatbeheer → Authorities moet de systeemwortels tonen). Lukt het niet: de uitweg is
+  een CA-bundel in de plugin, via `ensure_tls_roots` (zie hierboven), niet `PGSSLROOTCERT`. Daar ook nagaan dat een
+  nieuw project EPSG:28992 krijgt.
 - De versie van de gebundelde libpq op Windows en macOS.
 
 ## Niet gemeten
