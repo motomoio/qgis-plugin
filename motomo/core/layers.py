@@ -471,7 +471,7 @@ def _vul(cfg: QgsAuthMethodConfig, login: DbLogin) -> None:
 
 
 class RemovalTracker:
-    """Onthoudt in het project welke motomo-lagen de gebruiker weghaalt (`motomo/removed/<project_id>`), zodat
+    """Onthoudt in het project welke motomo-lagen de gebruiker weghaalt (`motomo/removed/p-<project_id>`), zodat
     `import_layers` ze niet ongevraagd terugzet. Het project sluiten of een ander openen telt niet als weghalen; een
     kopie weghalen terwijl het origineel blijft ook niet."""
 
