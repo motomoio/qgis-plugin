@@ -154,7 +154,6 @@ def test_opruimen_haalt_alleen_de_hosts_van_motomo_weg(poort):
     assert in_cache(van_een_ander)
 
 
-
 def test_laden_van_de_plugin_ruimt_de_cache_van_api_en_raster_op(poort, iface, monkeypatch):
     from motomo import classFactory, config
 

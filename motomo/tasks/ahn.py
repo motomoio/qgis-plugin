@@ -21,6 +21,7 @@ from qgis.PyQt.QtCore import pyqtSignal
 from ..api import catalog, raster
 from ..api.client import ApiClient
 from ..api.errors import ApiError
+from ..api.transport import SchrijfFout
 
 T = TypeVar("T")
 
@@ -167,10 +168,18 @@ class AhnTask(QgsTask):
         while True:
             if self.isCanceled():
                 raise _Geannuleerd
-            antwoord = self._herhaal_bij_bezet(
-                lambda: raster.poll_cutout_to_file(self._client, cutout.url, tijdelijk, geannuleerd=self.isCanceled),
-                herhalingen,
-            )
+            try:
+                antwoord = self._herhaal_bij_bezet(
+                    lambda: raster.poll_cutout_to_file(
+                        self._client, cutout.url, tijdelijk, geannuleerd=self.isCanceled
+                    ),
+                    herhalingen,
+                )
+            except SchrijfFout:
+                raise UitsnedeFout(
+                    f"De uitsnede kon niet worden opgeslagen in {self._folder}. "
+                    "Is er genoeg schijfruimte en mag je daar schrijven?"
+                ) from None
             if antwoord is None:
                 return
             if self._monotonic() - begin + antwoord > self._max_wacht_s:

@@ -16,6 +16,10 @@ MAX_KLEIN_BODY = 1024 * 1024  # een foutlichaam of statusregel; groter lezen we 
 CONTROLE_MS = 200  # zo vaak kijkt een download of er is geannuleerd
 
 
+class SchrijfFout(Exception):
+    """Een download kon niet naar schijf (vol, geen schrijfrecht). Zonder tekst: de aanroeper kent de map."""
+
+
 @dataclass(frozen=True)
 class Response:
     status: int
@@ -43,7 +47,8 @@ class Transport(Protocol):
         """Als `request`, maar een antwoord met status 200 gaat in stukken naar `path` en niet door het geheugen:
         de Response heeft dan een leeg lichaam. Elk ander antwoord (202, een fout) komt gewoon in `body` (klein) en
         raakt `path` niet. De limiet is er een op stilte: `stil_s` seconden zonder nieuwe bytes, niet op de totale
-        duur. Bij een fout, stilte of `geannuleerd()` blijft er geen bestand achter en volgt een ApiError."""
+        duur. Bij een fout, stilte of `geannuleerd()` blijft er geen bestand achter en volgt een ApiError; kan er niet
+        naar `path` geschreven worden, dan een SchrijfFout."""
         ...
 
 
@@ -233,6 +238,12 @@ class QgisTransport:
             and not stand["mislukt"]
             and (not lengte.isdigit() or int(lengte) == stand["geschreven"])
         )
+        if stand["mislukt"]:  # de link is verbruikt, maar het ligt aan de schijf, niet aan de verbinding
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            raise SchrijfFout()
         if code == 200 and compleet:
             if stand["bestand"] is None:  # een leeg lichaam: het bestand bestaat dan toch
                 open(path, "wb").close()

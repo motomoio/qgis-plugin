@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from .errors import ApiError, NotLoggedIn, error_from, onverwacht_antwoord
-from .transport import GEEN_VERBINDING, TIJDSLIMIET_S, Response, Transport
+from .transport import GEEN_VERBINDING, TIJDSLIMIET_S, Response, SchrijfFout, Transport
 
 
 class TokenSource(Protocol):
@@ -105,7 +105,7 @@ class ApiClient:
                     method, url, headers, pad, stil_s=TIJDSLIMIET_S, geannuleerd=geannuleerd
                 )
             return self._transport.request(method, url, headers, body, TIJDSLIMIET_S)
-        except ApiError:
+        except (ApiError, SchrijfFout):
             raise
         except Exception:
             # Bewust zonder de oorspronkelijke tekst: die kan een header met token bevatten.
