@@ -200,14 +200,16 @@ def test_de_eerste_keer_komen_alle_lagen_in_een_groep_met_de_projectnaam(project
     [groep] = projectgroepen(project)
     assert groep.name() == "Utrecht"
     assert groep.customProperty(layers.PROJECT_PROPERTY) == PID
+    # Zonder eigen tekenvolgorde in het project volgt de boom de tekenvolgorde van het bronproject: Meetpunt (Overig)
+    # staat daar bovenaan, dus Overig komt eerst.
     assert [g.name() for g in groep.children() if isinstance(g, QgsLayerTreeGroup)] == [
+        "Overig",
+        "Kadaster",
         "BAG",
         "BGT",
-        "Kadaster",
-        "Overig",
     ]
     kadaster = next(g for g in groep.children() if g.name() == "Kadaster")
-    assert [n.name() for n in kadaster.children()] == ["Perceel", "Perceelnummer", "eigendom"]
+    assert [n.name() for n in kadaster.children()] == ["Perceelnummer", "Perceel", "eigendom"]
     assert len(motomo_lagen(project)) == 9
 
 
@@ -264,16 +266,34 @@ def bron_kleur_van_wijk() -> str:
     return QColor(*(int(x) for x in rgba.groups())).name()
 
 
-def test_de_tekenvolgorde_volgt_het_bronproject_boven_de_lagen_van_de_gebruiker(project):
+def test_zonder_eigen_tekenvolgorde_blijft_die_uit_en_volgt_de_boom_het_bronproject(project):
+    """De plugin zet de eigen tekenvolgorde van QGIS nooit aan: dan tekent QGIS in de volgorde van de boom, en die
+    zet de plugin in de tekenvolgorde van het bronproject (binnen wat de groepen toelaten)."""
     from qgis.core import QgsVectorLayer
 
     eigen = QgsVectorLayer("Point?crs=EPSG:4326", "Mijn punten", "memory")
     project.addMapLayer(eigen)
-    zet_op(project)
     root = project.layerTreeRoot()
+    assert not root.hasCustomLayerOrder()
+    zet_op(project)
+    assert not root.hasCustomLayerOrder()
+    namen = [la.name() for la in root.layerOrder() if la.isSpatial()]
+    assert namen == ["Meetpunt", "Wijk <'Oost'>", "Perceelnummer", "Perceel", "Pand", "Wegdeel", "Mijn punten"]
+
+
+def test_met_eigen_tekenvolgorde_blijft_die_aan_en_komen_de_lagen_op_hun_plek_erin(project):
+    from qgis.core import QgsVectorLayer
+
+    eigen = QgsVectorLayer("Point?crs=EPSG:4326", "Mijn punten", "memory")
+    project.addMapLayer(eigen)
+    root = project.layerTreeRoot()
+    root.setHasCustomLayerOrder(True)
+    zet_op(project)
     assert root.hasCustomLayerOrder()
     namen = [la.name() for la in root.customLayerOrder()]
     assert namen == ["Meetpunt", "Perceelnummer", "Perceel", "Pand", "Wegdeel", "Wijk <'Oost'>", "Mijn punten"]
+    kadaster = next(g for g in projectgroepen(project)[0].children() if g.name() == "Kadaster")
+    assert [n.name() for n in kadaster.children()] == ["Perceel", "Perceelnummer", "eigendom"]
 
 
 def test_een_leeg_project_neemt_het_crs_over_en_een_bestaand_project_niet(project):
@@ -373,7 +393,8 @@ def test_een_qgz_met_een_laag_meer_voegt_alleen_die_toe_in_zijn_groep(project):
     assert knoop.parent().parent() is projectgroepen(project)[0]
     namen = [n.name() for n in knoop.parent().children()]
     assert namen.index("Meetpunt extra") == namen.index("Meetpunt") + 1
-    volgorde = [la.name() for la in project.layerTreeRoot().customLayerOrder()]
+    assert not project.layerTreeRoot().hasCustomLayerOrder()
+    volgorde = [la.name() for la in project.layerTreeRoot().layerOrder()]
     assert volgorde.index("Meetpunt extra") == volgorde.index("Meetpunt") + 1
     assert len([g for g in projectgroepen(project)[0].children() if g.name() == "Overig"]) == 1
 
@@ -445,7 +466,7 @@ def test_een_hoofdgroep_met_de_projectnaam_wordt_geen_subgroep(project):
     [groep] = projectgroepen(project)
     assert groep.name() == "Gelderland"
     subgroepen = [k.name() for k in groep.children() if isinstance(k, QgsLayerTreeGroup)]
-    assert subgroepen == ["BAG", "BGT", "Kadaster"]
+    assert subgroepen == ["Kadaster", "BAG", "BGT"]  # in tekenvolgorde: het project heeft geen eigen volgorde
     direct = [k.name() for k in groep.children() if isinstance(k, QgsLayerTreeLayer)]
     assert direct == ["Meetpunt", "Wijk <'Oost'>", "gebruik", "x"]
 
@@ -454,10 +475,10 @@ def test_een_hoofdgroep_met_een_andere_naam_blijft_een_subgroep(project):
     zet_op(project, met_hoofdgroep(ZONDER_WHEN, "Regio"), naam="Gelderland")
     [groep] = projectgroepen(project)
     assert [k.name() for k in groep.children() if isinstance(k, QgsLayerTreeGroup)] == [
+        "Regio",  # met Meetpunt, bovenaan in de tekenvolgorde van het bronproject
+        "Kadaster",
         "BAG",
         "BGT",
-        "Kadaster",
-        "Regio",
     ]
 
 
@@ -504,6 +525,7 @@ def test_een_fout_bij_de_tekenvolgorde_ruimt_de_tijdelijke_groep_op(project, mon
         raise RuntimeError("stuk")
 
     monkeypatch.setattr(layers, "_tekenvolgorde", stuk)
+    project.layerTreeRoot().setHasCustomLayerOrder(True)  # alleen dan zet de plugin een tekenvolgorde
     with pytest.raises(RuntimeError):
         zet_op(project)
     assert "motomo" not in [g.name() for g in project.layerTreeRoot().findGroups(True)]

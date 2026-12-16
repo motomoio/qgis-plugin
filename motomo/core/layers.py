@@ -241,11 +241,19 @@ def import_layers(
             laag.setCustomProperty(PROJECT_PROPERTY, project_id)
             laag.setCustomProperty(KEY_PROPERTY, b.source.key)
             laag.setCustomProperty(ENTITY_PROPERTY, entiteit_van.get(b.source.table, ""))
-        plaats_in_boom = {b.source.key: b.tree_index for b in bronlagen}
-        for b, laag in sorted(zip(nieuw, nieuwe_lagen), key=lambda paar: paar[0].tree_index):
-            _verplaats(project, laag, _subgroep(groep, _doelgroep(b, project_name)), plaats_in_boom)
+        # De eigen tekenvolgorde van QGIS zet de plugin nooit zelf aan. Staat hij aan, dan volgt de boom het
+        # bronproject en krijgen de nieuwe lagen hun plek in die volgorde; staat hij uit, dan tekent QGIS in de
+        # volgorde van de boom en zetten we de lagen daar in de tekenvolgorde van het bronproject.
+        eigen_volgorde = project.layerTreeRoot().hasCustomLayerOrder()
+        if eigen_volgorde:
+            plaats = {b.source.key: b.tree_index for b in bronlagen}
+        else:
+            plaats = {b.source.key: n for n, b in enumerate(bronlagen)}  # _lees geeft ze in tekenvolgorde
+        for b, laag in sorted(zip(nieuw, nieuwe_lagen), key=lambda paar: plaats[paar[0].source.key]):
+            _verplaats(project, laag, _subgroep(groep, _doelgroep(b, project_name)), plaats)
         project.layerTreeRoot().removeChildNode(tijdelijk)  # leeg: alle lagen zijn verplaatst
-        _tekenvolgorde(project, project_id, [b.source.key for b in bronlagen], {la.id() for la in nieuwe_lagen})
+        if eigen_volgorde:
+            _tekenvolgorde(project, project_id, [b.source.key for b in bronlagen], {la.id() for la in nieuwe_lagen})
         gelukt = True
     finally:
         if not gelukt:
@@ -375,7 +383,8 @@ def _subgroep(groep: QgsLayerTreeGroup, naam: str | None) -> QgsLayerTreeGroup:
 
 
 def _verplaats(project: QgsProject, laag: QgsMapLayer, doel: QgsLayerTreeGroup, plaats: dict[str, int]) -> None:
-    """Zet de knoop van de laag in `doel`, vóór de eerste motomo-laag die in het bronproject lager in de boom staat."""
+    """Zet de knoop van de laag in `doel`, vóór de eerste motomo-laag met een hogere `plaats` (in de boom of in de
+    tekenvolgorde van het bronproject, zie `import_layers`)."""
     knoop = project.layerTreeRoot().findLayer(laag.id())
     eigen = plaats.get(laag.customProperty(KEY_PROPERTY), 0)
     index = len(doel.children())
@@ -391,11 +400,10 @@ def _verplaats(project: QgsProject, laag: QgsMapLayer, doel: QgsLayerTreeGroup, 
 
 
 def _tekenvolgorde(project: QgsProject, project_id: str, bronvolgorde: list[str], nieuw: set[str]) -> None:
-    """Zet de nieuwe lagen in de tekenvolgorde naast hun buren uit het bronproject; zonder buren bovenaan. Een project
-    zonder eigen tekenvolgorde krijgt er een die gelijk is aan de huidige, zodat de lagen van de gebruiker niet
-    verschuiven."""
+    """Zet de nieuwe lagen in de eigen tekenvolgorde van het project naast hun buren uit het bronproject; zonder
+    buren bovenaan. Alleen voor een project waarin de gebruiker die eigen tekenvolgorde al aanzette."""
     wortel = project.layerTreeRoot()
-    huidig = wortel.customLayerOrder() if wortel.hasCustomLayerOrder() else wortel.layerOrder()
+    huidig = wortel.customLayerOrder()
     volgorde = [la for la in huidig if la.id() not in nieuw]
     per_sleutel: dict[str, list[QgsMapLayer]] = {}
     for la in project.mapLayers().values():
@@ -423,7 +431,6 @@ def _tekenvolgorde(project: QgsProject, project_id: str, bronvolgorde: list[str]
                         break
             volgorde.insert(index, la)
     wortel.setCustomLayerOrder(volgorde)
-    wortel.setHasCustomLayerOrder(True)
 
 
 # -- de login op de database ----------------------------------------------------------------------------
