@@ -162,3 +162,30 @@ def test_poll_mislukte_warp_is_een_fout():
     with pytest.raises(ApiError) as fout:
         raster.poll_cutout(c, LINK)
     assert fout.value.code == "WARP_MISLUKT"
+
+
+def test_poll_naar_bestand_stuurt_geen_bearer_ook_niet_naar_een_andere_host(tmp_path):
+    c, t = client(Response(200, {}, b"II*\x00geotiff"))
+    assert raster.poll_cutout_to_file(c, "https://ergens-anders.example/x", tmp_path / "f") is None
+    assert not any(naam.lower() == "authorization" for naam in t.calls[0].headers)
+    assert (tmp_path / "f").read_bytes() == b"II*\x00geotiff"
+
+
+def test_poll_naar_bestand_202_geeft_seconden_en_laat_het_bestand_met_rust(tmp_path):
+    c, t = client(json_response(202, {"status": "bezig"}, **{"Retry-After": "7"}))
+    assert raster.poll_cutout_to_file(c, LINK, tmp_path / "f") == 7
+    assert not (tmp_path / "f").exists() and len(t.calls) == 1
+
+
+def test_poll_naar_bestand_404_is_een_fout_zonder_bestand(tmp_path):
+    c, _ = client(json_response(404, {"error": {"code": "NOT_FOUND", "message": "Niet gevonden."}}))
+    with pytest.raises(ApiError):
+        raster.poll_cutout_to_file(c, LINK, tmp_path / "f")
+    assert not (tmp_path / "f").exists()
+
+
+def test_poll_naar_bestand_leeg_lichaam_is_onverwacht(tmp_path):
+    c, _ = client(Response(200, {}, b""))
+    with pytest.raises(ApiError):
+        raster.poll_cutout_to_file(c, LINK, tmp_path / "f")
+    assert not (tmp_path / "f").exists()

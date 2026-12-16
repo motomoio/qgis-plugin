@@ -7,7 +7,10 @@ eenmalige link; die link geeft 202 zolang de uitsnede wordt gemaakt en daarna ee
 from __future__ import annotations
 
 import math
+import os
+from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal
 
 from .. import config
@@ -67,9 +70,34 @@ def poll_cutout(client: ApiClient, url: str) -> bytes | int:
     ApiError."""
     antwoord = client.get_bytes(url, auth=False)
     if antwoord.status == 202:
-        wacht = antwoord.headers.get("retry-after", "").strip()
-        seconden = int(wacht) if wacht.isdigit() else STANDAARD_WACHT_S
-        return min(max(seconden, 1), MAX_WACHT_S)
+        return _wacht(antwoord)
     if antwoord.status == 200 and antwoord.body:
         return antwoord.body
     raise ApiError(antwoord.status, None, onverwacht_antwoord(antwoord.status))
+
+
+def poll_cutout_to_file(
+    client: ApiClient, url: str, path: Path, *, geannuleerd: Callable[[], bool] | None = None
+) -> int | None:
+    """Als `poll_cutout`, maar de GeoTIFF gaat in stukken naar `path` en niet door het geheugen. Geeft het aantal
+    seconden tot de volgende poging (202) of None (200: `path` is dan de volledige GeoTIFF).
+
+    Een 200 verbruikt de link, dus er is maar één GET: het transport kijkt bij het binnenkomen van de kopregels naar
+    de status en schrijft alleen bij 200 naar `path`; een 202 of een fout blijft klein in het lichaam van het
+    antwoord en raakt `path` niet."""
+    antwoord = client.download(url, path, auth=False, geannuleerd=geannuleerd)
+    if antwoord.status == 202:
+        return _wacht(antwoord)
+    if antwoord.status == 200 and os.path.exists(path) and os.path.getsize(path) > 0:
+        return None
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+    raise ApiError(antwoord.status, None, onverwacht_antwoord(antwoord.status))
+
+
+def _wacht(antwoord) -> int:
+    wacht = antwoord.headers.get("retry-after", "").strip()
+    seconden = int(wacht) if wacht.isdigit() else STANDAARD_WACHT_S
+    return min(max(seconden, 1), MAX_WACHT_S)

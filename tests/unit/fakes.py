@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from motomo.api.transport import Response
@@ -38,6 +39,19 @@ class FakeTransport:
         volgende = self.queue.pop(0)
         if isinstance(volgende, Exception):
             raise volgende
+        return volgende
+
+    def download(self, method, url, headers, path, *, stil_s=30, geannuleerd=None) -> Response:
+        """Als `request`, met de regels van `Transport.download`: een 200 gaat naar `path`, het lichaam blijft leeg."""
+        self.calls.append(Call(method, url, dict(headers), None, stil_s))
+        if not self.queue:
+            raise AssertionError(f"onverwachte aanroep {method} {url}: wachtrij is leeg")
+        volgende = self.queue.pop(0)
+        if isinstance(volgende, Exception):
+            raise volgende
+        if volgende.status == 200:
+            Path(path).write_bytes(volgende.body)
+            return Response(200, volgende.headers, b"")
         return volgende
 
 

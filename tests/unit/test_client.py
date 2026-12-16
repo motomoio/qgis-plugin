@@ -154,3 +154,41 @@ def test_kapotte_json_bij_succes_is_apierror():
 def test_leeg_lichaam_bij_succes_geeft_none():
     transport = FakeTransport(Response(204, {}, b""))
     assert ApiClient(transport, FakeTokens()).get_json(URL) is None
+
+
+# -- download: een 200 gaat naar een bestand -----------------------------------------------------------------------
+
+
+def test_download_zonder_auth_stuurt_geen_bearer_ook_niet_naar_een_andere_host(tmp_path):
+    transport = FakeTransport(Response(200, {}, b"II*\x00"))
+    antwoord = ApiClient(transport, FakeTokens("geheim")).download(
+        "https://ergens-anders.example/x", tmp_path / "f", auth=False
+    )
+    assert antwoord.body == b"" and (tmp_path / "f").read_bytes() == b"II*\x00"
+    assert not any(naam.lower() == "authorization" for naam in transport.calls[0].headers)
+    assert transport.calls[0].timeout_s == 30  # de stiltegrens
+
+
+def test_download_met_auth_stuurt_bearer_en_ververst_bij_401(tmp_path):
+    transport = FakeTransport(json_response(401, {"statusCode": 401, "message": "x"}), Response(200, {}, b"abc"))
+    ApiClient(transport, FakeTokens("oud", "nieuw")).download("https://x.example/f", tmp_path / "f")
+    assert [c.headers["Authorization"] for c in transport.calls] == ["Bearer oud", "Bearer nieuw"]
+    assert (tmp_path / "f").read_bytes() == b"abc"
+
+
+def test_download_foutstatus_is_apierror_en_laat_geen_bestand_achter(tmp_path):
+    pad = tmp_path / "f"
+    pad.write_bytes(b"voorgemaakt")
+    transport = FakeTransport(json_response(404, {"error": {"code": "NOT_FOUND", "message": "Niet gevonden."}}))
+    with pytest.raises(ApiError) as fout:
+        ApiClient(transport, FakeTokens("t")).download("https://x.example/f", pad, auth=False)
+    assert (fout.value.status, fout.value.code) == (404, "NOT_FOUND")
+    assert not pad.exists()
+
+
+def test_download_202_raakt_het_bestand_niet_en_geeft_het_lichaam(tmp_path):
+    pad = tmp_path / "f"
+    antwoord = ApiClient(FakeTransport(json_response(202, {"status": "bezig"})), FakeTokens("t")).download(
+        "https://x.example/f", pad, auth=False
+    )
+    assert antwoord.status == 202 and b"bezig" in antwoord.body and not pad.exists()
