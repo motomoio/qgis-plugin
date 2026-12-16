@@ -31,6 +31,7 @@ class MotomoDock(QgsDockWidget):
             inloggen=self.login.inloggen.click,
             in_catalogus=self.register.markeer_in_catalogus,
             toon_op_kaart=toon_op_kaart,
+            kaartbeeld=kaartbeeld,
             succes=succes,
             parent=self,
         )

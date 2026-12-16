@@ -38,9 +38,12 @@ from ..api import catalog
 from ..api.catalog import Delivery, Entity, Project
 from ..api.client import ApiClient
 from ..api.errors import ApiError, NotLoggedIn
+from ..api.raster import Cutout
 from ..core import layers
 from ..core.fill_state import fill_label
 from ..core.geometry import geojson_to_wkt
+from ..tasks.ahn import MAP_ONTBREEKT, AhnTask, UitsnedeFout, laagnaam
+from .ahn_dialog import KAARTBEELD_ONBEKEND, AhnDialog, AhnKeuze, ahn_foutmelding, standaard_map
 from .login_panel import open_url_in_browser
 from .taken import TaakBeheer
 
@@ -63,6 +66,8 @@ LEVERING = {
 LEVERING_ONBEKEND = "De catalogus wordt op dit moment niet geleverd."
 LEVERING_WACHT = "De catalogus past nog niet in je database en wordt geleverd zodra hij past."
 
+AHN = "AHN"
+AHN_TIP = "Vraag een AHN-hoogtemodel aan voor het gekozen project"
 ZET_OP = "Zet op in QGIS"
 TOEVOEGEN = "Toevoegen"
 ZET_OP_MISLUKT = "Zet op in QGIS is mislukt."
@@ -162,6 +167,7 @@ class ProjectsTab(QWidget):
         inloggen: Callable[[], None] = lambda: None,
         in_catalogus: Callable[[frozenset[str]], None] = lambda ids: None,
         toon_op_kaart: Callable[[QgsRectangle], None] = lambda extent: None,
+        kaartbeeld: Callable[[], tuple[float, float, float, float] | None] = lambda: None,
         open_url: Callable[[str], None] = open_url_in_browser,
         succes: Callable[[str], None] | None = None,
         parent: QWidget | None = None,
@@ -173,6 +179,7 @@ class ProjectsTab(QWidget):
         self._ingelogd = ingelogd
         self._in_catalogus = in_catalogus
         self._toon_op_kaart = toon_op_kaart
+        self._kaartbeeld = kaartbeeld
         self._open_url = open_url
         self._beheer = TaakBeheer()
         self._volgnummer = 0  # alleen het antwoord op de laatste aanvraag mag de boom bijwerken
@@ -188,6 +195,9 @@ class ProjectsTab(QWidget):
         self.gebied_bezig = False
         self.zet_op_bezig = False
         self.controle_bezig = False
+        self.ahn_bezig = False
+        self._ahn: tuple[Project, AhnDialog, AhnTask, AhnKeuze] | None = None  # de lopende uitsnede
+        self._ahn_aangenomen = False  # de dienst heeft de aanvraag aangenomen; het venster is dan dicht
 
         self.uitleg = QLabel(UITLEG, self)
         self.uitleg.setWordWrap(True)
@@ -208,6 +218,7 @@ class ProjectsTab(QWidget):
         self.vernieuwen_knop = QPushButton("Vernieuwen", self)
         self.toon_gebied = QPushButton("Toon gebied", self)
         self.gebied_aanpassen = QPushButton("Gebied aanpassen op motomo.nl", self)
+        self.ahn = QPushButton(AHN, self)
         self.zet_op = QPushButton(ZET_OP, self)
         self.nieuw = QLabel(self)
         self.toevoegen = QPushButton(TOEVOEGEN, self)
@@ -228,6 +239,7 @@ class ProjectsTab(QWidget):
         knoppen.addWidget(self.vernieuwen_knop)
         knoppen.addWidget(self.toon_gebied)
         knoppen.addWidget(self.gebied_aanpassen)
+        knoppen.addWidget(self.ahn)
         self._knoppen = QWidget(self)
         self._knoppen.setLayout(knoppen)
         opzetten = QHBoxLayout()
@@ -255,6 +267,7 @@ class ProjectsTab(QWidget):
         self.vernieuwen_knop.clicked.connect(self.vernieuwen)
         self.toon_gebied.clicked.connect(self._toon_gebied)
         self.gebied_aanpassen.clicked.connect(self._gebied_aanpassen)
+        self.ahn.clicked.connect(self._ahn_openen)
         self.zet_op.clicked.connect(lambda: self._zet_op())
         self.toevoegen.clicked.connect(lambda: self._zet_op())
         self.terugzetten.clicked.connect(self._terugzetten)
@@ -312,7 +325,7 @@ class ProjectsTab(QWidget):
 
     def annuleer(self) -> None:
         """Lopende taken afbreken (dock gesloten); een latere terugroep raakt het tabblad niet meer."""
-        self._beheer.annuleer()
+        self._beheer.annuleer()  # een lopende AHN-uitsnede blijft lopen: hij is lang en eenmalig
         self._volgnummer += 1
         self.bezig = False
         self.gebied_bezig = False
@@ -449,6 +462,8 @@ class ProjectsTab(QWidget):
         regel = self._regel.get(project.id, "") if project else ""
         self.regel.setText(regel)
         self.regel.setVisible(ingelogd and bool(regel))
+        self.ahn.setEnabled(project is not None and not self.ahn_bezig)
+        self.ahn.setToolTip(KIES_EERST if project is None else AHN_TIP)
         if project is None:
             self.toon_gebied.setEnabled(False)
             self.toon_gebied.setToolTip(KIES_EERST)
@@ -601,6 +616,90 @@ class ProjectsTab(QWidget):
             self._knoppen_bijwerken()
 
         self._beheer.start("motomo: nieuwe lagen zoeken", werk, klaar)
+
+    # -- AHN ---------------------------------------------------------------------------------------------
+
+    def _ahn_openen(self) -> None:
+        project = self._gekozen_project()
+        if project is None or self.ahn_bezig or not self._ingelogd():
+            return
+        dialoog = AhnDialog(project.name, project.area_kind != "none", standaard_map(), self)
+        dialoog.gevraagd.connect(lambda keuze: self._ahn_starten(project, dialoog, keuze))
+        dialoog.rejected.connect(lambda: self._ahn_venster_dicht(dialoog))
+        dialoog.show()
+
+    def _ahn_starten(self, project: Project, dialoog: AhnDialog, keuze: AhnKeuze) -> None:
+        if self.ahn_bezig:
+            return
+        if not keuze.map:
+            dialoog.toon_fout(MAP_ONTBREEKT)
+            return
+        if keuze.gebied == "kaartbeeld":
+            bbox = self._kaartbeeld()
+            if bbox is None:
+                dialoog.toon_fout(KAARTBEELD_ONBEKEND)
+                return
+            gebied: dict = {"bbox": bbox}
+        else:
+            gebied = {"project_id": project.id}
+        taak = AhnTask(self._client, variant=keuze.variant, step_m=keuze.step_m, folder=keuze.map, **gebied)
+        self.ahn_bezig = True
+        self._ahn_aangenomen = False
+        self._ahn = (project, dialoog, taak, keuze)
+        self._regel.pop(project.id, None)
+        dialoog.zet_bezig(True)
+        taak.aangevraagd.connect(self._ahn_aangevraagd)
+        self._beheer.start_taak(taak, self._ahn_klaar, blijft_bij_annuleer=True)
+        self._knoppen_bijwerken()
+
+    def _ahn_venster_dicht(self, dialoog: AhnDialog) -> None:
+        # Alleen het sluiten tijdens het aanvragen breekt af; daarna loopt de taak door op de achtergrond.
+        if self._ahn is not None and self._ahn[1] is dialoog and not self._ahn_aangenomen:
+            self._ahn[2].cancel()
+
+    def _ahn_aangevraagd(self, cutout: Cutout) -> None:
+        # Op de hoofdthread (een signaal van de taak): de dienst heeft de aanvraag aangenomen.
+        if self._ahn is None:
+            return
+        project, dialoog, _taak, keuze = self._ahn
+        self._ahn_aangenomen = True
+        schatting = f"{cutout.estimated_gb:g}".replace(".", ",")
+        tekst = (
+            f"{laagnaam(keuze.variant, keuze.step_m)} aangevraagd (naar schatting {schatting} GB); "
+            "hij verschijnt zodra hij klaar is."
+        )
+        self._regel[project.id] = tekst
+        dialoog.accept()
+        dialoog.deleteLater()
+        self._succes(tekst)
+        self._knoppen_bijwerken()
+
+    def _ahn_klaar(self, fout: BaseException | None, pad) -> None:
+        lopend, self._ahn = self._ahn, None
+        self.ahn_bezig = False
+        try:
+            if lopend is None:
+                return
+            project, dialoog, _taak, keuze = lopend
+            naam = laagnaam(keuze.variant, keuze.step_m)
+            if fout is not None:
+                tekst = ahn_foutmelding(fout)
+                if not isinstance(fout, (ApiError, NotLoggedIn, UitsnedeFout)):
+                    QgsMessageLog.logMessage(
+                        f"AHN-uitsnede: {type(fout).__name__}", "motomo", Qgis.MessageLevel.Warning
+                    )
+                self._actie_mislukt(project, tekst)
+                if not self._ahn_aangenomen:
+                    dialoog.zet_bezig(False)
+                    dialoog.toon_fout(tekst)
+            elif pad is not None:
+                tekst = f"{naam} toegevoegd: {pad.name}"
+                self._regel[project.id] = tekst
+                self._succes(tekst)
+            elif not self._ahn_aangenomen:  # geannuleerd tijdens het aanvragen
+                dialoog.zet_bezig(False)
+        finally:
+            self._knoppen_bijwerken()
 
     def _gebied_aanpassen(self) -> None:
         project = self._gekozen_project()

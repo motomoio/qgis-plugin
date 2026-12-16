@@ -122,6 +122,8 @@ class AhnTask(QgsTask):
                 ),
                 [0],
             )
+            if self.isCanceled():
+                raise _Geannuleerd
             self.aangevraagd.emit(cutout)
             self.pad = self._schrijf(self._ophalen(cutout))
             return True
