@@ -47,56 +47,102 @@ class Transport(Protocol):
         ...
 
 
-class QgisTransport:
-    """Transport over QgsBlockingNetworkRequest, dus met de proxy-, SSL- en timeout-instellingen van QGIS.
+def _buiten_de_cache(verzoek) -> None:
+    """Het verzoek en zijn antwoord blijven buiten de netwerkcache van QGIS: een antwoord kan een wachtwoord bevatten,
+    het verzoek een access token, en die horen alleen in QgsAuthManager. Ook lezen we nooit een oud antwoord uit de
+    cache."""
+    from qgis.PyQt.QtNetwork import QNetworkRequest
 
-    Blokkeert de aanroepende thread (met een eigen eventloop), dus alleen vanuit een taak of een bewuste
-    gebruikersactie aanroepen, nooit in een lus op de hoofdthread.
+    verzoek.setAttribute(QNetworkRequest.Attribute.CacheSaveControlAttribute, False)
+    verzoek.setAttribute(
+        QNetworkRequest.Attribute.CacheLoadControlAttribute, QNetworkRequest.CacheLoadControl.AlwaysNetwork
+    )
+
+
+def _verzoek(url: str, headers: dict[str, str]):
+    from qgis.PyQt.QtCore import QByteArray, QUrl
+    from qgis.PyQt.QtNetwork import QNetworkRequest
+
+    verzoek = QNetworkRequest(QUrl(url))
+    for naam, waarde in headers.items():
+        verzoek.setRawHeader(QByteArray(naam.encode("utf-8")), QByteArray(waarde.encode("utf-8")))
+    _buiten_de_cache(verzoek)
+    return verzoek
+
+
+def _kopregels(antwoord) -> dict[str, str]:
+    return {
+        bytes(naam).decode("latin-1").lower(): bytes(antwoord.rawHeader(naam)).decode("latin-1")
+        for naam in antwoord.rawHeaderList()
+    }
+
+
+def _waarde(enum) -> int:
+    """Het getal achter een Qt-enum: in Qt5 is de enum zelf een int, in Qt6 een Python-enum met `.value`."""
+    return int(getattr(enum, "value", enum))
+
+
+class QgisTransport:
+    """Transport over de netwerkbeheerder van QGIS (QgsNetworkAccessManager), dus met de proxy- en SSL-instellingen
+    van QGIS, maar buiten de netwerkcache. Niet over QgsBlockingNetworkRequest: die zet het opslaan in de cache weer
+    aan (gemeten op QGIS 3.44 en 4.4), en dan staan een wachtwoord en een token leesbaar op schijf.
+
+    Blokkeert de aanroepende thread (met een eigen eventloop), dus alleen vanuit een taak aanroepen.
     """
 
     def request(
         self, method: str, url: str, headers: dict[str, str], body: bytes | None, timeout_s: int = TIJDSLIMIET_S
     ) -> Response:
-        from qgis.core import QgsBlockingNetworkRequest
-        from qgis.PyQt.QtCore import QByteArray, QTimer, QUrl
-        from qgis.PyQt.QtNetwork import QNetworkRequest
+        from qgis.core import QgsNetworkAccessManager
+        from qgis.PyQt.QtCore import QByteArray, QEventLoop, QTimer
+        from qgis.PyQt.QtNetwork import QNetworkReply, QNetworkRequest
 
         from .errors import ApiError  # hier, want errors importeert Response uit dit bestand
 
-        verzoek = QNetworkRequest(QUrl(url))
-        for naam, waarde in headers.items():
-            verzoek.setRawHeader(QByteArray(naam.encode("utf-8")), QByteArray(waarde.encode("utf-8")))
+        if method not in ("GET", "POST"):
+            raise ValueError(f"niet ondersteunde methode: {method}")
+        verzoek = _verzoek(url, headers)
         # Inactiviteitslimiet van Qt; de timer hieronder begrenst de totale duur.
         verzoek.setTransferTimeout(timeout_s * 1000)
+        # Geen omleiding volgen, zoals eerder met QgsBlockingNetworkRequest: het token gaat nergens anders heen.
+        verzoek.setAttribute(
+            QNetworkRequest.Attribute.RedirectPolicyAttribute, QNetworkRequest.RedirectPolicy.ManualRedirectPolicy
+        )
 
-        blokkerend = QgsBlockingNetworkRequest()
+        beheerder = QgsNetworkAccessManager.instance()
+        if method == "GET":
+            antwoord = beheerder.get(verzoek)
+        else:
+            antwoord = beheerder.post(verzoek, QByteArray(body or b""))
+        lus = QEventLoop()
         timer = QTimer()
         timer.setSingleShot(True)
-        timer.timeout.connect(blokkerend.abort)
+        verlopen: list[bool] = []
+
+        def te_lang() -> None:
+            verlopen.append(True)
+            antwoord.abort()
+
+        timer.timeout.connect(te_lang)
+        antwoord.finished.connect(lus.quit)
         timer.start(timeout_s * 1000)
         try:
-            if method == "GET":
-                fout = blokkerend.get(verzoek, True)
-            elif method == "POST":
-                fout = blokkerend.post(verzoek, QByteArray(body or b""), True)
-            else:
-                raise ValueError(f"niet ondersteunde methode: {method}")
+            if not antwoord.isFinished():
+                lus.exec()
         finally:
             timer.stop()
 
-        antwoord = blokkerend.reply()
-        status = antwoord.attribute(QNetworkRequest.Attribute.HttpStatusCodeAttribute)
-        # Een HTTP-foutstatus komt als ServerExceptionError mét antwoord; alles zonder statuscode is geen antwoord.
-        if not isinstance(status, int) or status <= 0:
-            raise ApiError(0, None, GEEN_VERBINDING)
-        codes = QgsBlockingNetworkRequest.ErrorCode
-        if fout not in (codes.NoError, codes.ServerExceptionError):
-            raise ApiError(0, None, GEEN_VERBINDING)
-        kopregels = {
-            bytes(naam).decode("latin-1").lower(): bytes(antwoord.rawHeader(naam)).decode("latin-1")
-            for naam in antwoord.rawHeaderList()
-        }
-        return Response(status, kopregels, bytes(antwoord.content()))
+        try:
+            status = antwoord.attribute(QNetworkRequest.Attribute.HttpStatusCodeAttribute)
+            fout = antwoord.error()
+            # Een HTTP-foutstatus is een gewoon antwoord (Qt meldt hem als fout vanaf 200); een fout onder de 200 is
+            # er een van het transport (verbinding, proxy, SSL, tijdslimiet): dan is er geen bruikbaar antwoord.
+            transportfout = fout != QNetworkReply.NetworkError.NoError and _waarde(fout) < 200
+            if verlopen or transportfout or not isinstance(status, int) or status <= 0:
+                raise ApiError(0, None, GEEN_VERBINDING)
+            return Response(status, _kopregels(antwoord), bytes(antwoord.readAll()))
+        finally:
+            antwoord.deleteLater()
 
     def download(
         self,
@@ -111,16 +157,14 @@ class QgisTransport:
         """Stroomt een 200-antwoord naar `path` via de netwerkbeheerder van QGIS (proxy en SSL zoals elders), met een
         eigen eventloop in de aanroepende thread. Zie `Transport.download`."""
         from qgis.core import QgsNetworkAccessManager
-        from qgis.PyQt.QtCore import QByteArray, QEventLoop, QTimer, QUrl
+        from qgis.PyQt.QtCore import QEventLoop, QTimer
         from qgis.PyQt.QtNetwork import QNetworkReply, QNetworkRequest
 
         from .errors import ApiError
 
         if method != "GET":
             raise ValueError(f"niet ondersteunde methode: {method}")
-        verzoek = QNetworkRequest(QUrl(url))
-        for naam, waarde in headers.items():
-            verzoek.setRawHeader(QByteArray(naam.encode("utf-8")), QByteArray(waarde.encode("utf-8")))
+        verzoek = _verzoek(url, headers)
 
         lus = QEventLoop()
         antwoord = QgsNetworkAccessManager.instance().get(verzoek)
@@ -179,10 +223,7 @@ class QgisTransport:
 
         code = status()
         fout = antwoord.error()
-        kopregels = {
-            bytes(naam).decode("latin-1").lower(): bytes(antwoord.rawHeader(naam)).decode("latin-1")
-            for naam in antwoord.rawHeaderList()
-        }
+        kopregels = _kopregels(antwoord)
         antwoord.deleteLater()
         lengte = kopregels.get("content-length", "")
         compleet = (
