@@ -25,6 +25,7 @@ from qgis.PyQt.QtWidgets import (
 from ..api.client import ApiClient
 from ..api.errors import ApiError
 from ..api.records import Bbox, Record, RecordPage, search
+from ..core.verversing import verversing_label
 from .login_panel import open_url_in_browser
 from .taken import TaakBeheer
 
@@ -35,20 +36,12 @@ KAARTBEELD_ONBEKEND = (
     'Het kaartbeeld is niet te bepalen, dus er is niet gezocht. Zet "alleen in kaartbeeld" uit om overal te zoeken.'
 )
 SOORTEN = (("Entiteiten", "entiteiten"), ("Bronnen", "bronnen"))
-VERVERSING = {
-    "P1D": "dagelijks",
-    "P1W": "wekelijks",
-    "P1M": "maandelijks",
-    "P3M": "per kwartaal",
-    "P6M": "halfjaarlijks",
-    "P1Y": "jaarlijks",
-}
 
 
 def verversing_tekst(iso: str | None) -> str:
     if not iso:
         return ""
-    return "Verversing: " + VERVERSING.get(iso, iso)
+    return "Verversing: " + verversing_label(iso)
 
 
 def begrens_wgs84(west: float, zuid: float, oost: float, noord: float) -> Bbox | None:

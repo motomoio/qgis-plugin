@@ -2,6 +2,7 @@
 import threading
 import time
 
+import pytest
 from fakes import FakeTokens, json_response
 from qgis.PyQt.QtCore import QCoreApplication, QEvent
 from qgis.PyQt.QtWidgets import QWidget
@@ -376,3 +377,10 @@ def test_kaartbeeld_aan_maar_niet_te_bepalen_zoekt_niet_en_meldt_dat():
     assert o.meldingen == [register_tab.KAARTBEELD_ONBEKEND]
     assert o.transport.calls == []  # niet stil zonder bbox gezocht
     assert not o.tab.bezig
+
+
+@pytest.mark.parametrize("iso, tekst", [("P7D", "Verversing: wekelijks"), ("never", "Verversing: eenmalig")])
+def test_de_verversing_van_een_rij_is_vertaald(iso, tekst):
+    from motomo.ui.register_tab import verversing_tekst
+
+    assert verversing_tekst(iso) == tekst
