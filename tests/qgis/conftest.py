@@ -1,7 +1,13 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
+import sys
+from pathlib import Path
+
 import pytest
 from qgis.PyQt.QtWidgets import QMainWindow
 from qgis.testing import start_app
+
+# De qgis-tests hergebruiken de testdubbels uit tests/unit (FakeTokens, json_response).
+sys.path.append(str(Path(__file__).parents[1] / "unit"))
 
 start_app()
 

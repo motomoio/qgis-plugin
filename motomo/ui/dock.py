@@ -3,13 +3,16 @@ from qgis.gui import QgsDockWidget
 from qgis.PyQt.QtWidgets import QTabWidget, QVBoxLayout, QWidget
 
 from .login_panel import LoginPanel
+from .register_tab import RegisterTab
 
 
 class MotomoDock(QgsDockWidget):
-    def __init__(self, session, parent=None):
+    def __init__(self, session, client, melding, kaartbeeld=lambda: None, parent=None):
         super().__init__("motomo", parent)
         self.setObjectName("MotomoDock")
         self.tabs = QTabWidget(self)
+        self.register = RegisterTab(client, melding, kaartbeeld, parent=self)
+        self.tabs.addTab(self.register, "Register")
         self.login = LoginPanel(session, self)
         inhoud = QWidget(self)
         kolom = QVBoxLayout(inhoud)
