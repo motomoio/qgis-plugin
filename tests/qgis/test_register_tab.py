@@ -3,7 +3,7 @@ import threading
 import time
 
 from fakes import FakeTokens, json_response
-from qgis.PyQt.QtCore import QCoreApplication
+from qgis.PyQt.QtCore import QCoreApplication, QEvent
 from qgis.PyQt.QtWidgets import QWidget
 
 from motomo.api.client import ApiClient
@@ -218,7 +218,7 @@ def test_het_antwoord_van_een_oudere_zoekopdracht_overschrijft_de_lijst_niet():
     pomp(lambda: o.titels() == ["Nieuw resultaat"])
     poort.set()
     time.sleep(0.2)
-    pomp(lambda: not o.tab._taken)
+    pomp(lambda: not o.tab._beheer.taken)
     assert o.titels() == ["Nieuw resultaat"]
     assert not o.tab.bezig
 
@@ -238,7 +238,7 @@ def test_een_fout_van_een_oudere_zoekopdracht_geeft_geen_melding():
     o.tab.zoek.setText("nieuw")
     pomp(lambda: o.titels() == ["Nieuw"])
     poort.set()
-    pomp(lambda: not o.tab._taken)
+    pomp(lambda: not o.tab._beheer.taken)
     assert o.meldingen == []
 
 
@@ -273,3 +273,106 @@ def test_markeer_in_catalogus_zet_het_label_per_id_ook_op_latere_rijen():
     o.tab.meer.click()
     o.klaar()
     assert [not rij(i).in_catalogus.isHidden() for i in range(3)] == [True, False, True]
+
+
+def test_annuleren_laat_de_late_terugroep_van_een_lopende_zoekopdracht_vervallen():
+    poort = threading.Event()
+
+    def antwoord(url):
+        poort.wait(5)
+        return pagina(feature("a", "A"))
+
+    o = opzet(antwoord)
+    o.tab.zoek.setText("a")
+    pomp(lambda: len(o.transport.calls) == 1)
+    o.tab.annuleer()
+    assert not o.tab.bezig
+    poort.set()
+    pomp(lambda: not o.tab._beheer.taken)
+    QCoreApplication.processEvents()
+    assert o.titels() == []
+    assert o.meldingen == []
+
+
+def test_na_annuleren_zonder_resultaat_laadt_het_tabblad_opnieuw_bij_tonen():
+    poort = threading.Event()
+
+    def antwoord(url):
+        poort.wait(5)
+        return pagina(feature("a", "A"))
+
+    o = opzet(antwoord)
+    o.ouder.show()
+    pomp(lambda: len(o.transport.calls) == 1)
+    o.tab.annuleer()
+    poort.set()
+    pomp(lambda: not o.tab._beheer.taken)
+    o.ouder.hide()
+    o.ouder.show()
+    o.klaar()
+    assert o.titels() == ["A"]
+    assert len(o.transport.calls) == 2
+
+
+def test_na_sluiten_raakt_een_late_terugroep_het_tabblad_niet_meer():
+    poort = threading.Event()
+
+    def antwoord(url):
+        poort.wait(5)
+        return json_response(503, {"statusCode": 503, "message": "Even geduld."})
+
+    o = opzet(antwoord)
+    o.tab.zoek.setText("a")
+    pomp(lambda: len(o.transport.calls) == 1)
+    o.tab.sluit()
+    o.tab.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    poort.set()
+    pomp(lambda: not o.tab._beheer.taken)
+    assert o.meldingen == []  # ook geen RuntimeError over een verwijderde widget
+
+
+def test_het_verwijderen_van_het_tabblad_sluit_het_beheer():
+    o = opzet(lambda url: pagina())
+    beheer = o.tab._beheer
+    o.tab.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    assert beheer.gesloten
+
+
+def test_kaartbeeld_wordt_begrensd_op_de_wereld():
+    assert register_tab.begrens_wgs84(-250.0, -95.0, 250.0, 95.0) == (-180.0, -90.0, 180.0, 90.0)
+    assert register_tab.begrens_wgs84(4.1, 52.0, 4.2, 52.1) == (4.1, 52.0, 4.2, 52.1)
+    assert register_tab.begrens_wgs84(190.0, 0.0, 200.0, 10.0) is None  # helemaal buiten de wereld
+    assert register_tab.begrens_wgs84(float("nan"), 0.0, 1.0, 1.0) is None
+    assert register_tab.begrens_wgs84(float("inf"), 0.0, 1.0, 1.0) is None
+
+
+def test_kaartbeeld_wgs84_geeft_een_gebegrensde_bbox_voor_de_hele_webmercator_wereld():
+    from qgis.core import QgsCoordinateReferenceSystem, QgsRectangle
+
+    class Instellingen:
+        def destinationCrs(self):
+            return QgsCoordinateReferenceSystem("EPSG:3857")
+
+    class Kaart:
+        def mapSettings(self):
+            return Instellingen()
+
+        def extent(self):
+            return QgsRectangle(-30_000_000, -30_000_000, 30_000_000, 30_000_000)
+
+    bbox = register_tab.kaartbeeld_wgs84(Kaart())
+    assert bbox is not None
+    west, zuid, oost, noord = bbox
+    assert -180.0 <= west < oost <= 180.0 and -90.0 <= zuid < noord <= 90.0
+
+
+def test_kaartbeeld_aan_maar_niet_te_bepalen_zoekt_niet_en_meldt_dat():
+    o = opzet(lambda url: pagina(feature("a", "A")), bbox=None)
+    o.tab.alleen_kaartbeeld.setChecked(True)
+    pomp(lambda: o.meldingen)
+    o.klaar()
+    assert o.meldingen == [register_tab.KAARTBEELD_ONBEKEND]
+    assert o.transport.calls == []  # niet stil zonder bbox gezocht
+    assert not o.tab.bezig

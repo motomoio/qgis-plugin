@@ -51,3 +51,17 @@ def test_dock_heeft_de_statusregel_onderin_onder_de_tabs(iface):
     assert kolom.itemAt(kolom.count() - 1).widget() is dock.login
     assert dock.login.status.text() == "Niet ingelogd"
     plugin.unload()
+
+
+def test_unload_sluit_de_taken_en_het_sluiten_van_het_dock_annuleert_ze(iface):
+    from qgis.PyQt.QtGui import QCloseEvent
+
+    plugin = classFactory(iface)
+    plugin.initGui()
+    dock = find_dock(iface)
+    register = dock.register
+    register._volgnummer = 5
+    dock.closeEvent(QCloseEvent())
+    assert register._volgnummer == 6  # geannuleerd: een lopende aanvraag is ingehaald
+    plugin.unload()
+    assert register._beheer.gesloten

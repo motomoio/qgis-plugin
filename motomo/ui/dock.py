@@ -20,3 +20,13 @@ class MotomoDock(QgsDockWidget):
         kolom.addWidget(self.tabs, 1)
         kolom.addWidget(self.login)  # de statusregel onderin
         self.setWidget(inhoud)
+
+    def closeEvent(self, event) -> None:
+        # Een gesloten dock heeft geen lopende aanvragen meer; het tabblad laadt opnieuw bij het volgende tonen.
+        self.register.annuleer()
+        super().closeEvent(event)
+
+    def shutdown(self) -> None:
+        """Bij het uitladen van de plugin: alle lopende taken afbreken en niets meer terugkoppelen."""
+        self.register.sluit()
+        self.login.shutdown()

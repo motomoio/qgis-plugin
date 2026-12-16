@@ -39,7 +39,7 @@ class MotomoPlugin:
     def unload(self):
         if self.dock is None:
             return
-        self.dock.login.shutdown()
+        self.dock.shutdown()
         self.iface.removeDockWidget(self.dock)
         self.dock.setParent(None)
         self.dock.deleteLater()

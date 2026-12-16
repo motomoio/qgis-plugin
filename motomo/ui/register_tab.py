@@ -3,10 +3,11 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable
 from typing import Callable
 
-from qgis.core import QgsApplication, QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsProject, QgsTask
+from qgis.core import QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsProject, QgsTask
 from qgis.PyQt.QtCore import Qt, QTimer
 from qgis.PyQt.QtWidgets import (
     QCheckBox,
@@ -25,10 +26,14 @@ from ..api.client import ApiClient
 from ..api.errors import ApiError
 from ..api.records import Bbox, Record, RecordPage, search
 from .login_panel import open_url_in_browser
+from .taken import TaakBeheer
 
 ONVERWACHT = "Het register doorzoeken is mislukt."
 BEZIG = "Bezig met zoeken…"
 GEEN_RESULTATEN = "Geen resultaten."
+KAARTBEELD_ONBEKEND = (
+    'Het kaartbeeld is niet te bepalen, dus er is niet gezocht. Zet "alleen in kaartbeeld" uit om overal te zoeken.'
+)
 SOORTEN = (("Entiteiten", "entiteiten"), ("Bronnen", "bronnen"))
 VERVERSING = {
     "P1D": "dagelijks",
@@ -46,8 +51,20 @@ def verversing_tekst(iso: str | None) -> str:
     return "Verversing: " + VERVERSING.get(iso, iso)
 
 
+def begrens_wgs84(west: float, zuid: float, oost: float, noord: float) -> Bbox | None:
+    """Houdt een bbox binnen de wereld (±180/±90); None als er niets bruikbaars overblijft."""
+    if not all(math.isfinite(waarde) for waarde in (west, zuid, oost, noord)):
+        return None
+    west, oost = max(west, -180.0), min(oost, 180.0)
+    zuid, noord = max(zuid, -90.0), min(noord, 90.0)
+    if west >= oost or zuid >= noord:
+        return None
+    return (west, zuid, oost, noord)
+
+
 def kaartbeeld_wgs84(canvas) -> Bbox | None:
-    """Het zichtbare kaartbeeld als (west, zuid, oost, noord) in EPSG:4326; None als dat niet te bepalen is."""
+    """Het zichtbare kaartbeeld als (west, zuid, oost, noord) in EPSG:4326, begrensd op de wereld;
+    None als dat niet te bepalen is."""
     try:
         bron = canvas.mapSettings().destinationCrs()
         if not bron.isValid():
@@ -56,7 +73,7 @@ def kaartbeeld_wgs84(canvas) -> Bbox | None:
         extent = QgsCoordinateTransform(bron, doel, QgsProject.instance()).transformBoundingBox(canvas.extent())
         if extent.isEmpty() or extent.isNull():
             return None
-        return (extent.xMinimum(), extent.yMinimum(), extent.xMaximum(), extent.yMaximum())
+        return begrens_wgs84(extent.xMinimum(), extent.yMinimum(), extent.xMaximum(), extent.yMaximum())
     except Exception:
         return None
 
@@ -115,7 +132,7 @@ class RegisterTab(QWidget):
         self._kaartbeeld = kaartbeeld
         self._open_url = open_url
         self._volgnummer = 0  # alleen het antwoord op de laatste aanvraag mag de lijst bijwerken
-        self._taken: set[QgsTask] = set()  # houdt lopende taken in leven, ook die van een verouderde aanvraag
+        self._beheer = TaakBeheer()  # houdt lopende taken in leven en schermt hun terugroep af
         self._geladen = False
         self._weergegeven: dict | None = None  # parameters van wat er nu in de lijst staat
         self._volgende: int | None = None
@@ -155,6 +172,7 @@ class RegisterTab(QWidget):
         self.soort.currentIndexChanged.connect(lambda _: self.tijdklok.start())
         self.alleen_kaartbeeld.toggled.connect(lambda _: self.tijdklok.start())
         self.meer.clicked.connect(self._meer_laden)
+        self.destroyed.connect(self._beheer.sluit)
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
@@ -175,10 +193,18 @@ class RegisterTab(QWidget):
     def _zoeken(self, offset: int, parameters: dict | None = None) -> None:
         self.tijdklok.stop()
         if parameters is None:
+            bbox = self._kaartbeeld() if self.alleen_kaartbeeld.isChecked() else None
+            if self.alleen_kaartbeeld.isChecked() and bbox is None:
+                # Niet stil zonder bbox zoeken: dat toont ook resultaten buiten het kaartbeeld.
+                self._volgnummer += 1  # een lopende aanvraag mag deze melding niet overschrijven
+                self.bezig = False
+                self._melding(KAARTBEELD_ONBEKEND)
+                self._status_bijwerken()
+                return
             parameters = {
                 "collection": SOORTEN[self.soort.currentIndex()][1],
                 "q": self.zoek.text(),
-                "bbox": self._kaartbeeld() if self.alleen_kaartbeeld.isChecked() else None,
+                "bbox": bbox,
             }
         self._volgnummer += 1
         volgnummer = self._volgnummer
@@ -190,20 +216,30 @@ class RegisterTab(QWidget):
             # Draait buiten de hoofdthread: geen widgets aanraken.
             return search(self._client, offset=offset, **parameters)
 
-        def klaar(fout: BaseException | None, pagina: RecordPage | None = None) -> None:
-            self._klaar(volgnummer, taak, offset, parameters, fout, pagina)
+        def klaar(fout: BaseException | None, pagina: RecordPage | None) -> None:
+            self._klaar(volgnummer, offset, parameters, fout, pagina)
 
-        taak = QgsTask.fromFunction("motomo: register doorzoeken", werk, on_finished=klaar)
-        self._taken.add(taak)
-        QgsApplication.taskManager().addTask(taak)
+        self._beheer.start("motomo: register doorzoeken", werk, klaar)
+
+    def annuleer(self) -> None:
+        """Lopende taken afbreken (dock gesloten); een latere terugroep raakt het tabblad niet meer."""
+        self._beheer.annuleer()
+        self._volgnummer += 1
+        self.bezig = False
+        if self._weergegeven is None:
+            self._geladen = False  # er staat niets in de lijst: bij het volgende tonen opnieuw laden
+        self._status_bijwerken()
+
+    def sluit(self) -> None:
+        """Bij unload: annuleren en daarna nooit meer een terugroep uitvoeren."""
+        self._beheer.sluit()
 
     def _meer_laden(self) -> None:
         if self._volgende is not None and not self.bezig and self._weergegeven is not None:
             self._zoeken(self._volgende, self._weergegeven)
 
-    def _klaar(self, volgnummer, taak, offset, parameters, fout, pagina) -> None:
+    def _klaar(self, volgnummer, offset, parameters, fout, pagina) -> None:
         # Op de hoofdthread. Een oudere aanvraag is ingehaald: zijn antwoord en zijn fout zijn niet meer van belang.
-        self._taken.discard(taak)
         if volgnummer != self._volgnummer:
             return
         self.bezig = False
