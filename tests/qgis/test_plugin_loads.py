@@ -66,3 +66,39 @@ def test_unload_sluit_de_taken_en_het_sluiten_van_het_dock_annuleert_ze(iface):
     assert register._volgnummer == 6  # geannuleerd: een lopende aanvraag is ingehaald
     plugin.unload()
     assert register._beheer.gesloten
+
+
+def test_initgui_zet_de_tls_wortels_voor_de_eerste_verbinding(iface, monkeypatch):
+    import motomo.plugin
+
+    aanroepen = []
+    monkeypatch.setattr(motomo.plugin, "ensure_tls_roots", lambda: aanroepen.append("tls"))
+    plugin = classFactory(iface)
+    plugin.initGui()
+    assert aanroepen == ["tls"]
+    plugin.unload()
+
+
+def test_de_plugin_houdt_weggehaalde_motomo_lagen_bij_tot_unload(iface):
+    from qgis.core import QgsProject, QgsVectorLayer
+
+    from motomo.core import layers
+
+    project = QgsProject.instance()
+    project.clear()
+
+    def motomo_laag(sleutel):
+        laag = QgsVectorLayer("Point?crs=EPSG:4326", sleutel, "memory")
+        laag.setCustomProperty(layers.PROJECT_PROPERTY, "p1")
+        laag.setCustomProperty(layers.KEY_PROPERTY, sleutel)
+        project.addMapLayer(laag)
+        return laag
+
+    plugin = classFactory(iface)
+    plugin.initGui()
+    project.removeMapLayer(motomo_laag("a||").id())
+    assert layers.removed_keys(project, "p1") == ["a||"]
+    plugin.unload()
+    project.removeMapLayer(motomo_laag("b||").id())
+    assert layers.removed_keys(project, "p1") == ["a||"]
+    project.clear()

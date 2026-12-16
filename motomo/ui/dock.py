@@ -9,7 +9,14 @@ from .register_tab import RegisterTab
 
 class MotomoDock(QgsDockWidget):
     def __init__(
-        self, session, client, melding, kaartbeeld=lambda: None, toon_op_kaart=lambda extent: None, parent=None
+        self,
+        session,
+        client,
+        melding,
+        kaartbeeld=lambda: None,
+        toon_op_kaart=lambda extent: None,
+        parent=None,
+        succes=None,
     ):
         super().__init__("motomo", parent)
         self.setObjectName("MotomoDock")
@@ -24,6 +31,7 @@ class MotomoDock(QgsDockWidget):
             inloggen=self.login.inloggen.click,
             in_catalogus=self.register.markeer_in_catalogus,
             toon_op_kaart=toon_op_kaart,
+            succes=succes,
             parent=self,
         )
         self.tabs.addTab(self.projecten, "Mijn projecten")

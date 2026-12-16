@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
+from qgis.core import QgsProject
 from qgis.PyQt.QtCore import Qt
 
 from .api.client import ApiClient
 from .api.transport import QgisTransport
 from .auth.oauth import OAuthSession
 from .auth.store import QgsAuthStore
+from .core.layers import RemovalTracker
+from .core.tls import ensure_tls_roots
 from .ui.dock import MotomoDock
 from .ui.login_panel import BrowserOpener
 from .ui.projects_tab import zoom_naar_wgs84
@@ -17,8 +20,11 @@ class MotomoPlugin:
         self.dock = None
         self.session = None
         self._browser = None
+        self._volger = None
 
     def initGui(self):
+        ensure_tls_roots()  # vóór de eerste verbinding van een laag
+        self._volger = RemovalTracker(QgsProject.instance())
         self._browser = BrowserOpener()
         transport = QgisTransport()
         self.session = OAuthSession(transport, QgsAuthStore(), self._browser)
@@ -29,11 +35,15 @@ class MotomoPlugin:
             self._kaartbeeld,
             self._toon_op_kaart,
             self.iface.mainWindow(),
+            succes=self._succes,
         )
         self.iface.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.dock)
 
     def _melding(self, tekst):
         self.iface.messageBar().pushWarning("motomo", tekst)
+
+    def _succes(self, tekst):
+        self.iface.messageBar().pushSuccess("motomo", tekst)
 
     def _kaartbeeld(self):
         return kaartbeeld_wgs84(self.iface.mapCanvas())
@@ -42,6 +52,9 @@ class MotomoPlugin:
         zoom_naar_wgs84(self.iface.mapCanvas(), extent)
 
     def unload(self):
+        if self._volger is not None:
+            self._volger.detach()
+            self._volger = None
         if self.dock is None:
             return
         self.dock.shutdown()
