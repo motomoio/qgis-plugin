@@ -14,6 +14,7 @@ from .. import config
 from ..api.errors import ApiError
 from ..auth.loopback import LoginCancelled, LoginTimedOut
 from ..auth.oauth import OAuthSession
+from ..auth.store import SessionStoreError
 
 NIET_INGELOGD = "Niet ingelogd"
 HERVATTEN = "Sessie hervatten…"
@@ -143,7 +144,12 @@ class LoginPanel(QWidget):
         self.refresh_state()
 
     def _wisselen(self) -> None:
-        self._session.logout()
+        try:
+            self._session.logout()
+        except SessionStoreError as fout:
+            self._melding(str(fout))
+            self.refresh_state()
+            return
         self._inloggen()
 
     def _annuleren(self) -> None:
@@ -157,6 +163,8 @@ class LoginPanel(QWidget):
         self.annuleren.setEnabled(True)
         if isinstance(fout, ApiError):
             self._melding(fout.message)
+        elif isinstance(fout, SessionStoreError):
+            self._melding(str(fout))
         elif isinstance(fout, LoginTimedOut):
             self._melding(TE_LANG)
         elif fout is not None and not isinstance(fout, LoginCancelled):

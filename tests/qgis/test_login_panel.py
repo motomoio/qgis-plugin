@@ -8,6 +8,7 @@ from motomo import config
 from motomo.api.errors import ApiError
 from motomo.auth.loopback import LoginCancelled, LoginTimedOut
 from motomo.auth.oauth import Session
+from motomo.auth.store import OPSLAAN_MISLUKT, SessionStoreError
 from motomo.ui.login_panel import LoginPanel
 
 
@@ -133,6 +134,28 @@ def test_mislukte_login_toont_de_melding_en_de_knoppen_komen_terug():
     pomp(lambda: knoppen(p)["inloggen"])
     assert p.melding.text() == "Geen verbinding met motomo."
     assert not p.melding.isHidden()
+
+
+def test_een_sessie_die_niet_bewaard_kan_worden_toont_de_reden():
+    sessie = FakeSession()
+    sessie.fout = SessionStoreError(OPSLAAN_MISLUKT)
+    p = panel(sessie)
+    p.inloggen.click()
+    pomp(lambda: knoppen(p)["inloggen"])
+    assert p.melding.text() == OPSLAAN_MISLUKT
+
+
+def test_wissel_toont_de_reden_als_uitloggen_niet_bewaard_kan_worden():
+    sessie = FakeSession(ingelogd=True)
+
+    def logout():
+        raise SessionStoreError(OPSLAAN_MISLUKT)
+
+    sessie.logout = logout
+    p = panel(sessie)
+    p.wissel.click()
+    assert p.melding.text() == OPSLAAN_MISLUKT
+    assert sessie.logins == 0
 
 
 def test_time_out_toont_een_melding():
