@@ -417,3 +417,74 @@ def test_het_wachtwoord_staat_niet_in_het_opgeslagen_project(project, tmp_path):
     assert f"authcfg={AUTHCFG}" in inhoud
     assert not re.search(r"\b(user|password)=", inhoud)
     assert WACHTWOORD not in inhoud
+
+
+# -- de login op de database -----------------------------------------------------------------------------
+
+
+def db_login(wachtwoord=WACHTWOORD, gebruiker="mila_r"):
+    from motomo.api.catalog import DbLogin
+
+    return DbLogin(gebruiker, wachtwoord, "data-utrecht.db.motomo.nl", 5432, "data", "verify-full")
+
+
+def basic(authcfg):
+    cfg = QgsAuthMethodConfig()
+    ok, cfg = QgsApplication.authManager().loadAuthenticationConfig(authcfg, cfg, True)
+    assert ok
+    return cfg
+
+
+def test_ensure_db_authcfg_maakt_een_basic_configuratie_met_de_login():
+    authcfg = layers.ensure_db_authcfg(db_login(), "db-test-1")
+    try:
+        cfg = basic(authcfg)
+        assert cfg.method() == "Basic"
+        assert cfg.name() == "motomo data-utrecht.db.motomo.nl"
+        assert cfg.config("username") == "mila_r"
+        assert cfg.config("password") == WACHTWOORD
+    finally:
+        QgsApplication.authManager().removeAuthenticationConfig(authcfg)
+
+
+def test_een_nieuw_wachtwoord_werkt_dezelfde_configuratie_bij():
+    eerste = layers.ensure_db_authcfg(db_login(), "db-test-2")
+    try:
+        tweede = layers.ensure_db_authcfg(db_login("nieuw-geheim"), "db-test-2")
+        assert tweede == eerste
+        assert basic(eerste).config("password") == "nieuw-geheim"
+        namen = [QgsApplication.authManager().availableAuthMethodConfigs()[i].name() for i in [eerste]]
+        assert namen == ["motomo data-utrecht.db.motomo.nl"]
+    finally:
+        QgsApplication.authManager().removeAuthenticationConfig(eerste)
+
+
+def test_een_weggehaalde_configuratie_wordt_opnieuw_gemaakt():
+    eerste = layers.ensure_db_authcfg(db_login(), "db-test-3")
+    QgsApplication.authManager().removeAuthenticationConfig(eerste)
+    tweede = layers.ensure_db_authcfg(db_login(), "db-test-3")
+    try:
+        assert basic(tweede).config("password") == WACHTWOORD
+    finally:
+        QgsApplication.authManager().removeAuthenticationConfig(tweede)
+
+
+def test_het_wachtwoord_staat_niet_in_qsettings():
+    from qgis.PyQt.QtCore import QSettings
+
+    authcfg = layers.ensure_db_authcfg(db_login(), "db-test-4")
+    try:
+        instellingen = QSettings()
+        for sleutel in instellingen.allKeys():
+            assert WACHTWOORD not in str(instellingen.value(sleutel))
+    finally:
+        QgsApplication.authManager().removeAuthenticationConfig(authcfg)
+
+
+def test_zonder_bruikbare_kluis_een_fout_zonder_het_wachtwoord(monkeypatch):
+    manager = QgsApplication.authManager()
+    monkeypatch.setattr(manager.__class__, "storeAuthenticationConfig", lambda self, cfg, overwrite=False: (False, cfg))
+    with pytest.raises(layers.AuthStoreError) as fout:
+        layers.ensure_db_authcfg(db_login(), "db-test-5")
+    assert WACHTWOORD not in str(fout.value)
+    assert "hoofdwachtwoord" in str(fout.value)

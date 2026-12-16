@@ -23,6 +23,8 @@ from xml.etree import ElementTree as ET
 
 from qgis.core import (
     Qgis,
+    QgsApplication,
+    QgsAuthMethodConfig,
     QgsDataSourceUri,
     QgsLayerDefinition,
     QgsLayerTreeGroup,
@@ -33,7 +35,7 @@ from qgis.core import (
 )
 from qgis.PyQt.QtXml import QDomDocument
 
-from ..api.catalog import Entity
+from ..api.catalog import DbLogin, Entity
 
 PROJECT_PROPERTY = "motomo/project"
 KEY_PROPERTY = "motomo/key"
@@ -42,8 +44,18 @@ GROUP_PROPERTY = "motomo/group"  # de naam van de groep in het bronproject, op e
 SCOPE = "motomo"  # QgsProject-eigenschap motomo/removed/p-<project_id>: sleutels die de gebruiker weghaalde
 
 
+AUTHCFG_SETTING = "motomo/authcfg/"  # + database-id: het id van de auth-configuratie (geen geheim)
+AUTH_OPSLAAN_MISLUKT = (
+    "De login op de database kon niet veilig worden bewaard. Is het hoofdwachtwoord van QGIS ingesteld?"
+)
+
+
 class ProjectFileError(Exception):
     """Het `.qgz` is geen leesbaar QGIS-project."""
+
+
+class AuthStoreError(Exception):
+    """De login kon niet in QgsAuthManager worden bewaard. De tekst noemt nooit de login zelf."""
 
 
 @dataclass(frozen=True)
@@ -358,6 +370,40 @@ def _tekenvolgorde(project: QgsProject, project_id: str, bronvolgorde: list[str]
             volgorde.insert(index, la)
     wortel.setCustomLayerOrder(volgorde)
     wortel.setHasCustomLayerOrder(True)
+
+
+# -- de login op de database ----------------------------------------------------------------------------
+
+
+def ensure_db_authcfg(login: DbLogin, database_id: str) -> str:
+    """Maakt of werkt de auth-configuratie "motomo <host>" (Basic) bij met de login, en geeft haar id. Per database
+    één configuratie, onder hetzelfde id, zodat de `authcfg` in de lagen van een opgeslagen project blijft kloppen.
+    Het wachtwoord staat alleen in QgsAuthManager (versleuteld). Alleen op de hoofdthread."""
+    manager = QgsApplication.authManager()
+    sleutel = AUTHCFG_SETTING + database_id
+    bekend = manager.authSetting(sleutel, "", False)
+    cfg = QgsAuthMethodConfig("Basic")
+    if isinstance(bekend, str) and bekend and bekend in manager.configIds():
+        ok, cfg = manager.loadAuthenticationConfig(bekend, cfg, True)
+        if ok:
+            _vul(cfg, login)
+            if not manager.updateAuthenticationConfig(cfg):
+                raise AuthStoreError(AUTH_OPSLAAN_MISLUKT)
+            return bekend
+        cfg = QgsAuthMethodConfig("Basic")
+    _vul(cfg, login)
+    ok, cfg = manager.storeAuthenticationConfig(cfg)
+    if not ok or not cfg.id():
+        raise AuthStoreError(AUTH_OPSLAAN_MISLUKT)
+    manager.storeAuthSetting(sleutel, cfg.id(), False)
+    return cfg.id()
+
+
+def _vul(cfg: QgsAuthMethodConfig, login: DbLogin) -> None:
+    cfg.setMethod("Basic")
+    cfg.setName(f"motomo {login.host}")
+    cfg.setConfig("username", login.username)
+    cfg.setConfig("password", login.password)
 
 
 # -- bijhouden wat de gebruiker weghaalt -----------------------------------------------------------------
