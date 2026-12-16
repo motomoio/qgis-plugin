@@ -36,6 +36,7 @@ class MotomoPlugin:
             self._toon_op_kaart,
             self.iface.mainWindow(),
             succes=self._succes,
+            kaartbrug=self.iface.layerTreeCanvasBridge,
         )
         self.iface.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.dock)
         QgsProject.instance().readProject.connect(self._project_geopend)

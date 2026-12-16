@@ -4,7 +4,8 @@ en het gebied. Alleen met een sessie; zonder toont het de uitleg en de knoppen o
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from typing import Callable
 from urllib.parse import quote
 
@@ -20,7 +21,7 @@ from qgis.core import (
     QgsTask,
     QgsVectorLayer,
 )
-from qgis.PyQt.QtCore import Qt
+from qgis.PyQt.QtCore import Qt, QTimer
 from qgis.PyQt.QtGui import QBrush, QColor
 from qgis.PyQt.QtWidgets import (
     QHBoxLayout,
@@ -124,13 +125,33 @@ def lagen_toegevoegd(n: int, weggehaald: bool = False) -> str:
     return "1 laag toegevoegd" if n == 1 else f"{n} lagen toegevoegd"
 
 
+TITEL_MAX = 40
+
+
+def korte_titel(titel: str, maximum: int = TITEL_MAX) -> str:
+    """Een titel van hooguit `maximum` tekens; is hij langer, dan afgebroken met "…" vóór een dubbele punt of op een
+    woordgrens, en midden in een woord alleen als er geen woordgrens is."""
+    if len(titel) <= maximum:
+        return titel
+    ruimte = titel[: maximum - 1]
+    dubbele_punt = ruimte.find(":")
+    if dubbele_punt >= 12:  # "BAG: …" wordt niet "BAG…"
+        return ruimte[:dubbele_punt].rstrip() + "…"
+    spatie = len(ruimte) if titel[maximum - 1] == " " else ruimte.rfind(" ")
+    if spatie > 0:
+        return ruimte[:spatie].rstrip(" ,;:-") + "…"
+    return ruimte + "…"
+
+
 def zonder_laag_tekst(titels: list[str]) -> str:
-    """ "Nog geen laag voor: A, B, C en 2 andere." of leeg."""
+    """ "Nog geen laag voor: A, B, C en 2 andere." of leeg; elke titel hooguit 40 tekens."""
     if not titels:
         return ""
-    if len(titels) > 3:
-        return f"Nog geen laag voor: {', '.join(titels[:3])} en {len(titels) - 3} andere."
-    return f"Nog geen laag voor: {', '.join(titels)}."
+    korte = [korte_titel(t) for t in titels]
+    if len(korte) > 3:
+        return f"Nog geen laag voor: {', '.join(korte[:3])} en {len(korte) - 3} andere."
+    tekst = f"Nog geen laag voor: {', '.join(korte)}"
+    return tekst if tekst.endswith("…") else f"{tekst}."
 
 
 def terugzetten_tekst(m: int) -> str:
@@ -139,6 +160,23 @@ def terugzetten_tekst(m: int) -> str:
 
 def nieuwe_lagen_tekst(n: int) -> str:
     return "1 nieuwe laag beschikbaar" if n == 1 else f"{n} nieuwe lagen beschikbaar"
+
+
+@contextmanager
+def zonder_crs_van_eerste_laag(brug) -> Iterator[None]:
+    """Zet op kiest zelf het CRS van een leeg project. De brug tussen lagenboom en kaart van QGIS neemt bij de eerste
+    lagen in een leeg project uitgesteld (na een ronde van de event loop) het CRS van de eerste laag over, met de
+    standaardinstelling "CRS van de eerste laag"; dat overschreef het CRS van het motomo-project. Zet dat gedrag
+    uit tijdens Zet op en pas weer aan nadat de uitgestelde ronde van de brug gelopen heeft."""
+    if brug is None or not brug.autoSetupOnFirstLayer():
+        yield
+        return
+    brug.setAutoSetupOnFirstLayer(False)
+    try:
+        yield
+    finally:
+        # Na de timer van de brug (die liep al in de wachtrij toen de lagen erbij kwamen).
+        QTimer.singleShot(0, lambda: brug.setAutoSetupOnFirstLayer(True))
 
 
 def zoom_naar_wgs84(canvas, extent: QgsRectangle) -> None:
@@ -164,9 +202,11 @@ class ProjectsTab(QWidget):
         toon_op_kaart: Callable[[QgsRectangle], None] = lambda extent: None,
         open_url: Callable[[str], None] = open_url_in_browser,
         succes: Callable[[str], None] | None = None,
+        kaartbrug: Callable[[], object | None] = lambda: None,
         parent: QWidget | None = None,
     ):
         super().__init__(parent)
+        self._kaartbrug = kaartbrug  # de QgsLayerTreeMapCanvasBridge van QGIS, of None
         self._client = client
         self._melding = melding
         self._succes = succes or melding
@@ -518,9 +558,10 @@ class ProjectsTab(QWidget):
         # Op de hoofdthread: dit raakt QgsAuthManager, QgsProject en de lagenboom.
         try:
             authcfg = layers.ensure_db_authcfg(login, database_id)
-            uitkomst = layers.import_layers(
-                qgz, QgsProject.instance(), project.id, project.name, authcfg, only, entities=self._entiteiten
-            )
+            with zonder_crs_van_eerste_laag(self._kaartbrug()):
+                uitkomst = layers.import_layers(
+                    qgz, QgsProject.instance(), project.id, project.name, authcfg, only, entities=self._entiteiten
+                )
         except Exception as fout:  # noqa: BLE001 - elke fout wordt een melding, nooit een traceback in QGIS
             if not isinstance(fout, (layers.ProjectFileError, layers.AuthStoreError)):
                 QgsMessageLog.logMessage(f"Zet op in QGIS: {type(fout).__name__}", "motomo", Qgis.MessageLevel.Warning)

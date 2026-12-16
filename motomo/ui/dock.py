@@ -17,6 +17,7 @@ class MotomoDock(QgsDockWidget):
         toon_op_kaart=lambda extent: None,
         parent=None,
         succes=None,
+        kaartbrug=lambda: None,
     ):
         super().__init__("motomo", parent)
         self.setObjectName("MotomoDock")
@@ -32,6 +33,7 @@ class MotomoDock(QgsDockWidget):
             in_catalogus=self.register.markeer_in_catalogus,
             toon_op_kaart=toon_op_kaart,
             succes=succes,
+            kaartbrug=kaartbrug,
             parent=self,
         )
         self.tabs.addTab(self.projecten, "Mijn projecten")

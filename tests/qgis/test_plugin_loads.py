@@ -122,3 +122,13 @@ def test_een_project_openen_laat_mijn_projecten_naar_nieuwe_lagen_kijken(iface, 
     assert QgsProject.instance().read(str(pad))
     assert len(geopend) == 1
     QgsProject.instance().clear()
+
+
+def test_mijn_projecten_krijgt_de_brug_tussen_lagenboom_en_kaart_van_qgis(iface):
+    iface.brug = object()
+    plugin = classFactory(iface)
+    plugin.initGui()
+    try:
+        assert plugin.dock.projecten._kaartbrug() is iface.brug
+    finally:
+        plugin.unload()
