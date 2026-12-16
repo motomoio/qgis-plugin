@@ -33,3 +33,12 @@ def test_resource_blijft_vast_bij_overschrijving(monkeypatch):
     c = laad(monkeypatch, MOTOMO_API_URL="http://127.0.0.1:9000")
     assert c.RESOURCE == "https://api.motomo.nl/"
     laad(monkeypatch)
+
+
+def test_afsluitende_slash_geeft_geen_dubbele_slash(monkeypatch):
+    c = laad(monkeypatch, MOTOMO_API_URL="http://127.0.0.1:9000/", MOTOMO_RASTER_URL="http://127.0.0.1:9001/")
+    assert c.API_URL == "http://127.0.0.1:9000"
+    assert c.RASTER_URL == "http://127.0.0.1:9001"
+    assert c.PRM_URL == "http://127.0.0.1:9000/.well-known/oauth-protected-resource"
+    assert c.RESOURCE == "https://api.motomo.nl/"
+    laad(monkeypatch)

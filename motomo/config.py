@@ -3,8 +3,8 @@
 
 import os
 
-API_URL = os.environ.get("MOTOMO_API_URL", "https://api.motomo.nl")
-RASTER_URL = os.environ.get("MOTOMO_RASTER_URL", "https://raster.motomo.nl")
+API_URL = os.environ.get("MOTOMO_API_URL", "https://api.motomo.nl").rstrip("/")
+RASTER_URL = os.environ.get("MOTOMO_RASTER_URL", "https://raster.motomo.nl").rstrip("/")
 PRM_URL = API_URL + "/.well-known/oauth-protected-resource"
 
 # De resource is de identiteit van de API en dus vast, ook als API_URL voor een test wijst naar een nepserver.
