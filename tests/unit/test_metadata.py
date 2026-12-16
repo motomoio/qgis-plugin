@@ -5,6 +5,7 @@ Bron: qgis-app/plugins/validator.py in https://github.com/qgis/QGIS-Plugins-Webs
 (PLUGIN_REQUIRED_METADATA, LICENSE in de zip, geen __pycache__/.pyc, hoogstens 25 MB).
 """
 import configparser
+import re
 import subprocess
 import zipfile
 from pathlib import Path
@@ -52,7 +53,7 @@ def test_vaste_waarden(metadata):
     assert metadata["name"] == "motomo"
     assert metadata["author"] == "Motomo BV"
     assert metadata["email"] == "info@motomo.nl"
-    assert metadata["version"] == "0.1.0"
+    assert re.fullmatch(r"\d+\.\d+\.\d+", metadata["version"])
     assert metadata["qgisMinimumVersion"] == "3.44"
     assert metadata["experimental"] == "True"
     assert metadata["supportsQt6"] == "True"

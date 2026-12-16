@@ -1,29 +1,35 @@
 name: release
 
-# Op een tag v<versie>: eerst dezelfde tests als ci.yml, dan de zip als GitHub-release, en daarna
-# (alleen als het geheim QGIS_PLUGINS_TOKEN gezet is) de upload naar plugins.qgis.org.
+# Op een tag v<versie>: eerst de controle dat tag en version in metadata.txt gelijk zijn, dan dezelfde tests als
+# ci.yml, dan de zip als GitHub-release, en daarna (alleen als het geheim QGIS_PLUGINS_TOKEN gezet is) de upload
+# naar plugins.qgis.org. De upload is een aparte job en los opnieuw te starten: Actions > release > Run workflow,
+# met de tag als invoer, doet alleen de controle en de upload van de zip die al bij de GitHub-release staat.
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag waarvan de zip uit de GitHub-release opnieuw naar plugins.qgis.org gaat (bijvoorbeeld v0.1.0)"
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 jobs:
-  tests:
-    uses: ./.github/workflows/ci.yml
-
-  release:
+  controle:
     runs-on: ubuntu-latest
-    needs: [tests]
-    permissions:
-      contents: write
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
-
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - name: Controleer dat de tag gelijk is aan version in metadata.txt
+        id: tag
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           versie="$(sed -n 's/^version=//p' motomo/metadata.txt | head -n 1)"
           if [ "$TAG" != "v$versie" ]; then
@@ -31,19 +37,45 @@ jobs:
             exit 1
           fi
           echo "tag en metadata.txt komen overeen: $TAG"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+  tests:
+    if: github.event_name == 'push'
+    needs: [controle]
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    needs: [controle, tests]
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
 
       - name: Pak de zip
         run: |
           scripts/package.sh
           unzip -l dist/motomo-*.zip
 
-      - name: Maak de GitHub-release
+      - name: Maak of werk de GitHub-release bij
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.controle.outputs.tag }}
         run: |
-          gh release create "$TAG" dist/motomo-*.zip --title "motomo $TAG" --notes-file CHANGELOG.md --prerelease
+          # Herhaalbaar: bestaat de release al (een eerdere run liep af), dan vervangen we alleen de zip.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/motomo-*.zip --clobber
+          else
+            gh release create "$TAG" dist/motomo-*.zip --title "motomo $TAG" --notes-file CHANGELOG.md --prerelease
+          fi
 
+  upload:
+    # Loopt na een geslaagde release (push) of alleen (workflow_dispatch); falende tests of release houden hem tegen.
+    if: ${{ !cancelled() && needs.controle.result == 'success' && (github.event_name == 'workflow_dispatch' || needs.release.result == 'success') }}
+    runs-on: ubuntu-latest
+    needs: [controle, release]
+    steps:
       - name: Controleer of het uploadgeheim gezet is
         id: token
         env:
@@ -56,6 +88,13 @@ jobs:
             echo "Geheim QGIS_PLUGINS_TOKEN is niet gezet: upload naar plugins.qgis.org overgeslagen; de workflow eindigt bij de GitHub-release."
           fi
 
+      - name: Haal de zip uit de GitHub-release
+        if: steps.token.outputs.gezet == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.controle.outputs.tag }}
+        run: gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern 'motomo-*.zip' --dir dist
+
       - name: Upload naar plugins.qgis.org
         if: steps.token.outputs.gezet == 'true'
         env:
@@ -63,6 +102,7 @@ jobs:
         run: |
           # Token per plugin (https://plugins.qgis.org/motomo/tokens/); de plugin moet er al zijn (eerste upload via het webformulier).
           zip="$(ls dist/motomo-*.zip)"
+          codes=""
           for url in \
             https://plugins.qgis.org/plugins/api/motomo/version/add/ \
             https://plugins.qgis.org/plugins/motomo/version/add/api/; do
@@ -70,8 +110,12 @@ jobs:
               -H "Authorization: Bearer ${QGIS_PLUGINS_TOKEN}" \
               -F "package=@${zip}" "$url")"
             echo "$url -> HTTP $code"
+            codes="$codes $code"
             if [ "$code" != "404" ]; then break; fi
           done
           cat antwoord.txt
           echo
+          if [ "$codes" = " 404 404" ]; then
+            echo "Beide adressen gaven 404: de plugin bestaat mogelijk nog niet op plugins.qgis.org (de eerste versie gaat via het webformulier https://plugins.qgis.org/plugins/add/)."
+          fi
           case "$code" in 2*) ;; *) exit 1 ;; esac
