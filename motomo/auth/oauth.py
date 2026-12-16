@@ -113,17 +113,25 @@ class OAuthSession:
             code = server.wait(state, 300, cancelled)
         finally:
             server.close()
-        antwoord = self._token_request(
-            endpoints,
-            {
-                "grant_type": "authorization_code",
-                "code": code,
-                "code_verifier": verifier,
-                "client_id": client_id,
-                "redirect_uri": server.redirect_uri,
-                "resource": config.RESOURCE,
-            },
-        )
+        try:
+            antwoord = self._token_request(
+                endpoints,
+                {
+                    "grant_type": "authorization_code",
+                    "code": code,
+                    "code_verifier": verifier,
+                    "client_id": client_id,
+                    "redirect_uri": server.redirect_uri,
+                    "resource": config.RESOURCE,
+                },
+            )
+        except ApiError as fout:
+            if fout.code != "invalid_client":
+                raise
+            with self._lock:
+                self._vergeet_alles()
+            self._changed()
+            raise ApiError(fout.status, fout.code, SESSIE_VERLOPEN) from None
         sessie = _session_from(antwoord)
         nieuw = {"client_id": client_id, "port": server.port}
         refresh_token = antwoord.get("refresh_token")
@@ -136,7 +144,8 @@ class OAuthSession:
         return sessie
 
     def refresh(self) -> bool:
-        """Ververst het access token. Gooit nooit: elke fout is False; alleen `invalid_grant` wist de sessie."""
+        """Ververst het access token. Gooit nooit: elke fout is False. `invalid_grant` wist de sessie en het refresh
+        token; `invalid_client` (de registratie bestaat niet meer) wist ook de registratie."""
         try:
             with self._lock:
                 return self._refresh()
@@ -168,9 +177,12 @@ class OAuthSession:
                 },
             )
         except ApiError as fout:
-            if fout.code == "invalid_grant":
-                self._session = None
-                self._forget_refresh_token()
+            if fout.code in ("invalid_grant", "invalid_client"):
+                if fout.code == "invalid_client":
+                    self._vergeet_alles()
+                else:
+                    self._session = None
+                    self._forget_refresh_token()
                 if self.on_logged_out is not None:
                     self.on_logged_out(SESSIE_VERLOPEN)
                 self._changed()
@@ -189,6 +201,11 @@ class OAuthSession:
                 self.on_session_changed()
             except Exception:
                 pass  # een luisteraar mag een login of verversing nooit laten mislukken
+
+    def _vergeet_alles(self) -> None:
+        """Sessie, refresh token, client_id en poort weg: de volgende login registreert opnieuw."""
+        self._session = None
+        self._store.clear()
 
     def _forget_refresh_token(self) -> None:
         data = self._store.load() or {}

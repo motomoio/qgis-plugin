@@ -230,6 +230,38 @@ def test_refresh_invalid_grant_wist_de_sessie_maar_niet_de_client():
     assert len(melding) == 1 and "opnieuw" in melding[0]
 
 
+def test_refresh_invalid_client_wist_sessie_refresh_token_en_registratie():
+    """De registratie bestaat niet meer op de server: alles weg, zodat de volgende login opnieuw registreert."""
+    store = opgeslagen()
+    melding, wijzigingen = [], []
+    transport = FakeTransport(*discovery(), token_antwoord(), json_response(401, {"error": "invalid_client"}))
+    sessie = OAuthSession(transport, store, Browser())
+    assert sessie.refresh() is True
+    sessie.on_logged_out = melding.append
+    sessie.on_session_changed = lambda: wijzigingen.append(sessie.session())
+    assert sessie.refresh() is False
+    assert store.data is None
+    assert sessie.session() is None
+    assert melding == ["Je sessie bij motomo is verlopen. Log opnieuw in."]
+    assert wijzigingen == [None]
+
+
+def test_login_met_dode_registratie_wist_alles_en_de_volgende_login_registreert_opnieuw():
+    store = opgeslagen()
+    transport = FakeTransport(*discovery(), json_response(401, {"error": "invalid_client"}))
+    sessie = OAuthSession(transport, store, Browser())
+    with pytest.raises(ApiError) as e:
+        sessie.login()
+    assert e.value.message == "Je sessie bij motomo is verlopen. Log opnieuw in."
+    assert store.data is None
+    assert sessie.session() is None
+
+    opnieuw = FakeTransport(*discovery(), json_response(201, {"client_id": "cid-2"}), token_antwoord())
+    OAuthSession(opnieuw, store, Browser()).login()
+    assert any("register" in c.url for c in opnieuw.calls)
+    assert store.data["client_id"] == "cid-2"
+
+
 def test_refresh_gooit_nooit_bij_een_transportfout_en_laat_het_refresh_token_staan():
     store = opgeslagen()
     melding = []
