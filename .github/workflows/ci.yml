@@ -18,8 +18,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install pytest ruff
+      - run: pip install pytest ruff bandit
       - run: ruff check .
+      # De scan van plugins.qgis.org telt elke bevinding als kritiek: nul bevindingen, zonder # nosec.
+      - run: bandit -q -r motomo
       - run: pytest tests/unit
 
   qgis:

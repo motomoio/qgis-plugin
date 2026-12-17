@@ -4,8 +4,9 @@ Het formaat volgt [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/); vers
 
 ## 0.1.1
 
-Dezelfde inhoud als 0.1.0, dat op plugins.qgis.org door de beveiligingsscan werd geweigerd: de scan zag de
-registratie als publieke OAuth-client (`token_endpoint_auth_method: none`) aan voor een vast wachtwoord.
+Dezelfde inhoud als 0.1.0, dat op plugins.qgis.org door de beveiligingsscan werd geweigerd op meerdere Bandit-bevindingen:
+een vast "wachtwoord" bij de OAuth-registratie, het lezen van XML met ElementTree, een assert, een lege except en het
+aanroepen van pg_config. Die zijn weggenomen zonder het gedrag te veranderen.
 
 ## 0.1.0
 
