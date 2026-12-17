@@ -14,6 +14,7 @@ Deze meting herhaalt alleen wat de plugin extra nodig heeft.
 scripts/meting/meet.sh /tmp/meting          # ongeveer tien minuten; ruimt eigen containers en netwerk op
 python3 scripts/meting/samenvatting.py /tmp/meting
 scripts/meting/meet-crs.sh /tmp/meting-crs   # het CRS van een leeg project in een echt gestarte QGIS (fix-ronde 2)
+scripts/meting/meet-herverbinden.sh /tmp/meting-herverbinden   # verbroken verbinding (TLS, hieronder); ook de test
 ```
 
 `meet.sh` maakt een eigen CA en een servercertificaat voor `motomo-qgis-meting-pg` (alleen voor deze meting), zet een
@@ -110,14 +111,109 @@ met dezelfde database, met de CA in de systeemopslag):
 | `prefer`, geen, `verify-ca`        | geldig (de server heeft een certificaat dat de systeemopslag kent)                |
 
 Een gebruiker met een eigen database zonder TLS (`sslmode=disable`) of met `require` verliest die verbindingen dus
-zodra de plugin `PGSSLROOTCERT=system` zet. **Gekozen: de plugin zet `PGSSLROOTCERT` niet** en leunt op `authcfg`;
-`ensure_tls_roots` (`motomo/core/tls.py`, aangeroepen in `initGui`) laat de omgeving ongemoeid, laat een door de
-gebruiker gezette `PGSSLROOTCERT` staan en meldt in het logboek als QgsAuthManager geen enkele vertrouwde wortel kent.
+zodra de plugin `PGSSLROOTCERT=system` zet. **Gekozen: de plugin zet `PGSSLROOTCERT` niet** en leunt op `authcfg`
+(herzien in "Na een verbroken verbinding" hieronder: `authcfg` alleen geeft de wortels maar aan de eerste verbinding);
+`ensure_tls_roots` (`motomo/core/tls.py`, aangeroepen in `initGui`) zet `PGSSLROOTCERT` niet, laat een door de
+gebruiker gezette `PGSSLROOTCERT` staan en meldt in het logboek als QgsAuthManager geen enkele vertrouwde wortel kent
+(sinds "Na een verbroken verbinding" zet hij wel `PGSYSCONFDIR` als die leeg is).
 Een CA-bundel in de plugin, als die ooit nodig is, hoort bij de vertrouwde wortels van QgsAuthManager
 (`storeCertAuthorities`) en komt in `ensure_tls_roots`; de aanroepers veranderen dan niet.
 
 De volgorde a → b in één proces zegt niets over b: QGIS hergebruikt de verbinding van a (de `connectionInfo()` van
 beide is gelijk, `sslrootcert` valt eruit). Daarom zijn e en f elk in een eigen proces gemeten.
+
+### Na een verbroken verbinding (2026-12-17)
+
+Gezien door de eigenaar op macOS (QGIS 3.44 en 4.4, echte omgeving): direct na "Zet op" zijn de lagen geldig; nadat
+het project een tijd open stond kwam "labels: Data source invalid", en later het venster "Enter Credentials" met als
+realm de verbinding mét gebruiker en wachtwoord en zonder `authcfg`, en de libpq-melding `root certificate file
+"…/.postgresql/root.crt" does not exist`. Na het opnieuw laden van het project werkte het weer.
+
+Gemeten met `scripts/meting/meet-herverbinden.sh` (`meet-herverbinden.py`, en de test
+`tests/qgis/test_herverbinden.py`): drie PostGIS-servers in een eigen netwerk (TLS met een certificaat van een eigen
+CA die in de systeemopslag van de QGIS-container staat; TLS met een CA die de container niet kent; zonder TLS), een
+laag met labels, en `pg_terminate_backend` op de verbindingen van de leesrol als "verbinding valt weg". Een eigen
+`QgsCredentials` vangt elk loginvenster af met realm en melding. Gelijk in 3.44.16 en 4.4.0.
+
+**Oorzaak, twee wegen, één bron** (code gelezen bij `final-3_44_16` en `final-4_4_0`):
+
+1. `QgsAuthBasicMethod::updateDataSourceUriItems` schrijft bij `sslmode=verify-*` de vertrouwde wortels van
+   QgsAuthManager naar `tmp_basic_<uuid>.pem` in de tijdmap en geeft dat als `sslrootcert` mee. De constructor van
+   `QgsPostgresConn` wist dat bestand direct na `PQconnectdb` (samen met `sslcert`/`sslkey`). Valt de verbinding weg,
+   dan doet `QgsPostgresConn::PQexec` een `PQreset`, en libpq herverbindt met de opties van de eerste keer, dus met
+   het gewiste bestand (los nagebootst met libpq: `root certificate file "/tmp/tmp_basic_….pem" does not exist`).
+   De gedeelde leesverbinding van de laag (aantallen, unieke waarden, omvang, de controle bij een nieuwe laag) blijft
+   daarna stuk; een tweede laag op dezelfde bron krijgt dezelfde gedeelde verbinding en is ongeldig; de verbindingen
+   in de pool voor tekenen en labels (werkthreads) worden op dezelfde manier gereset en tekenen "Data source
+   invalid" tot ze na 60 s stilte verlopen. Pas als alle lagen weg zijn (project opnieuw laden) verdwijnt de gedeelde
+   verbinding.
+2. `QgsPostgresProvider::hasSpatialIndex` maakt `QgsPostgresProviderConnection(mUri.uri())`: `uri()` zonder
+   argument schrijft `authcfg` uit (gebruiker, wachtwoord, `sslrootcert`), en `QgsPostgresConn::connectionInfo` op
+   die tekst laat `sslrootcert` weg. Die verbinding heeft dus gebruiker en wachtwoord maar geen wortels; libpq zoekt
+   `~/.postgresql/root.crt`, en QGIS opent "Enter Credentials" met die tekst als realm. Dat is precies het venster
+   van de eigenaar. `hasSpatialIndex` roepen het tabblad Informatie van de laageigenschappen en de
+   processing-algoritmen aan. Elke aanroep laat bovendien een `tmp_basic_*.pem` in de tijdmap achter.
+
+`sslrootcert` in de laagbron zelf helpt bij geen van beide: `QgsDataSourceUri::connectionInfo` laat de parameter
+weg, en bij `verify-*` zet de Basic-methode haar eigen tijdelijke bestand ervoor in de plaats.
+
+| bron van de laag (CA in de systeemopslag)                                   | geldig | tekenen | `hasSpatialIndex`               | na `pg_terminate_backend`: leesverbinding / tekenen / tekenen weer / tweede laag | achtergebleven `tmp_basic_*.pem` |
+| --------------------------------------------------------------------------- | ------ | ------- | ------------------------------- | ------------------------------------------------------------- | --- |
+| `sslmode=verify-full authcfg=…` (tot nu toe)                                 | ja     | goed    | **loginvenster**, root.crt      | **stuk / Data source invalid / goed / ongeldig**              | 1   |
+| idem plus `sslrootcert=system`                                              | ja     | goed    | **loginvenster**, root.crt      | **stuk / Data source invalid / goed / ongeldig**              | 1   |
+| idem plus `sslrootcert='<blijvend bestand>'`                                 | ja     | goed    | **loginvenster**, root.crt      | **stuk / Data source invalid / goed / ongeldig**              | 1   |
+| `service='motomo-…' authcfg=…`; in de service host, poort, `sslmode=verify-full`, `sslrootcert=<blijvend bestand>` | ja | goed | geen venster | goed / goed / goed / geldig | 0 |
+| idem met `sslrootcert=system` in de service                                 | ja     | goed    | geen venster                    | goed / goed / goed / geldig                                   | 0   |
+
+Na een tweede `pg_terminate_backend` gaf alleen de service-weg weer "goed". Het wachtwoord stond in geen enkele
+laagbron. Met de service-weg en de CA **niet** in de systeemopslag is de laag ongeldig met `SSL error: certificate
+verify failed`: de controle is niet zwakker dan met het tijdelijke bestand.
+
+Andere wegen, niet gekozen:
+
+- PKI-methoden (`PKI-Paths`, `PKI-PKCS#12`, `Identity-Cert`) schrijven voor PostgreSQL ook tijdelijke bestanden
+  (`tmppki_<uuid>.pem`, code gelezen) die `QgsPostgresConn` direct wist; dezelfde fout, en ze vragen een
+  clientcertificaat.
+- De Basic-configuratie kent geen parameter voor de wortels of de bewaartijd van het bestand.
+- `PGSSLROOTCERT` (een pad of `system`) helpt niet: QGIS geeft bij `verify-*` altijd een expliciete `sslrootcert`
+  mee, en `PQreset` herhaalt die (code gelezen). Met `system` mislukken bovendien disable/allow/require van andere
+  verbindingen (gemeten, zie boven); met een pad gaat `sslmode=require` volgens de documentatie van libpq ook het
+  certificaat controleren (niet gemeten).
+- Zelf de kapotte verbinding opruimen (lagen opnieuw laden als QGIS "connection still bad after reset" logt): de
+  gedeelde verbinding verdwijnt pas als geen enkele laag haar meer heeft, de melding is vertaald, en het loginvenster
+  van `hasSpatialIndex` blijft.
+
+**Gekozen: de service-weg** (`motomo/core/tls.py`, `motomo/core/layers.py`). `ensure_db_authcfg` maakt naast de
+auth-configuratie een service `motomo-<authcfg-id>` in `<QGIS-profiel>/motomo/pg/pg_service.conf` met host, poort,
+`sslmode` uit de login en `sslrootcert=<QGIS-profiel>/motomo/pg/wortels.pem`, een blijvend bestand met dezelfde
+wortels als de Basic-methode meegeeft (`QgsAuthManager.trustedCaCerts()`, ook wat de gebruiker in QGIS toevoegde;
+niet `system`, omdat dat afhangt van de OpenSSL-paden van de libpq die QGIS meelevert). De laagbron wordt
+`dbname='…' service='motomo-…' authcfg=…` zonder host, poort en `sslmode`; zonder `sslmode` in de bron schrijft de
+Basic-methode geen tijdelijk bestand en zet ze alleen gebruiker en wachtwoord in de verbinding. `ensure_tls_roots`
+(initGui, vóór een project bij het starten opengaat) schrijft de wortels en het servicebestand opnieuw en zet
+`PGSYSCONFDIR` op die map. Het wachtwoord staat in geen van die bestanden.
+
+`PGSYSCONFDIR` en de andere verbindingen van de gebruiker (zonder `authcfg`, login in de bron):
+
+| verbinding van de gebruiker                                          | zonder PGSYSCONFDIR | met PGSYSCONFDIR, alleen de eigen services | na `ensure_tls_roots` van de plugin |
+| -------------------------------------------------------------------- | ------------------- | ----------------------------------------- | ----------------------------------- |
+| `sslmode=disable` en zonder `sslmode`, server zonder TLS             | geldig              | geldig                                    | geldig                              |
+| `sslmode=require` en `prefer`, certificaat van een onbekende CA      | geldig              | geldig                                    | geldig                              |
+| `sslmode=verify-full`, certificaat van een onbekende CA              | ongeldig (root.crt) | ongeldig (root.crt)                       | ongeldig (root.crt)                 |
+| `service=…` uit het systeembrede `pg_service.conf` van libpq         | geldig              | **ongeldig** ("definition of service not found") | geldig                       |
+
+libpq leest eerst `PGSERVICEFILE` of `~/.pg_service.conf` van de gebruiker en pas daarna `$PGSYSCONFDIR/pg_service.conf`
+in plaats van het systeembrede bestand (in de images `/etc/postgresql-common`). Daarom neemt de plugin dat
+systeembrede bestand over achter de eigen services (`SYSTEEMBREDE_SERVICES`); dat is een kopie bij elke start van
+QGIS en bij elk "Zet op". Heeft de gebruiker zelf `PGSYSCONFDIR` gezet, dan laat de plugin hem staan, logt dat en
+zet de lagen op de oude manier op (met de fout hierboven).
+
+**Bestaande projecten.** Lagen die al met de oude bron (`host=… sslmode=verify-full authcfg=…`) in een project staan,
+houden die: "Zet op in QGIS" en "Toevoegen" voegen alleen ontbrekende lagen toe en wijzigen geen bestaande laag. Wie
+het herstel wil, haalt de groep van het motomo-project (of de lagen) weg en zet ze opnieuw op: "Zet op in QGIS" biedt
+weggehaalde lagen opnieuw aan ("Toevoegen"); daarna opslaan. Eigen stijlwijzigingen aan die lagen gaan dan verloren.
+Een project dat met de nieuwe bron is opgeslagen, opent alleen met de plugin aan (de service komt van de plugin), net
+zoals `authcfg` alleen werkt in het QGIS-profiel waar de auth-configuratie staat.
 
 ## Proef op de echte omgeving
 
@@ -201,6 +297,12 @@ tienduizenden items.
   een CA-bundel in de plugin, via `ensure_tls_roots` (zie hierboven), niet `PGSSLROOTCERT`. Daar ook nagaan dat een
   nieuw project EPSG:28992 krijgt.
 - De versie van de gebundelde libpq op Windows en macOS.
+- **De service-weg op macOS en Windows** (zie "Na een verbroken verbinding"): gemeten alleen in de Linux-images. Op
+  de echte omgeving na te gaan: na "Zet op" heeft de bron `service='motomo-…'`; de laageigenschappen openen zonder
+  loginvenster; na slaap of een andere wifi blijven de lagen tekenen. Op Windows ook: werkt een `sslrootcert` met
+  backslashes en spaties in `pg_service.conf`, en zet het OSGeo4W- of MSI-pakket zelf `PGSYSCONFDIR` (dan valt de
+  plugin terug op de oude bron). Het systeembrede servicebestand van de libpq van QGIS op macOS en Windows is niet
+  bekend; staat daar een bestand, dan neemt de plugin het nu niet over.
 
 ## Niet gemeten
 

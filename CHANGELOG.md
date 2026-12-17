@@ -2,6 +2,13 @@
 
 Het formaat volgt [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/); versies volgen [SemVer](https://semver.org/lang/nl/).
 
+## Nog niet uitgebracht
+
+- Zet op in QGIS: de lagen verbinden weer nadat de verbinding met de database wegviel (slaap, andere wifi, een
+  verbinding die de server sloot), en de laageigenschappen vragen niet meer om een login ("root.crt does not exist").
+  Host, poort en de controle van het certificaat staan nu in een eigen PostgreSQL-service in het QGIS-profiel. Lagen
+  die al in een project staan houden hun oude bron: haal de groep van het motomo-project weg en zet hem opnieuw op.
+
 ## 0.1.0
 
 Eerste experimentele versie. Gemeten op macOS met QGIS 3.44 en 4.4; Windows is nog niet gemeten.
