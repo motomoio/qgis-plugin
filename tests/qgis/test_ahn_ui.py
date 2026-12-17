@@ -322,3 +322,21 @@ def test_te_groot_advies_hangt_af_van_gebied_en_stap(tmp_path, gebied, stap, adv
     assert d.fout.text() == verwacht  # het venster en de berichtenbalk geven dezelfde tekst
     assert o.meldingen == [verwacht] and o.tab.regel.text() == verwacht
     d.reject()
+
+
+def test_niet_kunnen_opslaan_zegt_dat_in_balk_en_regel(tmp_path):
+    """Schrijven gebeurt pas na het aannemen van de aanvraag; het venster is dan al dicht."""
+    from motomo.api.transport import SchrijfFout
+
+    class SchijfVol(RasterRoutes):
+        def download(self, method, url, headers, path, *, stil_s=30, geannuleerd=None):
+            raise SchrijfFout()
+
+    o = AhnOpzet(SchijfVol(ACCEPTEERD), tmp_path)
+    d = o.open()
+    o.aanvragen(d)
+    verwacht = (
+        f"De uitsnede kon niet worden opgeslagen in {tmp_path}. Is er genoeg schijfruimte en mag je daar schrijven?"
+    )
+    assert o.meldingen == [verwacht]
+    assert o.tab.regel.text() == verwacht

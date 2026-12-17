@@ -423,6 +423,19 @@ def test_een_tweede_klik_hergebruikt_de_eigen_laag_en_laat_een_laag_van_de_gebru
     assert len(QgsProject.instance().mapLayers()) == 2
 
 
+def test_een_tweede_klik_laat_de_naam_die_de_gebruiker_gaf_staan():
+    o = Opzet()
+    o.laad()
+    o.kies(0)
+    o.tab.toon_gebied.click()
+    pomp(lambda: len(o.zoom) == 1)
+    [laag] = gebiedslagen()
+    laag.setName("Mijn werkgebied")
+    o.tab.toon_gebied.click()
+    pomp(lambda: len(o.zoom) == 2)
+    assert gebiedslagen()[0].name() == "Mijn werkgebied"
+
+
 def test_een_project_zonder_gebied_is_uitgegrijsd_met_uitleg():
     o = Opzet()
     o.laad()

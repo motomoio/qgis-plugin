@@ -16,6 +16,7 @@ from typing import Literal
 from .. import config
 from .client import ApiClient
 from .errors import ApiError, onverwacht_antwoord
+from .links import veilige_link
 
 STANDAARD_WACHT_S = 5  # als de dienst bij 202 geen Retry-After meestuurt
 MAX_WACHT_S = 60  # een Retry-After ver boven de poll-cadans van de dienst negeren we
@@ -51,6 +52,8 @@ def request_cutout(
         body["bbox"] = list(bbox)
     antwoord, data = client.post_json(f"{config.RASTER_URL}/v1/ahn/uitsnede", body)
     if antwoord.status != 202 or not isinstance(data, dict) or not isinstance(data.get("url"), str) or not data["url"]:
+        raise ApiError(antwoord.status, None, onverwacht_antwoord(antwoord.status))
+    if not veilige_link(data["url"]):  # de link volgen we straks, dus alleen over https
         raise ApiError(antwoord.status, None, onverwacht_antwoord(antwoord.status))
     schatting = data.get("geschat_gb")
     verloopt = data.get("verloopt")

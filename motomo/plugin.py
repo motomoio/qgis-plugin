@@ -2,11 +2,13 @@
 from qgis.core import QgsProject
 from qgis.PyQt.QtCore import Qt
 
+from . import config
 from .api.client import ApiClient
 from .api.transport import QgisTransport
 from .auth.oauth import OAuthSession
 from .auth.store import QgsAuthStore
 from .core.layers import RemovalTracker
+from .core.netwerkcache import ruim_cache_op
 from .core.tls import ensure_tls_roots
 from .ui.dock import MotomoDock
 from .ui.login_panel import BrowserOpener
@@ -24,6 +26,8 @@ class MotomoPlugin:
 
     def initGui(self):
         ensure_tls_roots()  # vóór de eerste verbinding van een laag
+        # Wat versie 0.1.0 in de netwerkcache liet (wachtwoord, token, uitsneden) gaat eruit; de rest blijft.
+        ruim_cache_op([config.API_URL, config.RASTER_URL])
         self._volger = RemovalTracker(QgsProject.instance())
         self._browser = BrowserOpener()
         transport = QgisTransport()

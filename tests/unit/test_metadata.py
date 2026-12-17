@@ -55,8 +55,23 @@ def test_vaste_waarden(metadata):
     assert metadata["email"] == "info@motomo.nl"
     assert re.fullmatch(r"\d+\.\d+\.\d+", metadata["version"])
     assert metadata["qgisMinimumVersion"] == "3.44"
+    assert metadata["qgisMaximumVersion"] == "4.99"
     assert metadata["experimental"] == "True"
     assert metadata["supportsQt6"] == "True"
+
+
+def _getal(versie: str, aanvulling: str) -> tuple[int, ...]:
+    delen = [int(d) for d in versie.split(".")]
+    return tuple(delen + [int(aanvulling)] * (3 - len(delen)))
+
+
+@pytest.mark.parametrize("qgis", ["3.44.0", "3.44.16", "4.0.0", "4.4.0", "4.99.0"])
+def test_versiebereik_dekt_qgis_3_44_tot_en_met_4(metadata, qgis):
+    """Zoals pyplugin_installer/version_compare.isCompatible: een ontbrekend maximum wordt `<hoofdversie min>.99`
+    (dus 3.99, en dan is de plugin op QGIS 4 incompatibel); een maximum zonder patch krijgt .99 erbij."""
+    minimum = metadata["qgisMinimumVersion"]
+    maximum = metadata.get("qgisMaximumVersion", "").strip() or minimum[0] + ".99"
+    assert _getal(minimum, "0") <= _getal(qgis, "0") <= _getal(maximum, "99")
 
 
 def test_links_wijzen_naar_de_repository(metadata):

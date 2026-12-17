@@ -18,6 +18,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/stil":
             time.sleep(5)
             return
+        if self.path == "/omleiding":
+            self._antwoord(302, b"", Location="/elders")
+            return
         if self.path == "/weg":
             self._antwoord(404, b'{"code":"NO_DB_LOGIN","message":"weg"}')
             return
@@ -84,3 +87,9 @@ def test_poort_zonder_server_geeft_apierror():
         QgisTransport().request("GET", f"http://127.0.0.1:{poort}/", {}, None, timeout_s=5)
     assert fout.value.status == 0
     assert fout.value.message == "Geen verbinding met motomo."
+
+
+def test_request_volgt_geen_omleiding(server):
+    """Zoals met QgsBlockingNetworkRequest: geen omleiding volgen, dus het token gaat nooit mee naar een andere plek."""
+    antwoord = QgisTransport().request("GET", server + "/omleiding", {"Authorization": "Bearer t"}, None)
+    assert antwoord.status == 302

@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, quote, urlparse
 from .. import config
 from .client import ApiClient
 from .errors import ApiError, NotLoggedIn, onverwacht_antwoord
+from .links import veilige_link
 
 Bbox = tuple[float, float, float, float]
 
@@ -96,7 +97,10 @@ def _record(feature: Any) -> Record | None:
         description=omschrijving if isinstance(omschrijving, str) else "",
         keywords=tuple(k for k in trefwoorden if isinstance(k, str)) if isinstance(trefwoorden, list) else (),
         update_frequency=frequentie if isinstance(frequentie, str) and frequentie else None,
-        web_url=next((_href(link) for link in links if link.get("rel") == "alternate" and _href(link)), None),
+        web_url=next(
+            (href for link in links if link.get("rel") == "alternate" and (href := _href(link)) and veilige_link(href)),
+            None,
+        ),
         related_ids=tuple(
             laatste for link in links if link.get("rel") == "related" and (laatste := _laatste_segment(_href(link)))
         ),

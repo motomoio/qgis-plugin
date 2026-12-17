@@ -782,8 +782,7 @@ class ProjectsTab(QWidget):
             laag = QgsVectorLayer("MultiPolygon?crs=EPSG:4326", naam, "memory")
             laag.setCustomProperty(EIGENSCHAP, project.id)
             QgsProject.instance().addMapLayer(laag)
-        else:
-            laag.setName(naam)
+        else:  # de naam blijft: die kan de gebruiker gegeven hebben
             laag.dataProvider().truncate()  # alleen de eigen laag van de plugin
         veld = QgsFeature(laag.fields())
         veld.setGeometry(vorm)

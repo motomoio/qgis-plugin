@@ -189,3 +189,20 @@ def test_poll_naar_bestand_leeg_lichaam_is_onverwacht(tmp_path):
     with pytest.raises(ApiError):
         raster.poll_cutout_to_file(c, LINK, tmp_path / "f")
     assert not (tmp_path / "f").exists()
+
+
+@pytest.mark.parametrize(
+    "link", ["http://raster.motomo.nl/v1/ahn/uitsnede/abc", "ftp://raster.motomo.nl/x", "file:///etc/passwd", "abc"]
+)
+def test_een_link_die_geen_https_is_wordt_geweigerd(link):
+    c, _ = client(json_response(202, {**ACCEPTEERD, "url": link}))
+    with pytest.raises(ApiError) as fout:
+        raster.request_cutout(c, variant="dtm", step_m=0.5, bbox=BBOX)
+    assert fout.value.status == 202
+    assert link not in fout.value.message
+
+
+@pytest.mark.parametrize("link", ["http://127.0.0.1:8123/v1/ahn/uitsnede/abc", "http://localhost:8123/x"])
+def test_een_lokale_http_link_mag_voor_tests(link):
+    c, _ = client(json_response(202, {**ACCEPTEERD, "url": link}))
+    assert raster.request_cutout(c, variant="dtm", step_m=0.5, bbox=BBOX).url == link

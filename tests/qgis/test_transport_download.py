@@ -179,3 +179,20 @@ def test_client_download_foutstatus_is_apierror_en_laat_niets_achter(server, tmp
         ApiClient(QgisTransport(), FakeTokens("t")).download(server.basis + "/weg", pad, auth=False)
     assert (fout.value.status, fout.value.code) == (404, "NOT_FOUND")
     assert list(tmp_path.iterdir()) == []
+
+
+def test_niet_kunnen_schrijven_is_een_schrijffout_en_geen_verbindingsfout(server, tmp_path):
+    from motomo.api.transport import SchrijfFout
+
+    pad = tmp_path / "bestaat-niet" / "uit.part"  # open() faalt: de map ontbreekt
+    with pytest.raises(SchrijfFout):
+        transport_download(QgisTransport(), server.basis + "/traag", pad)
+    assert not pad.exists()
+
+
+def test_client_laat_een_schrijffout_door(server, tmp_path):
+    from motomo.api.transport import SchrijfFout
+
+    client = ApiClient(QgisTransport(), FakeTokens("t"))
+    with pytest.raises(SchrijfFout):
+        client.download(server.basis + "/traag", tmp_path / "weg" / "uit.part", auth=False)
