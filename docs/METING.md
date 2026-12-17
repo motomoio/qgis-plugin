@@ -168,6 +168,31 @@ CRS en heeft de brug zijn eerste lagen al gehad. Getest met een echte brug en ka
 Bijvangst: in een vers profiel vraagt QGIS bij de eerste laag in een ander CRS welke transformatie (RD ↔ WGS 84);
 dat venster hoort bij QGIS en blijft.
 
+## Ronde met de zip (2026-12-17)
+
+De zip uit `bash scripts/package.sh` (de stand van `main`, commit 5ad680d), geïnstalleerd via **Plug-ins → Plug-ins
+beheren en installeren → Installeren vanuit ZIP**, op macOS tegen de echte omgeving.
+
+| Stap | QGIS 3.44 | QGIS 4.4 |
+|---|---|---|
+| Installeren uit ZIP; de plugin geldt als compatibel | goed | goed |
+| Register doorzoeken zonder in te loggen | goed | goed |
+| Toegang aanvragen opent een e-mail | goed | goed |
+| Inloggen, Mijn projecten | goed | goed |
+| Zet op in QGIS in een leeg project; het project krijgt EPSG:28992 | goed | goed |
+| Tweede keer: er komt niets bij | goed | goed |
+| AHN-uitsnede voor het kaartbeeld | goed | goed |
+| Uitloggen via "wissel…" | goed | goed |
+
+De uitkomsten per stap zijn van de eigenaar, die de ronde deed. Dit is de eerste ronde op de echte omgeving met de
+herschreven netwerkweg (`QgisTransport.request` rechtstreeks over `QgsNetworkAccessManager`) en met
+`qgisMaximumVersion=4.99`.
+
+**Netwerkcache.** Na de ronde is de schijfcache van beide versies nageteld met een script dat alleen telt: geen enkel
+item van de API of de raster-dienst, geen antwoord met het veld `password`, geen verzoekkop met een bearer en geen
+GeoTIFF. Ook de items van vóór het herstel waren weg; het opruimen bij het laden werkt dus op een echte cache van
+tienduizenden items.
+
 ## Open
 
 - **QGIS op Windows** (installer): niet gemeten. Te proberen zonder `PGSSLROOTCERT` in de omgeving: geeft "Zet op in
