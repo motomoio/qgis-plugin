@@ -27,7 +27,7 @@ from qgis.core import (
     QgsProject,
     QgsRectangle,
 )
-from qgis.PyQt.QtCore import QEventLoop, QSize
+from qgis.PyQt.QtCore import QCoreApplication, QEventLoop, QSize
 
 from motomo.api.catalog import DbLogin
 from motomo.core import layers, tls
@@ -167,3 +167,19 @@ def test_een_opgeslagen_project_gaat_weer_open_en_werkt_na_een_verbroken_verbind
     assert breek_verbindingen_af() > 0
     assert perceel.dataProvider().uniqueValues(1) == {"Utrecht"}
     assert teken(perceel) == []
+
+
+def test_zonder_de_plugin_meldt_libpq_dat_de_service_ontbreekt(opgezet, tmp_path, monkeypatch):
+    # README en CHANGELOG (review I5): zonder PGSYSCONFDIR van de plugin vindt libpq de service niet.
+    pad = tmp_path / "proef.qgz"
+    project = QgsProject.instance()
+    assert project.write(str(pad))
+    project.clear()
+    monkeypatch.delenv("PGSYSCONFDIR")
+    meldingen = []
+    QgsApplication.messageLog().messageReceived.connect(lambda m, *_: meldingen.append(m))
+    assert project.read(str(pad))
+    QCoreApplication.processEvents()
+    [perceel] = [la for la in project.mapLayers().values() if la.name() == "Perceel"]
+    assert not perceel.isValid()
+    assert any('definition of service "motomo-' in m for m in meldingen)

@@ -16,6 +16,21 @@ Via de pluginbeheerder, zodra de plugin op plugins.qgis.org staat:
 1. Plugins > Plugins beheren en installeren > Instellingen, zet "Experimentele plugins tonen" aan.
 2. Zoek bij "Alles" naar `motomo` en installeer.
 
+## Projecten met lagen van motomo
+
+Lagen die "Zet op in QGIS" neerzet, verbinden via een PostgreSQL-service van de plugin (`service='motomo-…'`) en een
+login in de authenticatieopslag van QGIS. Beide staan in je QGIS-profiel. Zo'n project opent dus alleen goed **met de
+plugin aan, in hetzelfde profiel**. Anders zijn de lagen ongeldig en meldt QGIS
+`definition of service "motomo-…" not found`. Wat je dan doet:
+
+- Zet de plugin aan (Plugins > Plugins beheren en installeren > Geïnstalleerd) en open het project opnieuw.
+- In een ander profiel of op een andere computer: log in met de plugin, kies het project en klik op "Zet op in QGIS";
+  daarmee komen login en service in dat profiel, open het project daarna opnieuw.
+
+Kan de plugin de service niet maken (bijvoorbeeld omdat je zelf `PGSYSCONFDIR` hebt gezet), dan zet hij de lagen op
+de oude manier op en meldt dat ("zonder vaste certificaatinstelling"). Na een verbroken verbinding helpt dan het
+project opnieuw laden.
+
 ## Ontwikkelen en testen
 
 Vereist Python 3.12 of nieuwer en, voor de QGIS-tests, Docker.

@@ -203,10 +203,27 @@ Basic-methode geen tijdelijk bestand en zet ze alleen gebruiker en wachtwoord in
 | `service=…` uit het systeembrede `pg_service.conf` van libpq         | geldig              | **ongeldig** ("definition of service not found") | geldig                       |
 
 libpq leest eerst `PGSERVICEFILE` of `~/.pg_service.conf` van de gebruiker en pas daarna `$PGSYSCONFDIR/pg_service.conf`
-in plaats van het systeembrede bestand (in de images `/etc/postgresql-common`). Daarom neemt de plugin dat
-systeembrede bestand over achter de eigen services (`SYSTEEMBREDE_SERVICES`); dat is een kopie bij elke start van
-QGIS en bij elk "Zet op". Heeft de gebruiker zelf `PGSYSCONFDIR` gezet, dan laat de plugin hem staan, logt dat en
-zet de lagen op de oude manier op (met de fout hierboven).
+in plaats van het systeembrede bestand in zijn ingebouwde map. Die map is in beide images gemeten (de leesbare
+teksten in `/usr/lib/x86_64-linux-gnu/libpq.so.5`, waar QGIS tegen linkt): `/etc/postgresql-common`, naast
+`%s/pg_service.conf`, `.pg_service.conf` en `PGSYSCONFDIR`; `pg_config` zit niet in de images, `sys.prefix` is `/usr`.
+Daarom neemt de plugin het systeembrede bestand over achter de eigen services (`systeembrede_servicebestanden`): uit
+de map die `pg_config --sysconfdir` noemt (als dat programma er is), `/etc/postgresql-common`, `/etc` en
+`<sys.prefix>/etc`, elk bestand dat er is, zonder dubbele. Dat is een kopie bij elke start van QGIS en bij elk "Zet
+op". Bevat een map buiten deze lijst het bestand van de ingebouwde map (zoals mogelijk bij de libpq die QGIS op macOS
+en Windows meelevert; niet gemeten), dan gaan die services verloren zolang `PGSYSCONFDIR` gezet is.
+
+`PGSYSCONFDIR` staat in de omgeving van het QGIS-proces en wordt dus geërfd door elk proces dat QGIS start: een
+tweede QGIS-profiel (de plugin herkent zijn eigen map aan het markeerbestand `.motomo-pg` en zet dan de map van het
+eigen profiel), een processing-algoritme dat GDAL/ogr2ogr of psql aanroept, een terminal uit een plugin. Daar geldt
+hetzelfde: een service in `~/.pg_service.conf` gaat voor, een service uit het systeembrede bestand komt uit de kopie.
+
+Heeft de gebruiker zelf `PGSYSCONFDIR` gezet, kan de plugin niet in de profielmap schrijven, of is
+`motomo-services.conf` onleesbaar (dat wordt dan niet overschreven), dan blijft de omgeving zoals hij was, logt de
+plugin waarom, en zet hij de lagen op de oude manier op (met de fout hierboven). "Zet op in QGIS" en "Toevoegen"
+melden dat dan als regel bij het project en één keer per sessie in de berichtenbalk. Een service komt er alleen bij
+`sslmode` `verify-ca` of `verify-full`; de bestanden zijn 0600 en de map 0700, omdat de kopie van het systeembrede
+bestand een `password=` kan bevatten. Schrijven gaat via een uniek tijdelijk bestand en `os.replace`, met een paar
+nieuwe pogingen als dat een `PermissionError` geeft (Windows, zolang libpq het bestand open heeft; niet gemeten).
 
 **Bestaande projecten.** Lagen die al met de oude bron (`host=… sslmode=verify-full authcfg=…`) in een project staan,
 houden die: "Zet op in QGIS" en "Toevoegen" voegen alleen ontbrekende lagen toe en wijzigen geen bestaande laag. Wie
@@ -301,10 +318,15 @@ tienduizenden items.
   de echte omgeving na te gaan: na "Zet op" heeft de bron `service='motomo-…'`; de laageigenschappen openen zonder
   loginvenster; na slaap of een andere wifi blijven de lagen tekenen. Op Windows ook: werkt een `sslrootcert` met
   backslashes en spaties in `pg_service.conf`, en zet het OSGeo4W- of MSI-pakket zelf `PGSYSCONFDIR` (dan valt de
-  plugin terug op de oude bron). Het systeembrede servicebestand van de libpq van QGIS op macOS en Windows is niet
-  bekend; staat daar een bestand, dan neemt de plugin het nu niet over.
+  plugin terug op de oude bron). De ingebouwde map van de libpq van QGIS op macOS en Windows is niet bekend (te meten
+  met `strings` op de meegeleverde libpq, zoals hierboven voor de images); staat het systeembrede servicebestand niet
+  op een van de kandidaatplekken, dan neemt de plugin het niet over.
 
 ## Niet gemeten
+
+- Windows-paden met niet-ASCII-tekens (bijvoorbeeld een gebruikersnaam met een accent) in `PGSYSCONFDIR` en in
+  `sslrootcert` van `pg_service.conf`: niet te meten in de Linux-images. Of libpq op Windows die paden goed leest,
+  hangt af van de codering die het daar gebruikt.
 
 - Relaties: geen van de drie wegen neemt ze over (0 van 2). Een aspecttabel staat er dus zonder de relatie naar zijn
   kaartlaag; het formulier toont de eigendommen van een perceel dan niet.

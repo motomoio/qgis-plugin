@@ -8,6 +8,11 @@ Het formaat volgt [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/); vers
   verbinding die de server sloot), en de laageigenschappen vragen niet meer om een login ("root.crt does not exist").
   Host, poort en de controle van het certificaat staan nu in een eigen PostgreSQL-service in het QGIS-profiel. Lagen
   die al in een project staan houden hun oude bron: haal de groep van het motomo-project weg en zet hem opnieuw op.
+- Een project met deze lagen opent alleen goed met de plugin aan, in hetzelfde QGIS-profiel. Zonder de plugin meldt
+  QGIS `definition of service "motomo-…" not found`: zet de plugin aan, of doe in het andere profiel eerst "Zet op in
+  QGIS" voor dat project, en open het project opnieuw.
+- Kan de plugin de service niet maken (eigen `PGSYSCONFDIR`, profielmap niet schrijfbaar), dan zet hij de lagen op de
+  oude manier op en meldt dat bij het project en één keer in de berichtenbalk.
 
 ## 0.1.0
 
