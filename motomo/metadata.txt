@@ -1,0 +1,14 @@
+[general]
+name=motomo
+qgisMinimumVersion=3.44
+description=Het Register van motomo in QGIS
+version=0.1.0
+author=motomo
+email=info@motomo.nl
+about=Bladeren door het Register van motomo en lagen toevoegen aan je project.
+homepage=https://github.com/motomoio/qgis-plugin
+tracker=https://github.com/motomoio/qgis-plugin/issues
+repository=https://github.com/motomoio/qgis-plugin
+experimental=True
+license=GPL-2.0-or-later
+supportsQt6=True

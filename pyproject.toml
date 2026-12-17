@@ -1,0 +1,10 @@
+# Alleen instellingen voor pytest en ruff; de plugin zelf heeft geen build-systeem.
+[tool.pytest.ini_options]
+pythonpath = ["."]
+
+[tool.ruff]
+target-version = "py39"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
