@@ -306,3 +306,13 @@ def test_zoeken_op_ids():
     c, transport = client(antwoord([], matched=0))
     search(c, "bronnen", ids=("bag", "brk x"))
     assert transport.calls[0].url == f"{BASIS}/bronnen/items?limit=50&offset=0&ids=bag,brk%20x"
+
+
+def test_een_kapotte_verwante_href_slaat_alleen_dat_item_over():
+    record = een_record(
+        links=[
+            {"rel": "related", "href": "http://[", "title": "Kapot"},
+            {"rel": "related", "href": "https://api.example/records/collections/bronnen/items/bag", "title": "BAG"},
+        ]
+    )
+    assert record.related == (Verwant("bronnen", "bag", "BAG"),)

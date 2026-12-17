@@ -14,6 +14,7 @@ from .verversing import verversing_label
 ZACHT = "​"  # een breekpunt zonder teken: een lang woord of een lange link mag over twee regels
 _LANG_WOORD = 40
 _STUK = 20
+MAX_TEKST = 10_000  # per veld; een langere tekst wordt afgekapt met "…"
 
 LICENTIES = {
     "CC0-1.0": "Creative Commons Zero, publiek domein",
@@ -98,6 +99,13 @@ def _breek(tekst: str) -> str:
     return _LANG.sub(woord, tekst)
 
 
+def _zonder_slot(link: str) -> str:
+    """Haalt leestekens aan het eind weg; een `)` blijft als de link zelf een `(` heeft (`…/wiki/Foo_(bar)`)."""
+    while link and link[-1] in _SLOT and not (link[-1] == ")" and "(" in link):
+        link = link[:-1]
+    return link
+
+
 def _platte_tekst(tekst: str) -> str:
     return html.escape(_breek(tekst)).replace("\n", "<br>")
 
@@ -105,12 +113,14 @@ def _platte_tekst(tekst: str) -> str:
 def als_html(tekst: str) -> str:
     """Tekst uit de dienst als HTML voor een QLabel: alles geëscapet, alleen https-links en e-mailadressen
     worden een link (`aanklikbare_link`), regeleinden blijven staan."""
+    if len(tekst) > MAX_TEKST:
+        tekst = tekst[:MAX_TEKST] + "…"
     stukken: list[str] = []
     positie = 0
     for treffer in _LINK.finditer(tekst):
         gevonden = treffer.group(0)
         if treffer.group(1):
-            gevonden = gevonden.rstrip(_SLOT)
+            gevonden = _zonder_slot(gevonden)
             href = gevonden
         else:
             href = "mailto:" + gevonden

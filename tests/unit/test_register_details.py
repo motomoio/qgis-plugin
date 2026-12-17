@@ -148,3 +148,55 @@ def test_lange_woorden_krijgen_breekpunten():
 )
 def test_aanklikbare_link_alleen_https_en_mailto(url, ja):
     assert aanklikbare_link(url) is ja
+
+
+# --- herstelronde 1 ---
+
+
+@pytest.mark.parametrize("tekst", ["a" * 200_000, "a." * 100_000, "a-" * 100_000 + "@", ("x" * 50 + " ") * 4_000])
+def test_lange_tekst_zonder_adres_is_snel(tekst):
+    import time
+
+    begin = time.perf_counter()
+    als_html(tekst)
+    assert time.perf_counter() - begin < 0.5
+
+
+def test_tekst_wordt_per_veld_afgekapt():
+    uit = als_html("woord " * 5_000)
+    assert uit.endswith("…")
+    assert len(uit.replace(ZACHT, "")) <= 10_001
+
+
+def test_duizenden_contacten_geven_snel_regels():
+    import time
+
+    r = record(contacts=tuple(Contact(f"Organisatie {i}", ("custodian",)) for i in range(5_000)))
+    begin = time.perf_counter()
+    for _label, waarde in regels(r):
+        als_html(waarde)
+    assert time.perf_counter() - begin < 0.5
+
+
+def test_percent_in_het_lokale_deel_is_geen_adres():
+    assert "mailto:" not in als_html("a%b@x.example")
+    assert aanklikbare_link("mailto:a%b@x.example") is False
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://motomo.nl@evil.example",
+        "https://gebruiker:wachtwoord@motomo.example/x",
+        "https://motomo.example/‮exe.txt",
+        "https://moto​mo.example",
+        "mailto:a‍@b.example",
+    ],
+)
+def test_geen_gebruiker_wachtwoord_of_onzichtbare_tekens(url):
+    assert aanklikbare_link(url) is False
+
+
+def test_haakje_in_een_link_blijft_heel():
+    assert 'href="https://x.example/wiki/Foo_(bar)"' in als_html("Zie https://x.example/wiki/Foo_(bar).")
+    assert 'href="https://x.example/a"' in als_html("(zie https://x.example/a)")

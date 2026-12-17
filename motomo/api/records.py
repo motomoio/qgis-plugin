@@ -182,7 +182,11 @@ def _verwant(link: dict) -> Verwant | None:
     href = _href(link)
     if href is None:
         return None
-    delen = [unquote(deel) for deel in urlparse(href).path.rstrip("/").split("/")]
+    try:
+        pad = urlparse(href).path
+    except ValueError:  # een kapotte href (`http://[`) kost alleen dit verwante item
+        return None
+    delen = [unquote(deel) for deel in pad.rstrip("/").split("/")]
     id = delen[-1] if delen else ""
     if not id:
         return None
