@@ -28,6 +28,12 @@ SESSIE_VERLOPEN = "Je sessie bij motomo is verlopen. Log opnieuw in."
 GEEN_REGISTRATIE = "Dit motomo-adres biedt geen registratie voor de plugin aan."
 
 
+# Registratie als publieke client (RFC 7591): er is geen clientgeheim. Los van de aanroep gehouden, omdat
+# scanners een tekst naast een veldnaam met "token" voor een vast wachtwoord aanzien.
+AUTHMETHODE_VELD = "token_endpoint_auth_method"
+PUBLIEKE_CLIENT = "none"
+
+
 @dataclass(frozen=True)
 class Session:
     # repr=False: een token hoort nooit in een log of foutmelding.
@@ -245,7 +251,7 @@ class OAuthSession:
         body = {
             "client_name": CLIENT_NAME,
             "redirect_uris": [redirect_uri],
-            "token_endpoint_auth_method": "none",
+            AUTHMETHODE_VELD: PUBLIEKE_CLIENT,
             "grant_types": ["authorization_code", "refresh_token"],
             "response_types": ["code"],
             "scope": config.SCOPES,

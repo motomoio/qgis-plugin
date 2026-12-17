@@ -2,6 +2,11 @@
 
 Het formaat volgt [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/); versies volgen [SemVer](https://semver.org/lang/nl/).
 
+## 0.1.1
+
+Dezelfde inhoud als 0.1.0, dat op plugins.qgis.org door de beveiligingsscan werd geweigerd: de scan zag de
+registratie als publieke OAuth-client (`token_endpoint_auth_method: none`) aan voor een vast wachtwoord.
+
 ## 0.1.0
 
 Eerste experimentele versie. Gemeten op macOS met QGIS 3.44 en 4.4; Windows is nog niet gemeten.
