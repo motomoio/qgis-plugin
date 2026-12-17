@@ -1,3 +1,49 @@
 # motomo voor QGIS
 
-QGIS-plugin voor het Register van motomo. Experimenteel; licentie GPL-2.0-or-later.
+QGIS-plugin voor het Register van motomo: bladeren door het Register, inloggen met je motomo-account, je projecten als lagen in QGIS zetten en een AHN-uitsnede ophalen.
+
+Experimenteel. Gemeten op macOS met QGIS 3.44 en 4.4; Windows is nog niet gemeten. Licentie: GPL-2.0-or-later. Wat de plugin doet en welke meldingen je kunt zien staat in de [handleiding](https://github.com/motomoio/core/blob/main/docs/guides/qgis-plugin.md) bij motomo.
+
+## Installeren
+
+Uit een ZIP:
+
+1. Download `motomo-<versie>.zip` bij de [releases](https://github.com/motomoio/qgis-plugin/releases).
+2. In QGIS: Plugins > Plugins beheren en installeren > Installeren uit ZIP, kies het bestand en klik op "Plugin installeren".
+
+Via de pluginbeheerder, zodra de plugin op plugins.qgis.org staat:
+
+1. Plugins > Plugins beheren en installeren > Instellingen, zet "Experimentele plugins tonen" aan.
+2. Zoek bij "Alles" naar `motomo` en installeer.
+
+## Ontwikkelen en testen
+
+Vereist Python 3.12 of nieuwer en, voor de QGIS-tests, Docker.
+
+```sh
+python3 -m venv .venv && .venv/bin/pip install pytest ruff
+.venv/bin/ruff check .
+.venv/bin/pytest tests/unit
+```
+
+De tests in `tests/qgis` draaien in de QGIS-images, op beide versies waar CI ze op draait:
+
+```sh
+for v in 3.44.16 4.4.0; do
+  docker run --rm --platform linux/amd64 -e QT_QPA_PLATFORM=offscreen -v "$PWD":/w -w /w \
+    qgis/qgis:$v python3 -m pytest tests/qgis
+done
+```
+
+De zip bouwen: `bash scripts/package.sh` schrijft `dist/motomo-<versie>.zip` (alleen de map `motomo/`, met de `LICENSE` erin, zoals plugins.qgis.org eist). Bekijk de inhoud met `unzip -l dist/motomo-*.zip`.
+
+Elke bronfile begint met `# SPDX-License-Identifier: GPL-2.0-or-later`. De plugin gebruikt alleen wat QGIS zelf meelevert.
+
+## Een release maken
+
+1. Zet `version` in `motomo/metadata.txt` op de nieuwe versie, vul `changelog` daar in en voeg een kopje toe aan `CHANGELOG.md`. Merge naar `main`.
+2. Zet de tag en push hem: `git tag v0.1.0 && git push origin v0.1.0`. De tag moet gelijk zijn aan `v` + `version`; anders breekt `release.yml` af.
+3. `release.yml` draait de tests (die van `ci.yml`), pakt de zip en maakt er een GitHub-release van. Is het geheim `QGIS_PLUGINS_TOKEN` gezet, dan uploadt de workflow de zip daarna naar plugins.qgis.org; anders slaat die stap over en eindigt de workflow bij de GitHub-release.
+4. Een beheerder van plugins.qgis.org keurt de versie goed, na een automatische beveiligingscontrole. Dat kan van minuten tot dagen duren.
+
+De eerste versie van de plugin gaat met de hand: log in op plugins.qgis.org met je eigen account, upload de zip via https://plugins.qgis.org/plugins/add/ . Daarna kun je op `https://plugins.qgis.org/motomo/tokens/` een token voor alleen deze plugin maken en dat als geheim `QGIS_PLUGINS_TOKEN` in de repository zetten (`gh secret set QGIS_PLUGINS_TOKEN`). Bij de volgende tag uploadt de workflow zelf.
