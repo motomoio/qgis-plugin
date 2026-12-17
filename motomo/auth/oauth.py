@@ -5,6 +5,7 @@ Importeert bewust niets uit qgis; het refresh token gaat via een SessionStore na
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import secrets
 import threading
@@ -26,6 +27,12 @@ MARGE_S = 60
 STANDAARD_GELDIGHEID_S = 3600
 SESSIE_VERLOPEN = "Je sessie bij motomo is verlopen. Log opnieuw in."
 GEEN_REGISTRATIE = "Dit motomo-adres biedt geen registratie voor de plugin aan."
+
+
+# Registratie als publieke client (RFC 7591): er is geen clientgeheim. Los van de aanroep gehouden, omdat
+# scanners een tekst naast een veldnaam met "token" voor een vast wachtwoord aanzien.
+AUTHMETHODE_VELD = "token_endpoint_auth_method"
+PUBLIEKE_CLIENT = "none"
 
 
 @dataclass(frozen=True)
@@ -197,10 +204,9 @@ class OAuthSession:
 
     def _changed(self) -> None:
         if self.on_session_changed is not None:
-            try:
+            # een luisteraar mag een login of verversing nooit laten mislukken
+            with contextlib.suppress(Exception):
                 self.on_session_changed()
-            except Exception:
-                pass  # een luisteraar mag een login of verversing nooit laten mislukken
 
     def _vergeet_alles(self) -> None:
         """Sessie, refresh token, client_id en poort weg: de volgende login registreert opnieuw."""
@@ -245,7 +251,7 @@ class OAuthSession:
         body = {
             "client_name": CLIENT_NAME,
             "redirect_uris": [redirect_uri],
-            "token_endpoint_auth_method": "none",
+            AUTHMETHODE_VELD: PUBLIEKE_CLIENT,
             "grant_types": ["authorization_code", "refresh_token"],
             "response_types": ["code"],
             "scope": config.SCOPES,

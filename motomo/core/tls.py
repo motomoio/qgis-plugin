@@ -32,8 +32,6 @@ import configparser
 import io
 import os
 import re
-import shutil
-import subprocess
 import sys
 import tempfile
 import time
@@ -165,18 +163,9 @@ def systeembrede_servicebestanden() -> list[str]:
 
 def _kandidaatmappen() -> list[str]:
     """Waar het systeembrede pg_service.conf kan staan dat libpq zonder PGSYSCONFDIR leest (zijn ingebouwde map).
-    Gemeten in de images: `/etc/postgresql-common` (de libpq van Ubuntu). Verder `/etc`, `<sys.prefix>/etc` en wat
-    `pg_config --sysconfdir` zegt; op macOS en Windows is de ingebouwde map van de libpq van QGIS niet gemeten."""
-    mappen = []
-    pg_config = shutil.which("pg_config")
-    if pg_config:
-        try:
-            uit = subprocess.run([pg_config, "--sysconfdir"], capture_output=True, text=True, timeout=3, check=False)
-            if uit.returncode == 0 and uit.stdout.strip():
-                mappen.append(uit.stdout.strip())
-        except (OSError, subprocess.SubprocessError):
-            pass
-    return mappen + ["/etc/postgresql-common", "/etc", os.path.join(sys.prefix, "etc")]
+    Gemeten in de images: `/etc/postgresql-common` (de libpq van Ubuntu). Verder `/etc` en `<sys.prefix>/etc`;
+    op macOS en Windows is de ingebouwde map van de libpq van QGIS niet gemeten."""
+    return ["/etc/postgresql-common", "/etc", os.path.join(sys.prefix, "etc")]
 
 
 # -- bestanden ---------------------------------------------------------------------------------------------
