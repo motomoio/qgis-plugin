@@ -70,8 +70,30 @@ def pomp(voorwaarde, seconden=5):
     raise AssertionError("voorwaarde niet bereikt")
 
 
+OPZETTEN = []
+
+
+@pytest.fixture(autouse=True)
+def ruim_widgets_op():
+    """Elke test ruimt zijn widgets op: taken sluiten, `ouder` met deleteLater weg, uitgestelde events verwerken.
+    Anders leven widgets en terugroepen van eerdere tests door tot het proces stopt."""
+    yield
+    from qgis.PyQt import sip
+
+    while OPZETTEN:
+        o = OPZETTEN.pop()
+        if not sip.isdeleted(o.tab):
+            o.tab.sluit()
+        if not sip.isdeleted(o.ouder):
+            o.ouder.hide()
+            o.ouder.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    QCoreApplication.processEvents()
+
+
 class Opzet:
     def __init__(self, antwoord, token="t", bbox=None):
+        OPZETTEN.append(self)
         self.transport = Transport(antwoord)
         self.meldingen = []
         self.geopend = []
@@ -561,3 +583,91 @@ def test_klik_op_verwant_item_zoekt_dat_item():
     time.sleep(0.05)
     QCoreApplication.processEvents()
     assert len(o.transport.calls) == 2  # het wijzigen van zoekveld en soort zoekt niet nog eens
+
+
+# --- herstelronde 1 ---
+
+
+def test_titel_verversing_en_tooltip_tonen_tekst_uit_de_dienst_als_platte_tekst():
+    from qgis.PyQt.QtCore import Qt
+
+    o = opzet(lambda url: pagina())
+    f = met_metadata(titel="<b>x</b>", description='<img src="file:///etc/passwd"> & meer')
+    f["properties"]["updateFrequency"] = "<i>P1M</i>"
+    rij = gezocht(o, f)
+    assert rij.titel.textFormat() == Qt.TextFormat.PlainText and rij.titel.text() == "<b>x</b>"
+    assert rij.verversing.textFormat() == Qt.TextFormat.PlainText
+    assert rij.toolTip() == "<p>&lt;img src=&quot;file:///etc/passwd&quot;&gt; &amp; meer</p>"
+
+
+def test_een_lange_tooltip_wordt_afgekapt():
+    o = opzet(lambda url: pagina())
+    rij = gezocht(o, met_metadata(description="x" * 5_000))
+    assert len(rij.toolTip()) <= 2_000 + len("<p></p>…")
+
+
+def test_het_detail_breekt_af_op_de_zichtbare_breedte_van_de_lijst():
+    o = opzet(lambda url: pagina())
+    from qgis.PyQt.QtWidgets import QVBoxLayout
+
+    QVBoxLayout(o.ouder).addWidget(o.tab)
+    o.ouder.resize(340, 640)
+    o.ouder.show()
+    rij = gezocht(o, met_metadata(**VOLLEDIG, description="Een omschrijving van enige lengte. " * 6))
+    rij.uitklap.click()
+    for _ in range(10):
+        QCoreApplication.processEvents()
+    viewport = o.tab.lijst.viewport()
+    for label in rij.detail_labels:
+        rechts = label.mapTo(viewport, label.rect().topRight()).x()
+        assert rechts <= viewport.width(), (rechts, viewport.width())
+    onder = rij.detail.mapTo(viewport, rij.detail.rect().bottomLeft()).y()
+    assert onder <= o.tab.lijst.visualItemRect(o.tab.lijst.item(0)).bottom() + 1  # niets valt onder de regel weg
+    o.ouder.resize(520, 640)
+    for _ in range(10):
+        QCoreApplication.processEvents()
+    assert rij.detail.width() > 340  # breder dock: het detail groeit mee
+
+
+@pytest.mark.parametrize(
+    "link",
+    [
+        "HTTPS://veilig.example/a",
+        "https://slecht adres.example",
+        "https://veilig.example/a b",
+        " https://veilig.example",
+    ],
+)
+def test_bij_het_klikken_alleen_een_strikt_geldige_https_of_mailto_link(link):
+    o = opzet(lambda url: pagina())
+    rij = gezocht(o, met_metadata())
+    rij.uitklap.click()
+    rij.detail_labels[0].linkActivated.emit(link)
+    assert o.geopend == []
+
+
+def test_het_eventfilter_overleeft_een_verwijderde_lijst():
+    from qgis.PyQt import sip
+    from qgis.PyQt.QtCore import QEvent as Ev
+    from qgis.PyQt.QtWidgets import QWidget as W
+
+    o = opzet(lambda url: pagina())
+    ander = W()
+    sip.delete(o.tab.lijst)
+    assert o.tab.eventFilter(ander, Ev(Ev.Type.Paint)) is False
+    assert o.tab.eventFilter(ander, Ev(Ev.Type.Resize)) is False
+
+
+def test_duizenden_verwante_items_klappen_snel_uit():
+    o = opzet(lambda url: pagina())
+    f = met_metadata(description="woord " * 3_000)
+    f["links"] += [
+        {"rel": "related", "href": f"{API}/entiteiten/items/e{i}", "title": f"Entiteit {i}"} for i in range(3_000)
+    ]
+    rij = gezocht(o, f)
+    begin = time.perf_counter()
+    rij.uitklap.click()
+    QCoreApplication.processEvents()
+    assert time.perf_counter() - begin < 2
+    assert rij.verwant_label.text().count("<a ") <= 100
+    assert "en 2900 meer" in als_platte_tekst(rij.verwant_label)
