@@ -552,7 +552,7 @@ def test_entiteiten_zonder_laag_op_tabelnaam_met_aspecten():
 def db_login(wachtwoord=WACHTWOORD, gebruiker="mila_r"):
     from motomo.api.catalog import DbLogin
 
-    return DbLogin(gebruiker, wachtwoord, "data-utrecht.db.motomo.nl", 5432, "data", "verify-full")
+    return DbLogin(gebruiker, wachtwoord, "data-utrecht.db.motomo.invalid", 5432, "data", "verify-full")
 
 
 def basic(authcfg):
@@ -567,7 +567,7 @@ def test_ensure_db_authcfg_maakt_een_basic_configuratie_met_de_login():
     try:
         cfg = basic(authcfg)
         assert cfg.method() == "Basic"
-        assert cfg.name() == "motomo data-utrecht.db.motomo.nl"
+        assert cfg.name() == "motomo data-utrecht.db.motomo.invalid"
         assert cfg.config("username") == "mila_r"
         assert cfg.config("password") == WACHTWOORD
     finally:
@@ -581,7 +581,7 @@ def test_een_nieuw_wachtwoord_werkt_dezelfde_configuratie_bij():
         assert tweede == eerste
         assert basic(eerste).config("password") == "nieuw-geheim"
         namen = [QgsApplication.authManager().availableAuthMethodConfigs()[i].name() for i in [eerste]]
-        assert namen == ["motomo data-utrecht.db.motomo.nl"]
+        assert namen == ["motomo data-utrecht.db.motomo.invalid"]
     finally:
         QgsApplication.authManager().removeAuthenticationConfig(eerste)
 
@@ -615,3 +615,92 @@ def test_zonder_bruikbare_kluis_een_fout_zonder_het_wachtwoord(monkeypatch):
         layers.ensure_db_authcfg(db_login(), "db-test-5")
     assert WACHTWOORD not in str(fout.value)
     assert "hoofdwachtwoord" in str(fout.value)
+
+
+# -- de service met host, sslmode en wortels (docs/METING.md, "TLS") ------------------------------------
+
+
+@pytest.fixture
+def services(tmp_path, monkeypatch):
+    from motomo.core import tls
+
+    monkeypatch.setattr(tls, "pg_map", lambda: str(tmp_path / "pg"))
+    monkeypatch.setenv("PGSYSCONFDIR", "")  # zo zet monkeypatch hem na de test terug zoals hij was
+    monkeypatch.delenv("PGSYSCONFDIR")
+    tls.ensure_tls_roots()
+    return tls
+
+
+def test_met_een_service_staan_host_en_sslmode_niet_in_de_bron(project, services):
+    naam = services.ensure_service(AUTHCFG, "data-utrecht.db.motomo.invalid", 5432, "verify-full")
+    zet_op(project, met_filter(ZONDER_WHEN))
+    lagen = per_sleutel(project)
+    assert len(lagen) == 9
+    for laag in lagen.values():
+        bron = laag.source()
+        assert f"service='{naam}'" in bron
+        assert f"authcfg={AUTHCFG}" in bron
+        assert "dbname='o\\'brien'" in bron
+        assert not re.search(r"\b(host|port|sslmode|sslrootcert|user|password)=", bron)
+    assert (
+        lagen['bgt_wegdeel|geometrie|"relatieve_hoogteligging" > 0']
+        .source()
+        .endswith('sql="relatieve_hoogteligging" > 0')
+    )
+
+
+def test_zonder_service_blijft_de_bron_zoals_hij_was(project, services):
+    # Geen service voor deze authcfg (of PGSYSCONFDIR van de gebruiker): host en sslmode uit het motomo-project.
+    zet_op(project)
+    for laag in motomo_lagen(project):
+        assert "host=db.example" in laag.source()
+        assert "service=" not in laag.source()
+
+
+def test_ensure_db_authcfg_maakt_ook_de_service(services):
+    authcfg = layers.ensure_db_authcfg(db_login(), "db-test-6")
+    try:
+        assert services.service_for(authcfg) == services.service_name(authcfg)
+        inhoud = (Path(services.pg_map()) / "pg_service.conf").read_text(encoding="utf-8")
+        naam = services.service_name(authcfg)
+        sectie = f"[{naam}]\nhost=data-utrecht.db.motomo.invalid\nport=5432\nsslmode=verify-full\n"
+        assert sectie in inhoud
+        assert WACHTWOORD not in inhoud
+        assert "mila_r" not in inhoud
+    finally:
+        QgsApplication.authManager().removeAuthenticationConfig(authcfg)
+
+
+def met_verify_full(qgz: bytes) -> bytes:
+    """Het project zoals motomo het levert: sslmode=verify-full in elke bron."""
+    return qgz_van(qgs_van(qgz).replace("sslmode=disable", "sslmode=verify-full"))
+
+
+def test_zonder_service_met_verify_full_meldt_import_layers_de_terugval(project):
+    # Review I6: de oude bron (verify-full zonder service) mag niet stil terugvallen.
+    uitkomst = zet_op(project, met_verify_full(ZONDER_WHEN))
+    assert uitkomst.without_service
+    assert all("sslmode=verify-full" in la.source() for la in motomo_lagen(project))
+
+
+def test_zonder_certificaatcontrole_is_er_niets_te_melden(project):
+    assert not zet_op(project).without_service  # de fixture heeft sslmode=disable
+
+
+def test_met_service_geen_terugval(project, services):
+    services.ensure_service(AUTHCFG, "db.example", 5432, "verify-full")
+    assert not zet_op(project, met_verify_full(ZONDER_WHEN)).without_service
+
+
+def test_ensure_db_authcfg_lukt_ook_als_de_service_niet_geschreven_kan_worden(services, monkeypatch):
+    # Review I3: een schrijffout in de profielmap is de terugval (oude bron), geen "Zet op mislukt".
+    def vol(pad, tekst):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(services, "_schrijf", vol)
+    authcfg = layers.ensure_db_authcfg(db_login(), "db-test-7")
+    try:
+        assert authcfg
+        assert services.service_for(authcfg) is None
+    finally:
+        QgsApplication.authManager().removeAuthenticationConfig(authcfg)

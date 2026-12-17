@@ -30,12 +30,14 @@ from qgis.core import (
     QgsLayerTreeGroup,
     QgsLayerTreeLayer,
     QgsMapLayer,
+    QgsMessageLog,
     QgsProject,
     QgsReadWriteContext,
 )
 from qgis.PyQt.QtXml import QDomDocument
 
 from ..api.catalog import DbLogin, Entity
+from . import tls
 
 PROJECT_PROPERTY = "motomo/project"
 KEY_PROPERTY = "motomo/key"
@@ -45,6 +47,10 @@ GROUP_PROPERTY = "motomo/group"  # de naam van de groep in het bronproject, op e
 SCOPE = "motomo"  # QgsProject-eigenschap motomo/removed/p-<project_id>: sleutels die de gebruiker weghaalde
 
 
+ZONDER_SERVICE_LOG = (
+    "Lagen opgezet zonder vaste certificaatinstelling (geen service van motomo; zie de regel hierboven over "
+    "PGSYSCONFDIR of de profielmap). Na een verbroken verbinding verbinden ze pas weer na het herladen van het project."
+)
 AUTHCFG_SETTING = "motomo/authcfg/"  # + database-id: het id van de auth-configuratie (geen geheim)
 AUTH_OPSLAAN_MISLUKT = (
     "De login op de database kon niet veilig worden bewaard. Is het hoofdwachtwoord van QGIS ingesteld?"
@@ -72,6 +78,9 @@ class ImportResult:
     added: tuple[str, ...]
     skipped_present: tuple[str, ...]
     offered_again: tuple[str, ...]
+    # De lagen kregen de oude bron (sslmode=verify-* zonder service, `tls.service_for`): na een verbroken verbinding
+    # kan QGIS ze pas na het herladen van het project weer verbinden (docs/METING.md, "TLS").
+    without_service: bool = False
 
 
 @dataclass(frozen=True)
@@ -226,7 +235,8 @@ def import_layers(
         bron = QgsProject()
         if not bron.read(pad, Qgis.ProjectReadFlags(Qgis.ProjectReadFlag.DontResolveLayers)):
             raise ProjectFileError("Het QGIS-project kon niet worden gelezen.")
-        nieuwe_lagen, tijdelijk = _laad(bron, nieuw, project, authcfg)
+        service = tls.service_for(authcfg)
+        nieuwe_lagen, tijdelijk = _laad(bron, nieuw, project, authcfg, service)
         if leeg:
             project.setCrs(bron.crs())
             kaartbeeld = bron.viewSettings().defaultViewExtent()
@@ -263,7 +273,15 @@ def import_layers(
         project.writeEntry(
             SCOPE, _verwijderd_pad(project_id), [k for k in removed_keys(project, project_id) if k not in toegevoegd]
         )
-    return ImportResult(toegevoegd, overgeslagen, opnieuw)
+    zonder_service = service is None and any(_controleert_certificaat(la) for la in nieuwe_lagen)
+    if zonder_service:
+        QgsMessageLog.logMessage(ZONDER_SERVICE_LOG, "motomo", Qgis.MessageLevel.Warning)
+    return ImportResult(toegevoegd, overgeslagen, opnieuw, zonder_service)
+
+
+def _controleert_certificaat(laag: QgsMapLayer) -> bool:
+    modus = QgsDataSourceUri(laag.source()).sslMode()
+    return modus in (QgsDataSourceUri.SslMode.SslVerifyCa, QgsDataSourceUri.SslMode.SslVerifyFull)
 
 
 def _doelgroep(b: _Bronlaag, project_name: str) -> str | None:
@@ -301,7 +319,7 @@ def _entiteit_per_tabel(entities: Iterable[Entity]) -> dict[str, str]:
 
 
 def _laad(
-    bron: QgsProject, nieuw: list[_Bronlaag], project: QgsProject, authcfg: str
+    bron: QgsProject, nieuw: list[_Bronlaag], project: QgsProject, authcfg: str, service: str | None
 ) -> tuple[list[QgsMapLayer], QgsLayerTreeGroup]:
     """Laadt de lagen via een QLR-document met authcfg in de bron, in een tijdelijke groep die de aanroeper leeg
     haalt en weghaalt. Geeft de lagen in de volgorde van `nieuw`."""
@@ -315,7 +333,7 @@ def _laad(
     ok, fout = QgsLayerDefinition.exportLayerDefinition(doc, knopen, QgsReadWriteContext())
     if not ok:
         raise ProjectFileError(fout or "Het QGIS-project kon niet worden overgenomen.")
-    _zet_authcfg(doc, authcfg)
+    _zet_authcfg(doc, authcfg, service)
     tijdelijk = project.layerTreeRoot().addGroup("motomo")
     tijdelijk.setCustomProperty(TEMP_PROPERTY, "1")
     ok, fout = QgsLayerDefinition.loadLayerDefinition(doc, project, tijdelijk, QgsReadWriteContext())
@@ -329,14 +347,19 @@ def _laad(
     return geladen, tijdelijk
 
 
-def _zet_authcfg(doc: QDomDocument, authcfg: str) -> None:
-    """Zet `authcfg` in elke laagbron van het document; een login in de bron (die er niet hoort) gaat eruit."""
+def _zet_authcfg(doc: QDomDocument, authcfg: str, service: str | None = None) -> None:
+    """Zet `authcfg` in elke laagbron van het document; een login in de bron (die er niet hoort) gaat eruit. Met een
+    service (`tls.ensure_service`) worden host, poort en sslmode `service=...`: die staan dan in de service, met een
+    blijvend `sslrootcert`, zodat de laag na een verbroken verbinding weer verbindt (docs/METING.md, "TLS")."""
 
     def bron(tekst: str) -> str:
         uri = QgsDataSourceUri(tekst)
-        uri.setUsername("")
-        uri.setPassword("")
-        uri.setAuthConfigId(authcfg)
+        if service:
+            uri.setConnection(service, uri.database(), "", "", QgsDataSourceUri.SslMode.SslPrefer, authcfg)
+        else:
+            uri.setUsername("")
+            uri.setPassword("")
+            uri.setAuthConfigId(authcfg)
         return uri.uri(False)
 
     bronnen = doc.elementsByTagName("datasource")
@@ -439,7 +462,15 @@ def _tekenvolgorde(project: QgsProject, project_id: str, bronvolgorde: list[str]
 def ensure_db_authcfg(login: DbLogin, database_id: str) -> str:
     """Maakt of werkt de auth-configuratie "motomo <host>" (Basic) bij met de login, en geeft haar id. Per database
     één configuratie, onder hetzelfde id, zodat de `authcfg` in de lagen van een opgeslagen project blijft kloppen.
-    Het wachtwoord staat alleen in QgsAuthManager (versleuteld). Alleen op de hoofdthread."""
+    Het wachtwoord staat alleen in QgsAuthManager (versleuteld). Daarnaast de service met host, poort, sslmode en
+    wortels voor deze configuratie (`tls.ensure_service`), waar `import_layers` de lagen op zet. Alleen op de
+    hoofdthread."""
+    authcfg = _authcfg(login, database_id)
+    tls.ensure_service(authcfg, login.host, login.port, login.ssl_mode)
+    return authcfg
+
+
+def _authcfg(login: DbLogin, database_id: str) -> str:
     manager = QgsApplication.authManager()
     sleutel = AUTHCFG_SETTING + database_id
     bekend = manager.authSetting(sleutel, "", False)

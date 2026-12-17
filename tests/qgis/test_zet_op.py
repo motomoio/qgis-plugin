@@ -22,7 +22,7 @@ WACHTWOORD = "db-wachtwoord-dat-nergens-mag-staan"
 LOGIN = {
     "username": "mila_r",
     "password": WACHTWOORD,
-    "host": "data-utrecht.db.motomo.nl",
+    "host": "data-utrecht.db.motomo.invalid",
     "port": 5432,
     "database": "data",
     "sslMode": "verify-full",
@@ -546,3 +546,20 @@ def test_een_lange_titel_wordt_ingekort_in_de_melding_en_de_regel():
     tekst = "9 lagen toegevoegd. Nog geen laag voor: Faunavoorzieningen langs rijkswegen en…"
     assert o.succes == [tekst]
     assert o.tab.regel.text() == tekst
+
+
+def test_lagen_zonder_vaste_certificaatinstelling_geven_een_melding_per_sessie_en_een_regel():
+    # Review I6: de terugval op de oude bron (geen service) is zichtbaar, niet stil.
+    from test_layers import met_verify_full
+
+    o = ZetOpOpzet(ZetOpRoutes(qgz=qgz_antwoord(met_verify_full(ZONDER_WHEN))))
+    o.laad()
+    zet_op(o, aantal_meldingen=2)
+    assert o.meldingen == [projects_tab.ZONDER_SERVICE]
+    assert o.succes == [f"9 lagen toegevoegd. {projects_tab.ZONDER_SERVICE_REGEL}"]
+    o.kies(0)
+    assert o.tab.regel.text() == o.succes[0]
+    QgsProject.instance().clear()
+    zet_op(o, aantal_meldingen=3)
+    assert o.meldingen == [projects_tab.ZONDER_SERVICE]  # één keer per sessie in de balk
+    assert o.succes[-1].endswith(projects_tab.ZONDER_SERVICE_REGEL)

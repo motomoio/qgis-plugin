@@ -11,4 +11,12 @@ Eerste experimentele versie. Gemeten op macOS met QGIS 3.44 en 4.4; Windows is n
 - Mijn projecten: de projecten van je organisatie, met wat erin zit en hoe ver de vulling is.
 - Zet op in QGIS: voegt de lagen van een project als PostGIS-lagen toe aan je QGIS-project. Het databasewachtwoord komt in de authenticatieopslag van QGIS, niet in het project. Er worden alleen lagen toegevoegd; bestaande lagen blijven staan en een tweede keer zet niets dubbel neer.
 - AHN-uitsnede: een GeoTIFF van het AHN voor het kaartbeeld of voor het gebied van het project, hoogstens 0,5 GB en één uitsnede tegelijk.
+- Zet op in QGIS: de lagen blijven verbinden nadat de verbinding met de database wegviel (slaap, andere wifi, een
+  verbinding die de server sloot), en de laageigenschappen vragen niet om een login ("root.crt does not exist").
+  Host, poort en de controle van het certificaat staan nu in een eigen PostgreSQL-service in het QGIS-profiel.
+- Een project met deze lagen opent alleen goed met de plugin aan, in hetzelfde QGIS-profiel. Zonder de plugin meldt
+  QGIS `definition of service "motomo-…" not found`: zet de plugin aan, of doe in het andere profiel eerst "Zet op in
+  QGIS" voor dat project, en open het project opnieuw.
+- Kan de plugin de service niet maken (eigen `PGSYSCONFDIR`, profielmap niet schrijfbaar), dan zet hij de lagen op de
+  oude manier op en meldt dat bij het project en één keer in de berichtenbalk.
 - Relaties tussen lagen komen nog niet mee.
