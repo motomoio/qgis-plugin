@@ -8,7 +8,15 @@ import math
 from collections.abc import Iterable
 from typing import Callable
 
-from qgis.core import QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsProject, QgsTask
+from qgis.core import (
+    Qgis,
+    QgsCoordinateReferenceSystem,
+    QgsCoordinateTransform,
+    QgsMessageLog,
+    QgsProject,
+    QgsTask,
+)
+from qgis.PyQt import sip
 from qgis.PyQt.QtCore import QEvent, QSize, Qt, QTimer, QUrl, pyqtSignal
 from qgis.PyQt.QtWidgets import (
     QCheckBox,
@@ -28,7 +36,7 @@ from ..api.client import ApiClient
 from ..api.errors import ApiError
 from ..api.links import aanklikbare_link
 from ..api.records import Bbox, Record, RecordPage, Verwant, search
-from ..core.register_details import als_html, regels
+from ..core.register_details import als_html, regels, tekst_html
 from ..core.verversing import verversing_label
 from .login_panel import open_url_in_browser
 from .taken import TaakBeheer
@@ -209,7 +217,7 @@ class RecordRow(QWidget):
         if self.record.related:
             stukken = []
             for i, verwant in enumerate(self.record.related[:MAX_VERWANT]):
-                titel = html.escape(verwant.title)
+                titel = tekst_html(verwant.title)
                 # Alleen een item met een bekende verzameling is in het register te zoeken.
                 stukken.append(titel if verwant.collection is None else f'<a href="{VERWANT}{i}">{titel}</a>')
             if len(self.record.related) > MAX_VERWANT:
@@ -303,16 +311,21 @@ class RegisterTab(QWidget):
         # Eerst het type, dan pas de lijst; een fout mag het filter niet uit (in PyQt6 is dat een qFatal).
         if event.type() != QEvent.Type.Resize:
             return False
+        if sip.isdeleted(self.lijst) or bron is not self.lijst.viewport():  # bij het sluiten kan de lijst al weg zijn
+            return False
         try:
-            if bron is not self.lijst.viewport():
-                return False
             for i in range(self.lijst.count()):
                 item = self.lijst.item(i)
                 rij = self.lijst.itemWidget(item)
                 if rij is not None and rij.uitklap.isChecked():
                     self._pas_hoogte_aan(item, rij)
-        except RuntimeError:  # de lijst of een regel is al verwijderd (bij het sluiten)
-            return False
+        except Exception as fout:
+            # Niet stil, maar ook niet uit het filter: in PyQt6 breekt dat het proces af.
+            QgsMessageLog.logMessage(
+                f"Register: de hoogte van een uitgeklapte regel is niet bijgewerkt ({type(fout).__name__}: {fout})",
+                "motomo",
+                Qgis.MessageLevel.Warning,
+            )
         return False
 
     def _pas_hoogte_aan(self, item: QListWidgetItem, rij: RecordRow) -> None:

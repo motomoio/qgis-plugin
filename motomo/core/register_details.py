@@ -110,11 +110,18 @@ def _platte_tekst(tekst: str) -> str:
     return html.escape(_breek(tekst)).replace("\n", "<br>")
 
 
+def tekst_html(tekst: str) -> str:
+    """Tekst uit de dienst als HTML zonder links: geëscapet, met breekpunten en afgekapt zoals `als_html`."""
+    afgekapt = len(tekst) > MAX_TEKST
+    return _platte_tekst(tekst[:MAX_TEKST]) + ("…" if afgekapt else "")
+
+
 def als_html(tekst: str) -> str:
     """Tekst uit de dienst als HTML voor een QLabel: alles geëscapet, alleen https-links en e-mailadressen
-    worden een link (`aanklikbare_link`), regeleinden blijven staan."""
-    if len(tekst) > MAX_TEKST:
-        tekst = tekst[:MAX_TEKST] + "…"
+    worden een link (`aanklikbare_link`), regeleinden blijven staan. Een te lange tekst wordt afgekapt; een
+    link of adres dat tot die grens loopt kan doorgesneden zijn en blijft platte tekst."""
+    afgekapt = len(tekst) > MAX_TEKST
+    tekst = tekst[:MAX_TEKST]
     stukken: list[str] = []
     positie = 0
     for treffer in _LINK.finditer(tekst):
@@ -124,11 +131,11 @@ def als_html(tekst: str) -> str:
             href = gevonden
         else:
             href = "mailto:" + gevonden
-        if not gevonden or not aanklikbare_link(href):
+        if not gevonden or not aanklikbare_link(href) or (afgekapt and treffer.end() == len(tekst)):
             continue
         begin = treffer.start()
         stukken.append(_platte_tekst(tekst[positie:begin]))
         stukken.append(f'<a href="{html.escape(href)}">{_platte_tekst(gevonden)}</a>')
         positie = begin + len(gevonden)
     stukken.append(_platte_tekst(tekst[positie:]))
-    return "".join(stukken)
+    return "".join(stukken) + ("…" if afgekapt else "")

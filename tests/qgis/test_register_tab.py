@@ -671,3 +671,48 @@ def test_duizenden_verwante_items_klappen_snel_uit():
     assert time.perf_counter() - begin < 2
     assert rij.verwant_label.text().count("<a ") <= 100
     assert "en 2900 meer" in als_platte_tekst(rij.verwant_label)
+
+
+# --- herstelronde 2 ---
+
+
+def logboek():
+    from qgis.core import QgsApplication
+
+    berichten = []
+    QgsApplication.messageLog().messageReceived.connect(lambda tekst, tab, niveau: berichten.append((tab, tekst)))
+    return berichten
+
+
+@pytest.mark.parametrize("fout", [ValueError("stuk"), RecursionError("diep")])
+def test_een_fout_in_de_hoogteberekening_komt_in_het_logboek_niet_uit_het_filter(fout):
+    from qgis.PyQt.QtCore import QEvent as Ev
+
+    o = opzet(lambda url: pagina())
+    rij = gezocht(o, met_metadata())
+    rij.uitklap.click()
+
+    def stuk(*a):
+        raise fout
+
+    o.tab._pas_hoogte_aan = stuk
+    berichten = logboek()
+    assert o.tab.eventFilter(o.tab.lijst.viewport(), Ev(Ev.Type.Resize)) is False
+    QCoreApplication.processEvents()
+    assert any(tab == "motomo" and type(fout).__name__ in tekst for tab, tekst in berichten)
+
+
+def test_de_titel_van_een_verwant_item_breekt_af_en_wordt_afgekapt():
+    from motomo.core.register_details import MAX_TEKST, ZACHT
+
+    o = opzet(lambda url: pagina())
+    f = met_metadata()
+    f["links"] += [
+        {"rel": "related", "href": f"{API}/bronnen/items/a", "title": "x" * 300},
+        {"rel": "related", "href": f"{API}/bronnen/items/b", "title": "y" * 20_000},
+    ]
+    rij = gezocht(o, f)
+    rij.uitklap.click()
+    tekst = als_platte_tekst(rij.verwant_label)
+    assert ZACHT in tekst
+    assert tekst.count("y") <= MAX_TEKST and "y…" in tekst.replace(ZACHT, "")

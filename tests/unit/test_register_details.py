@@ -200,3 +200,31 @@ def test_geen_gebruiker_wachtwoord_of_onzichtbare_tekens(url):
 def test_haakje_in_een_link_blijft_heel():
     assert 'href="https://x.example/wiki/Foo_(bar)"' in als_html("Zie https://x.example/wiki/Foo_(bar).")
     assert 'href="https://x.example/a"' in als_html("(zie https://x.example/a)")
+
+
+# --- herstelronde 2 ---
+
+
+def test_een_doorgesneden_link_aan_het_eind_wordt_niet_gelinkt():
+    from motomo.core.register_details import MAX_TEKST
+
+    url = "https://x.example/" + "abc" * 10
+    tekst = "x " * ((MAX_TEKST - 10) // 2) + url  # de afkapping valt midden in de url
+    uit = als_html(tekst)
+    assert "<a " not in uit
+    assert uit.endswith("…")
+
+
+def test_een_doorgesneden_e_mailadres_aan_het_eind_wordt_geen_mailto():
+    from motomo.core.register_details import MAX_TEKST
+
+    tekst = "x" * (MAX_TEKST - 6) + " a@b.com"  # afgekapt tot "a@b.co"
+    uit = als_html(tekst)
+    assert "mailto:" not in uit
+
+
+def test_een_link_die_heel_binnen_de_grens_valt_blijft_een_link():
+    from motomo.core.register_details import MAX_TEKST
+
+    tekst = "Zie https://x.example/a " + "y" * MAX_TEKST
+    assert '<a href="https://x.example/a">' in als_html(tekst)
