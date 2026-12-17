@@ -668,3 +668,38 @@ def test_ensure_db_authcfg_maakt_ook_de_service(services):
         assert "mila_r" not in inhoud
     finally:
         QgsApplication.authManager().removeAuthenticationConfig(authcfg)
+
+
+def met_verify_full(qgz: bytes) -> bytes:
+    """Het project zoals motomo het levert: sslmode=verify-full in elke bron."""
+    return qgz_van(qgs_van(qgz).replace("sslmode=disable", "sslmode=verify-full"))
+
+
+def test_zonder_service_met_verify_full_meldt_import_layers_de_terugval(project):
+    # Review I6: de oude bron (verify-full zonder service) mag niet stil terugvallen.
+    uitkomst = zet_op(project, met_verify_full(ZONDER_WHEN))
+    assert uitkomst.without_service
+    assert all("sslmode=verify-full" in la.source() for la in motomo_lagen(project))
+
+
+def test_zonder_certificaatcontrole_is_er_niets_te_melden(project):
+    assert not zet_op(project).without_service  # de fixture heeft sslmode=disable
+
+
+def test_met_service_geen_terugval(project, services):
+    services.ensure_service(AUTHCFG, "db.example", 5432, "verify-full")
+    assert not zet_op(project, met_verify_full(ZONDER_WHEN)).without_service
+
+
+def test_ensure_db_authcfg_lukt_ook_als_de_service_niet_geschreven_kan_worden(services, monkeypatch):
+    # Review I3: een schrijffout in de profielmap is de terugval (oude bron), geen "Zet op mislukt".
+    def vol(pad, tekst):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(services, "_schrijf", vol)
+    authcfg = layers.ensure_db_authcfg(db_login(), "db-test-7")
+    try:
+        assert authcfg
+        assert services.service_for(authcfg) is None
+    finally:
+        QgsApplication.authManager().removeAuthenticationConfig(authcfg)

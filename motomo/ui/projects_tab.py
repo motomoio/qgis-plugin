@@ -123,6 +123,13 @@ def zet_op_foutmelding(fout: BaseException) -> str:
     return ZET_OP_MISLUKT
 
 
+ZONDER_SERVICE = (
+    "De lagen zijn opgezet zonder vaste certificaatinstelling; na een verbroken verbinding kan QGIS om "
+    "inloggegevens vragen. Zie het logboek."
+)
+ZONDER_SERVICE_REGEL = "Zonder vaste certificaatinstelling (zie het logboek)."
+
+
 def lagen_toegevoegd(n: int, weggehaald: bool = False) -> str:
     """`weggehaald`: er ontbreken lagen die de gebruiker eerder weghaalde (daar is de knop om ze terug te zetten)."""
     if n == 0:
@@ -215,6 +222,7 @@ class ProjectsTab(QWidget):
         self._kaartbrug = kaartbrug  # de QgsLayerTreeMapCanvasBridge van QGIS, of None
         self._client = client
         self._melding = melding
+        self._zonder_service_gemeld = False
         self._succes = succes or melding
         self._ingelogd = ingelogd
         self._in_catalogus = in_catalogus
@@ -589,8 +597,13 @@ class ProjectsTab(QWidget):
         zonder = zonder_laag_tekst(self._zonder_laag(project, qgz))
         if zonder:
             tekst = f"{tekst}. {zonder}" if not tekst.endswith(".") else f"{tekst} {zonder}"
+        if uitkomst.without_service:
+            tekst = f"{tekst} {ZONDER_SERVICE_REGEL}" if tekst.endswith(".") else f"{tekst}. {ZONDER_SERVICE_REGEL}"
         self._regel[project.id] = tekst
         self._succes(tekst)
+        if uitkomst.without_service and not self._zonder_service_gemeld:
+            self._zonder_service_gemeld = True  # één keer per sessie in de balk; de regel staat bij elk project
+            self._melding(ZONDER_SERVICE)
 
     def _actie_mislukt(self, project: Project, tekst: str) -> None:
         """Een actie van de gebruiker: de uitleg in de berichtenbalk én als regel bij het project."""
