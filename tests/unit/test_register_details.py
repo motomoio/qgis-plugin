@@ -106,7 +106,9 @@ def test_https_en_e_mail_worden_aanklikbaar_andere_schema_s_niet():
     html = als_html("Zie https://voorbeeld.example/a?b=1&c=2. Of mail info@voorbeeld.example, niet http://los.example.")
     assert '<a href="https://voorbeeld.example/a?b=1&amp;c=2">https://voorbeeld.example/a?b=1&amp;c=2</a>.' in html
     assert '<a href="mailto:info@voorbeeld.example">info@voorbeeld.example</a>,' in html
-    assert "http://los.example" in html and 'href="http:' not in html
+    # Het http-adres blijft leesbaar als tekst, maar wordt geen link.
+    assert html.endswith("niet http://los.example.")
+    assert 'href="http:' not in html
 
 
 @pytest.mark.parametrize(
