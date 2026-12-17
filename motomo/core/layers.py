@@ -36,6 +36,7 @@ from qgis.core import (
 from qgis.PyQt.QtXml import QDomDocument
 
 from ..api.catalog import DbLogin, Entity
+from . import tls
 
 PROJECT_PROPERTY = "motomo/project"
 KEY_PROPERTY = "motomo/key"
@@ -315,7 +316,7 @@ def _laad(
     ok, fout = QgsLayerDefinition.exportLayerDefinition(doc, knopen, QgsReadWriteContext())
     if not ok:
         raise ProjectFileError(fout or "Het QGIS-project kon niet worden overgenomen.")
-    _zet_authcfg(doc, authcfg)
+    _zet_authcfg(doc, authcfg, tls.service_for(authcfg))
     tijdelijk = project.layerTreeRoot().addGroup("motomo")
     tijdelijk.setCustomProperty(TEMP_PROPERTY, "1")
     ok, fout = QgsLayerDefinition.loadLayerDefinition(doc, project, tijdelijk, QgsReadWriteContext())
@@ -329,14 +330,19 @@ def _laad(
     return geladen, tijdelijk
 
 
-def _zet_authcfg(doc: QDomDocument, authcfg: str) -> None:
-    """Zet `authcfg` in elke laagbron van het document; een login in de bron (die er niet hoort) gaat eruit."""
+def _zet_authcfg(doc: QDomDocument, authcfg: str, service: str | None = None) -> None:
+    """Zet `authcfg` in elke laagbron van het document; een login in de bron (die er niet hoort) gaat eruit. Met een
+    service (`tls.ensure_service`) worden host, poort en sslmode `service=...`: die staan dan in de service, met een
+    blijvend `sslrootcert`, zodat de laag na een verbroken verbinding weer verbindt (docs/METING.md, "TLS")."""
 
     def bron(tekst: str) -> str:
         uri = QgsDataSourceUri(tekst)
-        uri.setUsername("")
-        uri.setPassword("")
-        uri.setAuthConfigId(authcfg)
+        if service:
+            uri.setConnection(service, uri.database(), "", "", QgsDataSourceUri.SslMode.SslPrefer, authcfg)
+        else:
+            uri.setUsername("")
+            uri.setPassword("")
+            uri.setAuthConfigId(authcfg)
         return uri.uri(False)
 
     bronnen = doc.elementsByTagName("datasource")
@@ -439,7 +445,15 @@ def _tekenvolgorde(project: QgsProject, project_id: str, bronvolgorde: list[str]
 def ensure_db_authcfg(login: DbLogin, database_id: str) -> str:
     """Maakt of werkt de auth-configuratie "motomo <host>" (Basic) bij met de login, en geeft haar id. Per database
     één configuratie, onder hetzelfde id, zodat de `authcfg` in de lagen van een opgeslagen project blijft kloppen.
-    Het wachtwoord staat alleen in QgsAuthManager (versleuteld). Alleen op de hoofdthread."""
+    Het wachtwoord staat alleen in QgsAuthManager (versleuteld). Daarnaast de service met host, poort, sslmode en
+    wortels voor deze configuratie (`tls.ensure_service`), waar `import_layers` de lagen op zet. Alleen op de
+    hoofdthread."""
+    authcfg = _authcfg(login, database_id)
+    tls.ensure_service(authcfg, login.host, login.port, login.ssl_mode)
+    return authcfg
+
+
+def _authcfg(login: DbLogin, database_id: str) -> str:
     manager = QgsApplication.authManager()
     sleutel = AUTHCFG_SETTING + database_id
     bekend = manager.authSetting(sleutel, "", False)

@@ -66,9 +66,9 @@ def spion():
 @pytest.fixture
 def opgezet(tmp_path, monkeypatch, spion):
     """Zet de lagen op zoals "Zet op in QGIS": de wortels en de login van de plugin, dan het QGIS-project."""
-    if hasattr(tls, "pg_map"):
-        monkeypatch.setattr(tls, "pg_map", lambda: str(tmp_path / "profiel met spatie" / "motomo" / "pg"))
-    monkeypatch.delenv("PGSYSCONFDIR", raising=False)
+    monkeypatch.setattr(tls, "pg_map", lambda: str(tmp_path / "profiel met spatie" / "motomo" / "pg"))
+    monkeypatch.setenv("PGSYSCONFDIR", "")  # zo zet monkeypatch hem na de test terug zoals hij was
+    monkeypatch.delenv("PGSYSCONFDIR")
     tls.ensure_tls_roots()
     QgsApplication.authManager().setMasterPassword("testwachtwoord", True)
     login = DbLogin("meting", WACHTWOORD, HOST, 5432, "klant", "verify-full")
@@ -154,3 +154,16 @@ def test_het_wachtwoord_staat_niet_in_de_bron_of_het_project(opgezet, tmp_path):
     for laag in opgezet.values():
         assert WACHTWOORD not in laag.source()
         assert not re.search(r"\b(user|password)=", laag.source())
+
+
+def test_een_opgeslagen_project_gaat_weer_open_en_werkt_na_een_verbroken_verbinding(opgezet, tmp_path):
+    pad = tmp_path / "proef.qgz"
+    project = QgsProject.instance()
+    assert project.write(str(pad))
+    project.clear()
+    assert project.read(str(pad))
+    [perceel] = [la for la in project.mapLayers().values() if la.name() == "Perceel"]
+    assert perceel.isValid()
+    assert breek_verbindingen_af() > 0
+    assert perceel.dataProvider().uniqueValues(1) == {"Utrecht"}
+    assert teken(perceel) == []

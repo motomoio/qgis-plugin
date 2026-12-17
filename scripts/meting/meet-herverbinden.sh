@@ -89,7 +89,7 @@ for versie in 3.44.16 4.4.0; do
   d="$UIT/$versie"
   mkdir -p "$d"
   if [ "$WAT" != test ]; then
-    for weg in authcfg system-in-bron bestand-in-bron service service-system andere andere-met-service; do
+    for weg in authcfg system-in-bron bestand-in-bron service service-system andere andere-met-service andere-met-plugin; do
       qgis "$versie" "cd /tmp && python3 /w/scripts/meting/meet-herverbinden.py $PG $weg" 2>"$d/$weg.log" \
         | grep '^{' >"$d/$weg.json" || true
     done

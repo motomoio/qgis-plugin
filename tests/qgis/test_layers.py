@@ -615,3 +615,56 @@ def test_zonder_bruikbare_kluis_een_fout_zonder_het_wachtwoord(monkeypatch):
         layers.ensure_db_authcfg(db_login(), "db-test-5")
     assert WACHTWOORD not in str(fout.value)
     assert "hoofdwachtwoord" in str(fout.value)
+
+
+# -- de service met host, sslmode en wortels (docs/METING.md, "TLS") ------------------------------------
+
+
+@pytest.fixture
+def services(tmp_path, monkeypatch):
+    from motomo.core import tls
+
+    monkeypatch.setattr(tls, "pg_map", lambda: str(tmp_path / "pg"))
+    monkeypatch.setenv("PGSYSCONFDIR", "")  # zo zet monkeypatch hem na de test terug zoals hij was
+    monkeypatch.delenv("PGSYSCONFDIR")
+    tls.ensure_tls_roots()
+    return tls
+
+
+def test_met_een_service_staan_host_en_sslmode_niet_in_de_bron(project, services):
+    naam = services.ensure_service(AUTHCFG, "data-utrecht.db.motomo.nl", 5432, "verify-full")
+    zet_op(project, met_filter(ZONDER_WHEN))
+    lagen = per_sleutel(project)
+    assert len(lagen) == 9
+    for laag in lagen.values():
+        bron = laag.source()
+        assert f"service='{naam}'" in bron
+        assert f"authcfg={AUTHCFG}" in bron
+        assert "dbname='o\\'brien'" in bron
+        assert not re.search(r"\b(host|port|sslmode|sslrootcert|user|password)=", bron)
+    assert (
+        lagen['bgt_wegdeel|geometrie|"relatieve_hoogteligging" > 0']
+        .source()
+        .endswith('sql="relatieve_hoogteligging" > 0')
+    )
+
+
+def test_zonder_service_blijft_de_bron_zoals_hij_was(project, services):
+    # Geen service voor deze authcfg (of PGSYSCONFDIR van de gebruiker): host en sslmode uit het motomo-project.
+    zet_op(project)
+    for laag in motomo_lagen(project):
+        assert "host=db.example" in laag.source()
+        assert "service=" not in laag.source()
+
+
+def test_ensure_db_authcfg_maakt_ook_de_service(services):
+    authcfg = layers.ensure_db_authcfg(db_login(), "db-test-6")
+    try:
+        assert services.service_for(authcfg) == services.service_name(authcfg)
+        inhoud = (Path(services.pg_map()) / "pg_service.conf").read_text(encoding="utf-8")
+        sectie = f"[{services.service_name(authcfg)}]\nhost=data-utrecht.db.motomo.nl\nport=5432\nsslmode=verify-full\n"
+        assert sectie in inhoud
+        assert WACHTWOORD not in inhoud
+        assert "mila_r" not in inhoud
+    finally:
+        QgsApplication.authManager().removeAuthenticationConfig(authcfg)

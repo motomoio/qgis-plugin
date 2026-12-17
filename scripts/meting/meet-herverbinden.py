@@ -11,8 +11,9 @@
 - service:         `service='motomo-meting' authcfg=<id>`, geen sslmode in de bron; host, poort, `sslmode=verify-full`
                    en `sslrootcert=<blijvend bestand>` staan in een eigen pg_service.conf (PGSYSCONFDIR)
 - service-system:  idem met `sslrootcert=system` in de service
-- andere / andere-met-service: alleen de verbindingen van "de gebruiker" (zie `andere`), zonder en met de
-                   PGSYSCONFDIR van de weg `service` in de omgeving
+- andere / andere-met-service / andere-met-plugin: alleen de verbindingen van "de gebruiker" (zie `andere`):
+                   zonder PGSYSCONFDIR, met de PGSYSCONFDIR van de weg `service` (zonder overgenomen systeembrede
+                   services), en na `motomo.core.tls.ensure_tls_roots()` van de plugin
 
 De login komt uit een auth-configuratie (MEET_WACHTWOORD); de server-superuser (postgres/postgres, alleen in deze
 wegwerpdatabase) breekt de verbindingen van `meting` af met pg_terminate_backend. Schrijft één regel JSON op stdout;
@@ -94,13 +95,14 @@ def schrijf_service(rootcert):
     os.environ["PGSYSCONFDIR"] = MAP
 
 
-TABEL = "key='identificatie' srid=4326 type=Polygon table=\"motomo_data\".\"perceel\" (geometry)"
+TABEL = 'key=\'identificatie\' srid=4326 type=Polygon table="motomo_data"."perceel" (geometry)'
 if weg == "authcfg":
     bron = f"dbname='klant' host={host} port=5432 sslmode=verify-full authcfg={cfg.id()} {TABEL}"
 elif weg == "system-in-bron":
     bron = f"dbname='klant' host={host} port=5432 sslmode=verify-full sslrootcert=system authcfg={cfg.id()} {TABEL}"
 elif weg == "bestand-in-bron":
-    bron = f"dbname='klant' host={host} port=5432 sslmode=verify-full sslrootcert='{wortels}' authcfg={cfg.id()} {TABEL}"
+    rootcert = f"sslrootcert='{wortels}'"
+    bron = f"dbname='klant' host={host} port=5432 sslmode=verify-full {rootcert} authcfg={cfg.id()} {TABEL}"
 elif weg in ("service", "andere-met-service"):
     schrijf_service(wortels)
     bron = f"dbname='klant' service='motomo-meting' authcfg={cfg.id()} {TABEL}"
@@ -154,10 +156,7 @@ def andere():
     """Verbindingen van de gebruiker die niets met motomo te maken hebben: de login in de bron, zonder authcfg."""
 
     def laag(h, modus, extra=""):
-        b = (
-            f"dbname='klant' host={h} port=5432 {modus} user='meting' password='{wachtwoord}' {extra}"
-            f"{TABEL}"
-        )
+        b = f"dbname='klant' host={h} port=5432 {modus} user='meting' password='{wachtwoord}' {extra}{TABEL}"
         la = QgsVectorLayer(b, "andere", "postgres")
         return "geldig" if la.isValid() else "ongeldig: " + " | ".join(schoon(x)[:160] for x in logs[-2:])
 
@@ -170,16 +169,28 @@ def andere():
         stap("andere_verify_full_onbekende_ca", lambda: laag(VREEMD, "sslmode=verify-full"))
     stap("andere_verify_full_login_in_bron", lambda: laag(host, "sslmode=verify-full"))
     # Een service in de systeembrede pg_service.conf van libpq (Debian/Ubuntu: /etc/postgresql-common).
-    stap("andere_service_systeembreed", lambda: QgsVectorLayer(
-        f"service='eigen-kaal' user='meting' password='{wachtwoord}' {TABEL}", "s", "postgres").isValid())
+    stap(
+        "andere_service_systeembreed",
+        lambda: QgsVectorLayer(
+            f"service='eigen-kaal' user='meting' password='{wachtwoord}' {TABEL}", "s", "postgres"
+        ).isValid(),
+    )
 
 
+if weg == "andere-met-plugin":
+    sys.path.insert(0, os.environ.get("MEET_REPO", "/w"))
+    from motomo.core import tls  # noqa: E402 - de plugin zelf: PGSYSCONFDIR en de overgenomen systeembrede services
+
+    tls.ensure_tls_roots()
+    uit["PGSYSCONFDIR"] = os.environ.get("PGSYSCONFDIR")
 if weg.startswith("andere"):
     andere()
     print(json.dumps(uit))
     sys.exit(0)
 
-laag = QgsVectorLayer(bron, "labels", "postgres")
+lagen = []
+stap("01_geldig", lambda: (lagen.append(QgsVectorLayer(bron, "labels", "postgres")), lagen[0].isValid())[1])
+laag = lagen[0]
 QgsProject.instance().addMapLayer(laag)
 pal = QgsPalLayerSettings()
 pal.fieldName = "gemeente"
@@ -187,7 +198,6 @@ pal.enabled = True
 laag.setLabeling(QgsVectorLayerSimpleLabeling(pal))
 laag.setLabelsEnabled(True)
 
-stap("01_geldig", laag.isValid)
 stap("02_tijdelijke_wortelbestanden", tijdelijke_wortels)
 stap("03_teken", lambda: teken(laag))
 stap("04_hasSpatialIndex", lambda: str(laag.dataProvider().hasSpatialIndex()))
