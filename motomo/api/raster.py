@@ -45,8 +45,7 @@ def request_cutout(
     body: dict = {"variant": variant, "stap_m": step_m}
     if geometry is not None:
         body["geometry"] = geometry
-    else:
-        assert bbox is not None
+    elif bbox is not None:
         if len(bbox) != 4 or not all(math.isfinite(w) for w in bbox):
             raise ValueError("bbox is (west, zuid, oost, noord) in graden")
         body["bbox"] = list(bbox)

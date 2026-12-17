@@ -5,6 +5,7 @@ Importeert bewust niets uit qgis; het refresh token gaat via een SessionStore na
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import secrets
 import threading
@@ -203,10 +204,9 @@ class OAuthSession:
 
     def _changed(self) -> None:
         if self.on_session_changed is not None:
-            try:
+            # een luisteraar mag een login of verversing nooit laten mislukken
+            with contextlib.suppress(Exception):
                 self.on_session_changed()
-            except Exception:
-                pass  # een luisteraar mag een login of verversing nooit laten mislukken
 
     def _vergeet_alles(self) -> None:
         """Sessie, refresh token, client_id en poort weg: de volgende login registreert opnieuw."""
