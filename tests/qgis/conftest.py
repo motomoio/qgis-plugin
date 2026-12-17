@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
+import os
 import sys
 from pathlib import Path
 
@@ -10,6 +11,23 @@ from qgis.testing import start_app
 sys.path.append(str(Path(__file__).parents[1] / "unit"))
 
 start_app()
+
+
+@pytest.fixture(autouse=True)
+def eigen_pg_map(tmp_path):
+    """Elke test een eigen map voor de services van de plugin en geen PGSYSCONFDIR van een vorige test (initGui in
+    test_plugin_loads zet hem): anders krijgen lagen een service naar de host uit de testlogin en maakt QGIS echt
+    verbinding met die host. Zonder de fixture `monkeypatch`: die zou anders vóór de fixtures van een testmodule
+    opgezet worden en pas ná hun opruimen terugzetten (test_store)."""
+    from motomo.core import tls
+
+    echt, oud = tls.pg_map, os.environ.pop("PGSYSCONFDIR", None)
+    tls.pg_map = lambda: str(tmp_path / "motomo-pg")
+    yield
+    tls.pg_map = echt
+    os.environ.pop("PGSYSCONFDIR", None)
+    if oud is not None:
+        os.environ["PGSYSCONFDIR"] = oud
 
 
 class FakeIface:

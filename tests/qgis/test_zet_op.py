@@ -22,7 +22,7 @@ WACHTWOORD = "db-wachtwoord-dat-nergens-mag-staan"
 LOGIN = {
     "username": "mila_r",
     "password": WACHTWOORD,
-    "host": "data-utrecht.db.motomo.nl",
+    "host": "data-utrecht.db.motomo.invalid",
     "port": 5432,
     "database": "data",
     "sslMode": "verify-full",

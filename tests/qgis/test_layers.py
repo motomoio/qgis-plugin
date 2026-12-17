@@ -552,7 +552,7 @@ def test_entiteiten_zonder_laag_op_tabelnaam_met_aspecten():
 def db_login(wachtwoord=WACHTWOORD, gebruiker="mila_r"):
     from motomo.api.catalog import DbLogin
 
-    return DbLogin(gebruiker, wachtwoord, "data-utrecht.db.motomo.nl", 5432, "data", "verify-full")
+    return DbLogin(gebruiker, wachtwoord, "data-utrecht.db.motomo.invalid", 5432, "data", "verify-full")
 
 
 def basic(authcfg):
@@ -567,7 +567,7 @@ def test_ensure_db_authcfg_maakt_een_basic_configuratie_met_de_login():
     try:
         cfg = basic(authcfg)
         assert cfg.method() == "Basic"
-        assert cfg.name() == "motomo data-utrecht.db.motomo.nl"
+        assert cfg.name() == "motomo data-utrecht.db.motomo.invalid"
         assert cfg.config("username") == "mila_r"
         assert cfg.config("password") == WACHTWOORD
     finally:
@@ -581,7 +581,7 @@ def test_een_nieuw_wachtwoord_werkt_dezelfde_configuratie_bij():
         assert tweede == eerste
         assert basic(eerste).config("password") == "nieuw-geheim"
         namen = [QgsApplication.authManager().availableAuthMethodConfigs()[i].name() for i in [eerste]]
-        assert namen == ["motomo data-utrecht.db.motomo.nl"]
+        assert namen == ["motomo data-utrecht.db.motomo.invalid"]
     finally:
         QgsApplication.authManager().removeAuthenticationConfig(eerste)
 
@@ -632,7 +632,7 @@ def services(tmp_path, monkeypatch):
 
 
 def test_met_een_service_staan_host_en_sslmode_niet_in_de_bron(project, services):
-    naam = services.ensure_service(AUTHCFG, "data-utrecht.db.motomo.nl", 5432, "verify-full")
+    naam = services.ensure_service(AUTHCFG, "data-utrecht.db.motomo.invalid", 5432, "verify-full")
     zet_op(project, met_filter(ZONDER_WHEN))
     lagen = per_sleutel(project)
     assert len(lagen) == 9
@@ -662,7 +662,8 @@ def test_ensure_db_authcfg_maakt_ook_de_service(services):
     try:
         assert services.service_for(authcfg) == services.service_name(authcfg)
         inhoud = (Path(services.pg_map()) / "pg_service.conf").read_text(encoding="utf-8")
-        sectie = f"[{services.service_name(authcfg)}]\nhost=data-utrecht.db.motomo.nl\nport=5432\nsslmode=verify-full\n"
+        naam = services.service_name(authcfg)
+        sectie = f"[{naam}]\nhost=data-utrecht.db.motomo.invalid\nport=5432\nsslmode=verify-full\n"
         assert sectie in inhoud
         assert WACHTWOORD not in inhoud
         assert "mila_r" not in inhoud

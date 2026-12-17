@@ -99,11 +99,11 @@ def test_een_eigen_pgsysconfdir_blijft_staan_en_er_komt_geen_service(map_, monke
 
 def test_ensure_service_schrijft_host_poort_sslmode_en_wortels(map_):
     tls.ensure_tls_roots()
-    naam = tls.ensure_service("abc1234", "data-utrecht.db.motomo.nl", 5432, "verify-full")
+    naam = tls.ensure_service("abc1234", "data-utrecht.db.motomo.invalid", 5432, "verify-full")
     assert naam == "motomo-abc1234" == tls.service_for("abc1234")
     inhoud = (map_ / "pg_service.conf").read_text(encoding="utf-8")
     assert inhoud.startswith(
-        "[motomo-abc1234]\nhost=data-utrecht.db.motomo.nl\nport=5432\nsslmode=verify-full\n"
+        "[motomo-abc1234]\nhost=data-utrecht.db.motomo.invalid\nport=5432\nsslmode=verify-full\n"
         f"sslrootcert={map_ / 'wortels.pem'}\n"
     )
     assert not re.search(r"^(user|password)=", inhoud, re.M)
