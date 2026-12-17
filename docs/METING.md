@@ -205,10 +205,9 @@ Basic-methode geen tijdelijk bestand en zet ze alleen gebruiker en wachtwoord in
 libpq leest eerst `PGSERVICEFILE` of `~/.pg_service.conf` van de gebruiker en pas daarna `$PGSYSCONFDIR/pg_service.conf`
 in plaats van het systeembrede bestand in zijn ingebouwde map. Die map is in beide images gemeten (de leesbare
 teksten in `/usr/lib/x86_64-linux-gnu/libpq.so.5`, waar QGIS tegen linkt): `/etc/postgresql-common`, naast
-`%s/pg_service.conf`, `.pg_service.conf` en `PGSYSCONFDIR`; `pg_config` zit niet in de images, `sys.prefix` is `/usr`.
+`%s/pg_service.conf`, `.pg_service.conf` en `PGSYSCONFDIR`; `sys.prefix` is `/usr`.
 Daarom neemt de plugin het systeembrede bestand over achter de eigen services (`systeembrede_servicebestanden`): uit
-de map die `pg_config --sysconfdir` noemt (als dat programma er is), `/etc/postgresql-common`, `/etc` en
-`<sys.prefix>/etc`, elk bestand dat er is, zonder dubbele. Dat is een kopie bij elke start van QGIS en bij elk "Zet
+`/etc/postgresql-common`, `/etc` en `<sys.prefix>/etc`, elk bestand dat er is, zonder dubbele. Dat is een kopie bij elke start van QGIS en bij elk "Zet
 op". Bevat een map buiten deze lijst het bestand van de ingebouwde map (zoals mogelijk bij de libpq die QGIS op macOS
 en Windows meelevert; niet gemeten), dan gaan die services verloren zolang `PGSYSCONFDIR` gezet is.
 

@@ -264,15 +264,8 @@ def test_verify_ca_krijgt_wel_een_service(map_):
 
 
 def test_de_systeembrede_kandidaatmappen(monkeypatch):
-    # I1: gemeten in de images: /etc/postgresql-common; verder /etc, sys.prefix/etc en pg_config --sysconfdir.
-    class Klaar:
-        returncode, stdout = 0, "/opt/pg/etc\n"
-
-    monkeypatch.setattr(tls.shutil, "which", lambda naam: "/opt/pg/bin/pg_config")
-    monkeypatch.setattr(tls.subprocess, "run", lambda *a, **k: Klaar())
+    # I1: gemeten in de images: /etc/postgresql-common; verder /etc en sys.prefix/etc.
     monkeypatch.setattr(tls.sys, "prefix", "/opt/qgis")
-    assert tls._kandidaatmappen() == ["/opt/pg/etc", "/etc/postgresql-common", "/etc", "/opt/qgis/etc"]
-    monkeypatch.setattr(tls.shutil, "which", lambda naam: None)
     assert tls._kandidaatmappen() == ["/etc/postgresql-common", "/etc", "/opt/qgis/etc"]
 
 
