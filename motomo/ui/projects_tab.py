@@ -1,0 +1,801 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Het tabblad "Mijn projecten": de projecten van de organisatie met hun entiteiten, de stand van de vulling
+en het gebied. Alleen met een sessie; zonder toont het de uitleg en de knoppen om in te loggen."""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
+from typing import Callable
+from urllib.parse import quote
+
+from qgis.core import (
+    Qgis,
+    QgsCoordinateReferenceSystem,
+    QgsCoordinateTransform,
+    QgsFeature,
+    QgsGeometry,
+    QgsMessageLog,
+    QgsProject,
+    QgsRectangle,
+    QgsTask,
+    QgsVectorLayer,
+)
+from qgis.PyQt.QtCore import Qt, QTimer
+from qgis.PyQt.QtGui import QBrush, QColor
+from qgis.PyQt.QtWidgets import (
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QPushButton,
+    QTreeWidget,
+    QTreeWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .. import config
+from ..api import catalog
+from ..api.catalog import Delivery, Entity, Project
+from ..api.client import ApiClient
+from ..api.errors import ApiError, NotLoggedIn
+from ..api.raster import Cutout
+from ..core import layers
+from ..core.fill_state import fill_label
+from ..core.geometry import geojson_to_wkt
+from ..tasks.ahn import MAP_ONTBREEKT, AhnTask, UitsnedeFout, laagnaam
+from .ahn_dialog import KAARTBEELD_ONBEKEND, AhnDialog, AhnKeuze, ahn_foutmelding, standaard_map
+from .login_panel import open_url_in_browser
+from .taken import TaakBeheer
+
+UITLEG = "Log in om de projecten van je organisatie te zien, met wat er in elk project zit en hoe ver de vulling is."
+BEZIG = "Bezig met laden…"
+GEEN_PROJECTEN = "Je organisatie heeft nog geen projecten."
+ONVERWACHT = "Je projecten laden is mislukt."
+ONVERWACHT_GEBIED = "Het gebied tonen is mislukt."
+GEEN_GEBIED_TIP = "Dit project heeft geen gebied"
+GEEN_GEBIED_MELDING = "Dit project heeft geen gebied om te tonen."
+KIES_EERST = "Kies eerst een project."
+KIES_REGEL = "Kies een project."
+WERKGEBIED = "werkgebied"
+
+LEVERING = {
+    "no-database": "Je organisatie heeft nog geen gehoste database. Lagen laden kan daarom niet.",
+    "no-right": "Je abonnement levert geen catalogus.",
+    "organization-off": "Je organisatie staat uit.",
+}
+LEVERING_ONBEKEND = "De catalogus wordt op dit moment niet geleverd."
+LEVERING_WACHT = "De catalogus past nog niet in je database en wordt geleverd zodra hij past."
+
+AHN = "AHN"
+AHN_TIP = "Vraag een AHN-hoogtemodel aan voor het gekozen project"
+ZET_OP = "Zet op in QGIS"
+TOEVOEGEN = "Toevoegen"
+ZET_OP_MISLUKT = "Zet op in QGIS is mislukt."
+# Een weigering bij "Zet op in QGIS", op het veld `code` van het foutlichaam (nooit op status of tekst).
+ZET_OP_UITLEG = {
+    catalog.NO_DATABASE: LEVERING["no-database"],
+    catalog.NO_QGIS_PROJECT: "Het QGIS-project verschijnt zodra de eerste data is ontvangen.",
+    catalog.DB_UNAVAILABLE: "De database is nu niet bereikbaar. Probeer het straks opnieuw.",
+    catalog.NO_DB_LOGIN: "Je hebt nog geen eigen login op deze database. Vraag je beheerder.",
+}
+
+EIGENSCHAP = "motomo/gebied_project"  # waaraan we de eigen gebiedslaag herkennen, niet aan de naam
+KLEUREN = {
+    "ok": "#2e7d32",
+    "bezig": "#1565c0",
+    "wacht": "#8a6100",
+    "stil": "#616161",
+    "fout": "#c62828",
+    "leeg": "#616161",
+}
+PROJECT_ID = Qt.ItemDataRole.UserRole
+
+
+def project_url(project_id: str) -> str:
+    """De projectpagina op motomo.nl. Het oude adres stuurt door naar het project bij de actieve organisatie."""
+    return f"{config.WEB_URL}/mijn-data/projecten/{quote(project_id, safe='')}"
+
+
+def levering_tekst(levering: Delivery) -> str:
+    if levering.state == "not-delivering":
+        return LEVERING.get(levering.reason or "", LEVERING_ONBEKEND)
+    if levering.state == "waiting":
+        return LEVERING_WACHT
+    return ""
+
+
+def foutmelding(fout: BaseException) -> str:
+    if isinstance(fout, ApiError):
+        return catalog.uitleg(fout)
+    if isinstance(fout, NotLoggedIn):
+        return fout.message
+    return ONVERWACHT
+
+
+def zet_op_foutmelding(fout: BaseException) -> str:
+    if isinstance(fout, ApiError) and fout.code in ZET_OP_UITLEG:
+        return ZET_OP_UITLEG[fout.code]
+    if isinstance(fout, (ApiError, NotLoggedIn)):
+        return foutmelding(fout)
+    if isinstance(fout, (layers.ProjectFileError, layers.AuthStoreError)):
+        return str(fout)
+    return ZET_OP_MISLUKT
+
+
+def lagen_toegevoegd(n: int, weggehaald: bool = False) -> str:
+    """`weggehaald`: er ontbreken lagen die de gebruiker eerder weghaalde (daar is de knop om ze terug te zetten)."""
+    if n == 0:
+        return "Geen lagen toegevoegd." if weggehaald else "Geen lagen toegevoegd; ze staan er al."
+    return "1 laag toegevoegd" if n == 1 else f"{n} lagen toegevoegd"
+
+
+TITEL_MAX = 40
+
+
+def korte_titel(titel: str, maximum: int = TITEL_MAX) -> str:
+    """Een titel van hooguit `maximum` tekens; is hij langer, dan afgebroken met "…" vóór een dubbele punt of op een
+    woordgrens, en midden in een woord alleen als er geen woordgrens is."""
+    if len(titel) <= maximum:
+        return titel
+    ruimte = titel[: maximum - 1]
+    dubbele_punt = ruimte.find(":")
+    if dubbele_punt >= 12:  # "BAG: …" wordt niet "BAG…"
+        return ruimte[:dubbele_punt].rstrip() + "…"
+    spatie = len(ruimte) if titel[maximum - 1] == " " else ruimte.rfind(" ")
+    if spatie > 0:
+        return ruimte[:spatie].rstrip(" ,;:-") + "…"
+    return ruimte + "…"
+
+
+def zonder_laag_tekst(titels: list[str]) -> str:
+    """ "Nog geen laag voor: A, B, C en 2 andere." of leeg; elke titel hooguit 40 tekens."""
+    if not titels:
+        return ""
+    korte = [korte_titel(t) for t in titels]
+    if len(korte) > 3:
+        return f"Nog geen laag voor: {', '.join(korte[:3])} en {len(korte) - 3} andere."
+    tekst = f"Nog geen laag voor: {', '.join(korte)}"
+    return tekst if tekst.endswith("…") else f"{tekst}."
+
+
+def terugzetten_tekst(m: int) -> str:
+    return "1 eerder verwijderde laag terugzetten" if m == 1 else f"{m} eerder verwijderde lagen terugzetten"
+
+
+def nieuwe_lagen_tekst(n: int) -> str:
+    return "1 nieuwe laag beschikbaar" if n == 1 else f"{n} nieuwe lagen beschikbaar"
+
+
+@contextmanager
+def zonder_crs_van_eerste_laag(brug) -> Iterator[None]:
+    """Zet op kiest zelf het CRS van een leeg project. De brug tussen lagenboom en kaart van QGIS neemt bij de eerste
+    lagen in een leeg project uitgesteld (na een ronde van de event loop) het CRS van de eerste laag over, met de
+    standaardinstelling "CRS van de eerste laag"; dat overschreef het CRS van het motomo-project. Zet dat gedrag
+    uit tijdens Zet op en pas weer aan nadat de uitgestelde ronde van de brug gelopen heeft."""
+    if brug is None or not brug.autoSetupOnFirstLayer():
+        yield
+        return
+    brug.setAutoSetupOnFirstLayer(False)
+    try:
+        yield
+    finally:
+        # Na de timer van de brug (die liep al in de wachtrij toen de lagen erbij kwamen).
+        QTimer.singleShot(0, lambda: brug.setAutoSetupOnFirstLayer(True))
+
+
+def zoom_naar_wgs84(canvas, extent: QgsRectangle) -> None:
+    """Zoomt de kaart naar een rechthoek in EPSG:4326, met wat marge."""
+    doel = canvas.mapSettings().destinationCrs()
+    bron = QgsCoordinateReferenceSystem("EPSG:4326")
+    if doel.isValid() and doel != bron:
+        extent = QgsCoordinateTransform(bron, doel, QgsProject.instance()).transformBoundingBox(extent)
+    extent = QgsRectangle(extent)
+    extent.scale(1.1)
+    canvas.setExtent(extent)
+    canvas.refresh()
+
+
+class ProjectsTab(QWidget):
+    def __init__(
+        self,
+        client: ApiClient,
+        melding: Callable[[str], None],
+        ingelogd: Callable[[], bool],
+        inloggen: Callable[[], None] = lambda: None,
+        in_catalogus: Callable[[frozenset[str]], None] = lambda ids: None,
+        toon_op_kaart: Callable[[QgsRectangle], None] = lambda extent: None,
+        kaartbeeld: Callable[[], tuple[float, float, float, float] | None] = lambda: None,
+        open_url: Callable[[str], None] = open_url_in_browser,
+        succes: Callable[[str], None] | None = None,
+        kaartbrug: Callable[[], object | None] = lambda: None,
+        parent: QWidget | None = None,
+    ):
+        super().__init__(parent)
+        self._kaartbrug = kaartbrug  # de QgsLayerTreeMapCanvasBridge van QGIS, of None
+        self._client = client
+        self._melding = melding
+        self._succes = succes or melding
+        self._ingelogd = ingelogd
+        self._in_catalogus = in_catalogus
+        self._toon_op_kaart = toon_op_kaart
+        self._kaartbeeld = kaartbeeld
+        self._open_url = open_url
+        self._beheer = TaakBeheer()
+        self._volgnummer = 0  # alleen het antwoord op de laatste aanvraag mag de boom bijwerken
+        self._geladen = False
+        self._was_ingelogd: bool | None = None
+        self._projecten: dict[str, Project] = {}
+        self._entiteiten: tuple[Entity, ...] = ()
+        self._nieuw: dict[str, int] = {}  # per opgezet project: het aantal nieuwe lagen in het .qgz
+        self._opnieuw: dict[str, tuple[str, ...]] = {}  # per project: weggehaalde lagen uit de laatste Zet op
+        self._regel: dict[str, str] = {}  # per project: de uitkomst van de laatste actie of een stille weigering
+        self._controle_nummer = 0
+        self.bezig = False
+        self.gebied_bezig = False
+        self.zet_op_bezig = False
+        self.controle_bezig = False
+        self.ahn_bezig = False
+        self._ahn: tuple[Project, AhnDialog, AhnTask, AhnKeuze] | None = None  # de lopende uitsnede
+        self._ahn_aangenomen = False  # de dienst heeft de aanvraag aangenomen; het venster is dan dicht
+
+        self.uitleg = QLabel(UITLEG, self)
+        self.uitleg.setWordWrap(True)
+        self.inloggen = QPushButton("Inloggen", self)
+        self.toegang = QPushButton("Toegang aanvragen", self)
+        self.levering = QLabel(self)
+        self.levering.setWordWrap(True)
+        self.status = QLabel(self)
+        self.boom = QTreeWidget(self)
+        self.boom.setColumnCount(2)
+        self.boom.setHeaderLabels(["Project", "Stand"])
+        self.boom.setSelectionMode(QTreeWidget.SelectionMode.SingleSelection)
+        self.boom.setRootIsDecorated(True)
+        kop = self.boom.header()
+        kop.setStretchLastSection(False)
+        kop.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        kop.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self.vernieuwen_knop = QPushButton("Vernieuwen", self)
+        self.toon_gebied = QPushButton("Toon gebied", self)
+        self.gebied_aanpassen = QPushButton("Gebied aanpassen op motomo.nl", self)
+        self.ahn = QPushButton(AHN, self)
+        self.zet_op = QPushButton(ZET_OP, self)
+        self.nieuw = QLabel(self)
+        self.toevoegen = QPushButton(TOEVOEGEN, self)
+        self.terugzetten = QPushButton(self)
+        self.kies_regel = QLabel(KIES_REGEL, self)
+        self.regel = QLabel(self)
+        self.regel.setWordWrap(True)
+
+        uit = QHBoxLayout()
+        uit.setContentsMargins(0, 0, 0, 0)
+        uit.addWidget(self.inloggen)
+        uit.addWidget(self.toegang)
+        uit.addStretch(1)
+        self._uit = QWidget(self)
+        self._uit.setLayout(uit)
+        knoppen = QHBoxLayout()
+        knoppen.setContentsMargins(0, 0, 0, 0)
+        knoppen.addWidget(self.vernieuwen_knop)
+        knoppen.addWidget(self.toon_gebied)
+        knoppen.addWidget(self.gebied_aanpassen)
+        knoppen.addWidget(self.ahn)
+        self._knoppen = QWidget(self)
+        self._knoppen.setLayout(knoppen)
+        opzetten = QHBoxLayout()
+        opzetten.setContentsMargins(0, 0, 0, 0)
+        opzetten.addWidget(self.zet_op)
+        opzetten.addWidget(self.nieuw)
+        opzetten.addWidget(self.toevoegen)
+        opzetten.addWidget(self.terugzetten)
+        opzetten.addStretch(1)
+        self._opzetten = QWidget(self)
+        self._opzetten.setLayout(opzetten)
+        kolom = QVBoxLayout(self)
+        kolom.addWidget(self.uitleg)
+        kolom.addWidget(self._uit)
+        kolom.addWidget(self.levering)
+        kolom.addWidget(self.status)
+        kolom.addWidget(self.boom, 1)
+        kolom.addWidget(self.kies_regel)
+        kolom.addWidget(self._knoppen)
+        kolom.addWidget(self._opzetten)
+        kolom.addWidget(self.regel)
+
+        self.inloggen.clicked.connect(lambda: inloggen())
+        self.toegang.clicked.connect(lambda: self._open_url(config.REQUEST_MAILTO))
+        self.vernieuwen_knop.clicked.connect(self.vernieuwen)
+        self.toon_gebied.clicked.connect(self._toon_gebied)
+        self.gebied_aanpassen.clicked.connect(self._gebied_aanpassen)
+        self.ahn.clicked.connect(self._ahn_openen)
+        self.zet_op.clicked.connect(lambda: self._zet_op())
+        self.toevoegen.clicked.connect(lambda: self._zet_op())
+        self.terugzetten.clicked.connect(self._terugzetten)
+        self.boom.itemSelectionChanged.connect(self._knoppen_bijwerken)
+        self.boom.currentItemChanged.connect(lambda *_: self._knoppen_bijwerken())
+        self.destroyed.connect(self._beheer.sluit)
+        self._weergave_bijwerken()
+        self._knoppen_bijwerken()
+
+    # -- sessie en laden ---------------------------------------------------------------------------------
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if not self._geladen and self._ingelogd():
+            self._geladen = True
+            self.vernieuwen()
+
+    def sessie_bijgewerkt(self) -> None:
+        """Aanroepen als de sessie kan zijn gewijzigd: laadt bij inloggen, ruimt op bij uitloggen. Een verversing
+        van het token (zelfde toestand) doet niets."""
+        ingelogd = self._ingelogd()
+        if ingelogd == self._was_ingelogd:
+            return
+        self._was_ingelogd = ingelogd
+        if ingelogd:
+            # Altijd laden, ook onzichtbaar: het Register heeft de ids voor "in je catalogus" nodig.
+            self._geladen = True
+            self.vernieuwen()
+        else:
+            self.annuleer()
+            self._geladen = False
+            self._wissen()
+            self._in_catalogus(frozenset())
+        self._weergave_bijwerken()
+
+    def vernieuwen(self) -> None:
+        if not self._ingelogd():
+            return
+        self._volgnummer += 1
+        volgnummer = self._volgnummer
+        self.bezig = True
+        self._zet_status(BEZIG)
+        self._regel = {}
+        self.vernieuwen_knop.setEnabled(False)
+        client = self._client
+
+        def werk(task: QgsTask):
+            # Buiten de hoofdthread: geen widgets aanraken.
+            return catalog.projects(client), catalog.entities(client), catalog.delivery(client)
+
+        def klaar(fout: BaseException | None, resultaat) -> None:
+            self._klaar(volgnummer, fout, resultaat)
+
+        self._beheer.start("motomo: projecten laden", werk, klaar)
+
+    def annuleer(self) -> None:
+        """Lopende taken afbreken (dock gesloten); een latere terugroep raakt het tabblad niet meer."""
+        self._beheer.annuleer()  # een lopende AHN-uitsnede blijft lopen: hij is lang en eenmalig
+        self._volgnummer += 1
+        self.bezig = False
+        self.gebied_bezig = False
+        self.zet_op_bezig = False
+        self.controle_bezig = False
+        self._controle_nummer += 1
+        if not self._projecten:
+            self._geladen = False
+        self._zet_status("")
+        self.vernieuwen_knop.setEnabled(True)
+        self._knoppen_bijwerken()
+
+    def sluit(self) -> None:
+        """Bij unload: annuleren en daarna nooit meer een terugroep uitvoeren."""
+        self._beheer.sluit()
+
+    def _klaar(self, volgnummer: int, fout: BaseException | None, resultaat) -> None:
+        # Op de hoofdthread. Een oudere aanvraag is ingehaald: zijn antwoord en zijn fout zijn niet meer van belang.
+        if volgnummer != self._volgnummer:
+            return
+        self.bezig = False
+        self.vernieuwen_knop.setEnabled(True)
+        self._zet_status("")
+        if fout is not None:
+            self._melding(foutmelding(fout))
+            return
+        if resultaat is None:  # de taak is afgebroken
+            return
+        projecten, entiteiten, levering = resultaat
+        self._weergeven(projecten, entiteiten, levering)
+        self._in_catalogus(frozenset(e.entity for e in entiteiten))
+        self._controleer()
+
+    # -- weergave ----------------------------------------------------------------------------------------
+
+    def _weergave_bijwerken(self) -> None:
+        ingelogd = self._ingelogd()
+        for widget in (self.uitleg, self._uit):
+            widget.setVisible(not ingelogd)
+        for widget in (self.boom, self._knoppen, self._opzetten):
+            widget.setVisible(ingelogd)
+        # Een leeg label neemt geen ruimte in.
+        self.status.setVisible(ingelogd and bool(self.status.text()))
+        self.levering.setVisible(ingelogd and bool(self.levering.text()))
+
+    def _zet_status(self, tekst: str) -> None:
+        self.status.setText(tekst)
+        self.status.setVisible(self._ingelogd() and bool(tekst))
+
+    def _wissen(self) -> None:
+        self.boom.clear()
+        self._projecten = {}
+        self._entiteiten = ()
+        self._nieuw = {}
+        self._opnieuw = {}
+        self._regel = {}
+        self.levering.setText("")
+        self._zet_status("")
+
+    def _weergeven(self, projecten: Iterable[Project], entiteiten: Iterable[Entity], levering: Delivery) -> None:
+        entiteiten = tuple(entiteiten)
+        per_naam = {e.entity: e for e in entiteiten}
+        gekozen = self._gekozen_id()
+        nieuw, opnieuw, regel = self._nieuw, self._opnieuw, self._regel
+        self._wissen()
+        self._entiteiten = entiteiten
+        self._nieuw, self._opnieuw, self._regel = nieuw, opnieuw, regel
+        self.levering.setText(levering_tekst(levering))
+        for project in projecten:
+            self._projecten[project.id] = project
+            item = QTreeWidgetItem(self.boom, [project.name, self._projectstand(project)])
+            item.setData(0, PROJECT_ID, project.id)
+            if project.description:
+                item.setToolTip(0, project.description)
+            for naam in project.entities:
+                self._entiteit_item(item, naam, per_naam.get(naam))
+            item.setExpanded(True)
+            if project.id == gekozen:
+                self.boom.setCurrentItem(item)
+        if self.boom.currentItem() is None and self.boom.topLevelItemCount() > 0:
+            # De knoppen werken op het gekozen project: zonder keuze het eerste.
+            self.boom.setCurrentItem(self.boom.topLevelItem(0))
+        self._zet_status("" if self._projecten else GEEN_PROJECTEN)
+        self._weergave_bijwerken()
+        self._knoppen_bijwerken()
+
+    def _entiteit_item(self, ouder: QTreeWidgetItem, naam: str, entiteit: Entity | None) -> None:
+        item = QTreeWidgetItem(ouder, [(entiteit.title if entiteit and entiteit.title else naam), ""])
+        self._stand(item, entiteit.state if entiteit else None)
+        if entiteit is None:
+            return
+        tips = [t for t in (entiteit.source, entiteit.table, entiteit.state and entiteit.state.updated_at) if t]
+        item.setToolTip(0, "\n".join(tips))
+        for aspect in entiteit.aspects:
+            kind = QTreeWidgetItem(item, [aspect.title or aspect.aspect, ""])
+            self._stand(kind, aspect.state)
+
+    @staticmethod
+    def _stand(item: QTreeWidgetItem, state) -> None:
+        tekst, soort = fill_label(state)
+        item.setText(1, tekst)
+        item.setForeground(1, QBrush(QColor(KLEUREN[soort])))
+
+    # -- knoppen -----------------------------------------------------------------------------------------
+
+    def _gekozen_id(self) -> str | None:
+        items = self.boom.selectedItems() or ([self.boom.currentItem()] if self.boom.currentItem() else [])
+        if not items:
+            return None
+        item = items[0]
+        while item.parent() is not None:
+            item = item.parent()
+        waarde = item.data(0, PROJECT_ID)
+        return waarde if isinstance(waarde, str) else None
+
+    def _gekozen_project(self) -> Project | None:
+        return self._projecten.get(self._gekozen_id() or "")
+
+    def _knoppen_bijwerken(self) -> None:
+        project = self._gekozen_project()
+        nieuw = self._nieuw.get(project.id, 0) if project else 0
+        opnieuw = self._opnieuw.get(project.id, ()) if project else ()
+        self.zet_op.setEnabled(project is not None and not self.zet_op_bezig)
+        self.zet_op.setToolTip(KIES_EERST if project is None else "")
+        self.nieuw.setText(nieuwe_lagen_tekst(nieuw) if nieuw else "")
+        self.nieuw.setVisible(bool(nieuw))
+        self.toevoegen.setVisible(bool(nieuw))
+        self.toevoegen.setEnabled(not self.zet_op_bezig)
+        self.terugzetten.setText(terugzetten_tekst(len(opnieuw)) if opnieuw else "")
+        self.terugzetten.setVisible(bool(opnieuw))
+        self.terugzetten.setEnabled(not self.zet_op_bezig)
+        ingelogd = self._ingelogd()
+        self.kies_regel.setVisible(ingelogd and project is None and bool(self._projecten))
+        regel = self._regel.get(project.id, "") if project else ""
+        self.regel.setText(regel)
+        self.regel.setVisible(ingelogd and bool(regel))
+        self.ahn.setEnabled(project is not None and not self.ahn_bezig)
+        self.ahn.setToolTip(KIES_EERST if project is None else AHN_TIP)
+        if project is None:
+            self.toon_gebied.setEnabled(False)
+            self.toon_gebied.setToolTip(KIES_EERST)
+            self.gebied_aanpassen.setEnabled(False)
+            self.gebied_aanpassen.setToolTip(KIES_EERST)
+            return
+        geen_gebied = project.area_kind == "none"
+        self.toon_gebied.setEnabled(not geen_gebied and not self.gebied_bezig)
+        self.toon_gebied.setToolTip(GEEN_GEBIED_TIP if geen_gebied else "")
+        self.gebied_aanpassen.setEnabled(True)
+        self.gebied_aanpassen.setToolTip("")
+
+    def _projectstand(self, project: Project) -> str:
+        delen = [WERKGEBIED] if project.work_area else []
+        if self._nieuw.get(project.id):
+            delen.append(nieuwe_lagen_tekst(self._nieuw[project.id]))
+        return " · ".join(delen)
+
+    def _standen_bijwerken(self) -> None:
+        for i in range(self.boom.topLevelItemCount()):
+            item = self.boom.topLevelItem(i)
+            project = self._projecten.get(item.data(0, PROJECT_ID))
+            if project is not None:
+                item.setText(1, self._projectstand(project))
+
+    # -- zet op in QGIS en bijhouden ---------------------------------------------------------------------
+
+    def _terugzetten(self) -> None:
+        project = self._gekozen_project()
+        if project is not None and self._opnieuw.get(project.id):
+            self._zet_op(only=self._opnieuw[project.id])
+
+    def _zet_op(self, only: tuple[str, ...] | None = None) -> None:
+        """delivery → db_login → qgis_project in een taak; daarna op de hoofdthread de auth-configuratie en de lagen."""
+        project = self._gekozen_project()
+        if project is None or self.zet_op_bezig or not self._ingelogd():
+            return
+        self.zet_op_bezig = True
+        self._regel.pop(project.id, None)
+        self._knoppen_bijwerken()
+        client = self._client
+
+        def werk(task: QgsTask):
+            # Buiten de hoofdthread: alleen het netwerk, geen QgsProject, lagenboom of QgsAuthManager.
+            levering = catalog.delivery(client)
+            if levering.state == "not-delivering" or not levering.database_id:
+                return levering
+            login = catalog.db_login(client, levering.database_id)
+            return levering.database_id, login, catalog.qgis_project(client, project.id)
+
+        def klaar(fout: BaseException | None, resultaat) -> None:
+            self.zet_op_bezig = False
+            try:
+                if fout is not None:
+                    self._actie_mislukt(project, zet_op_foutmelding(fout))
+                elif isinstance(resultaat, Delivery):
+                    self._actie_mislukt(project, levering_tekst(resultaat) or LEVERING_ONBEKEND)
+                elif resultaat is not None:
+                    database_id, login, qgz = resultaat
+                    self._opzetten_in_project(project, database_id, login, qgz, only)
+            finally:
+                self._knoppen_bijwerken()
+
+        self._beheer.start("motomo: zet op in QGIS", werk, klaar)
+
+    def _opzetten_in_project(self, project: Project, database_id: str, login, qgz: bytes, only) -> None:
+        # Op de hoofdthread: dit raakt QgsAuthManager, QgsProject en de lagenboom.
+        try:
+            authcfg = layers.ensure_db_authcfg(login, database_id)
+            with zonder_crs_van_eerste_laag(self._kaartbrug()):
+                uitkomst = layers.import_layers(
+                    qgz, QgsProject.instance(), project.id, project.name, authcfg, only, entities=self._entiteiten
+                )
+        except Exception as fout:  # noqa: BLE001 - elke fout wordt een melding, nooit een traceback in QGIS
+            if not isinstance(fout, (layers.ProjectFileError, layers.AuthStoreError)):
+                QgsMessageLog.logMessage(f"Zet op in QGIS: {type(fout).__name__}", "motomo", Qgis.MessageLevel.Warning)
+            self._actie_mislukt(project, zet_op_foutmelding(fout))
+            return
+        self._opnieuw[project.id] = uitkomst.offered_again
+        self._nieuw.pop(project.id, None)
+        self._standen_bijwerken()
+        tekst = lagen_toegevoegd(len(uitkomst.added), bool(uitkomst.offered_again))
+        zonder = zonder_laag_tekst(self._zonder_laag(project, qgz))
+        if zonder:
+            tekst = f"{tekst}. {zonder}" if not tekst.endswith(".") else f"{tekst} {zonder}"
+        self._regel[project.id] = tekst
+        self._succes(tekst)
+
+    def _actie_mislukt(self, project: Project, tekst: str) -> None:
+        """Een actie van de gebruiker: de uitleg in de berichtenbalk én als regel bij het project."""
+        self._regel[project.id] = tekst
+        self._melding(tekst)
+
+    def _zonder_laag(self, project: Project, qgz: bytes) -> list[str]:
+        """De titels van de entiteiten van het project waarvoor het .qgz geen laag heeft (op tabelnaam)."""
+        per_naam = {e.entity: e for e in self._entiteiten}
+        van_project = [per_naam[n] for n in project.entities if n in per_naam]
+        return [e.title or e.entity for e in layers.entities_without_layer(layers.read_layers(qgz), van_project)]
+
+    def project_geopend(self) -> None:
+        """Aanroepen als de gebruiker een QGIS-project opent: kijk of er voor een opgezet project nieuwe lagen zijn."""
+        self._nieuw = {}
+        self._opnieuw = {}
+        self._standen_bijwerken()
+        self._knoppen_bijwerken()
+        self._controleer()
+
+    def _controleer(self) -> None:
+        """Haalt het .qgz op van elk project dat in het open QGIS-project staat en telt de nieuwe lagen; voegt niets
+        toe."""
+        if not self._ingelogd() or not self._projecten:
+            return
+        opgezet = layers.project_ids_in(QgsProject.instance())
+        ids = [pid for pid in self._projecten if pid in opgezet]
+        if not ids:
+            return
+        self._controle_nummer += 1
+        nummer = self._controle_nummer
+        self.controle_bezig = True
+        client = self._client
+
+        def werk(task: QgsTask):
+            uit = []
+            for pid in ids:
+                try:
+                    uit.append((pid, catalog.qgis_project(client, pid), None))
+                except (ApiError, NotLoggedIn) as fout:
+                    uit.append((pid, None, fout))
+            return uit
+
+        def klaar(fout: BaseException | None, resultaat) -> None:
+            if nummer != self._controle_nummer:
+                return
+            self.controle_bezig = False
+            # Stil controleren: een weigering komt als regel bij het project, niet in de berichtenbalk.
+            if fout is not None:
+                for pid in ids:
+                    self._regel[pid] = zet_op_foutmelding(fout)
+            for pid, qgz, fout_project in resultaat or ():
+                if fout_project is not None:
+                    self._regel[pid] = zet_op_foutmelding(fout_project)
+                    continue
+                try:
+                    ontbrekend = layers.missing_layers(qgz, QgsProject.instance(), pid)
+                except layers.ProjectFileError as kapot:
+                    self._regel[pid] = str(kapot)
+                    continue
+                weg = set(layers.removed_keys(QgsProject.instance(), pid))
+                self._nieuw[pid] = len([s for s in ontbrekend if s.key not in weg])
+            self._standen_bijwerken()
+            self._knoppen_bijwerken()
+
+        self._beheer.start("motomo: nieuwe lagen zoeken", werk, klaar)
+
+    # -- AHN ---------------------------------------------------------------------------------------------
+
+    def _ahn_openen(self) -> None:
+        project = self._gekozen_project()
+        if project is None or self.ahn_bezig or not self._ingelogd():
+            return
+        dialoog = AhnDialog(project.name, project.area_kind != "none", standaard_map(), self)
+        dialoog.gevraagd.connect(lambda keuze: self._ahn_starten(project, dialoog, keuze))
+        dialoog.rejected.connect(lambda: self._ahn_venster_dicht(dialoog))
+        dialoog.show()
+
+    def _ahn_starten(self, project: Project, dialoog: AhnDialog, keuze: AhnKeuze) -> None:
+        if self.ahn_bezig:
+            return
+        if not keuze.map:
+            dialoog.toon_fout(MAP_ONTBREEKT)
+            return
+        if keuze.gebied == "kaartbeeld":
+            bbox = self._kaartbeeld()
+            if bbox is None:
+                dialoog.toon_fout(KAARTBEELD_ONBEKEND)
+                return
+            gebied: dict = {"bbox": bbox}
+        else:
+            gebied = {"project_id": project.id}
+        taak = AhnTask(self._client, variant=keuze.variant, step_m=keuze.step_m, folder=keuze.map, **gebied)
+        self.ahn_bezig = True
+        self._ahn_aangenomen = False
+        self._ahn = (project, dialoog, taak, keuze)
+        self._regel.pop(project.id, None)
+        dialoog.zet_bezig(True)
+        taak.aangevraagd.connect(self._ahn_aangevraagd)
+        self._beheer.start_taak(taak, self._ahn_klaar, blijft_bij_annuleer=True)
+        self._knoppen_bijwerken()
+
+    def _ahn_venster_dicht(self, dialoog: AhnDialog) -> None:
+        # Alleen het sluiten tijdens het aanvragen breekt af; daarna loopt de taak door op de achtergrond.
+        if self._ahn is not None and self._ahn[1] is dialoog and not self._ahn_aangenomen:
+            self._ahn[2].cancel()
+
+    def _ahn_aangevraagd(self, cutout: Cutout) -> None:
+        # Op de hoofdthread (een signaal van de taak): de dienst heeft de aanvraag aangenomen.
+        if self._ahn is None:
+            return
+        project, dialoog, _taak, keuze = self._ahn
+        self._ahn_aangenomen = True
+        schatting = f"{cutout.estimated_gb:g}".replace(".", ",")
+        tekst = (
+            f"{laagnaam(keuze.variant, keuze.step_m)} aangevraagd (naar schatting {schatting} GB); "
+            "hij verschijnt zodra hij klaar is."
+        )
+        self._regel[project.id] = tekst
+        dialoog.accept()
+        dialoog.deleteLater()
+        self._succes(tekst)
+        self._knoppen_bijwerken()
+
+    def _ahn_klaar(self, fout: BaseException | None, pad) -> None:
+        lopend, self._ahn = self._ahn, None
+        self.ahn_bezig = False
+        try:
+            if lopend is None:
+                return
+            project, dialoog, _taak, keuze = lopend
+            naam = laagnaam(keuze.variant, keuze.step_m)
+            if fout is not None:
+                tekst = ahn_foutmelding(fout, keuze)
+                if not isinstance(fout, (ApiError, NotLoggedIn, UitsnedeFout)):
+                    QgsMessageLog.logMessage(
+                        f"AHN-uitsnede: {type(fout).__name__}", "motomo", Qgis.MessageLevel.Warning
+                    )
+                self._actie_mislukt(project, tekst)
+                if not self._ahn_aangenomen:
+                    dialoog.zet_bezig(False)
+                    dialoog.toon_fout(tekst)
+            elif pad is not None:
+                tekst = f"{naam} toegevoegd: {pad.name}"
+                self._regel[project.id] = tekst
+                self._succes(tekst)
+            elif not self._ahn_aangenomen:  # geannuleerd tijdens het aanvragen
+                dialoog.zet_bezig(False)
+        finally:
+            self._knoppen_bijwerken()
+
+    def _gebied_aanpassen(self) -> None:
+        project = self._gekozen_project()
+        if project is not None:
+            self._open_url(project_url(project.id))
+
+    def _toon_gebied(self) -> None:
+        project = self._gekozen_project()
+        if project is None or project.area_kind == "none" or self.gebied_bezig:
+            return
+        self.gebied_bezig = True
+        self._knoppen_bijwerken()
+        client = self._client
+
+        def werk(task: QgsTask):
+            return catalog.project_shape(client, project.id)
+
+        def klaar(fout: BaseException | None, geometrie) -> None:
+            self.gebied_bezig = False
+            self._knoppen_bijwerken()
+            if fout is not None:
+                self._melding(foutmelding(fout))
+            elif geometrie is None:
+                self._melding(GEEN_GEBIED_MELDING)
+            else:
+                self._gebied_tekenen(project, geometrie)
+
+        self._beheer.start("motomo: gebied ophalen", werk, klaar)
+
+    def _gebied_tekenen(self, project: Project, geometrie: dict) -> None:
+        wkt = geojson_to_wkt(geometrie)
+        vorm = QgsGeometry.fromWkt(wkt) if wkt else QgsGeometry()
+        if vorm.isNull() or vorm.isEmpty():
+            self._melding(ONVERWACHT_GEBIED)
+            return
+        naam = f"motomo: gebied {project.name}"
+        laag = eigen_gebiedslaag(project.id)
+        if laag is None:
+            laag = QgsVectorLayer("MultiPolygon?crs=EPSG:4326", naam, "memory")
+            laag.setCustomProperty(EIGENSCHAP, project.id)
+            QgsProject.instance().addMapLayer(laag)
+        else:
+            laag.setName(naam)
+            laag.dataProvider().truncate()  # alleen de eigen laag van de plugin
+        veld = QgsFeature(laag.fields())
+        veld.setGeometry(vorm)
+        laag.dataProvider().addFeatures([veld])
+        laag.updateExtents()
+        laag.triggerRepaint()
+        self._toon_op_kaart(laag.extent())
+
+
+def eigen_gebiedslaag(project_id: str) -> QgsVectorLayer | None:
+    """De gebiedslaag die de plugin zelf voor dit project maakte, herkend aan een eigenschap."""
+    for laag in QgsProject.instance().mapLayers().values():
+        if laag.customProperty(EIGENSCHAP) == project_id:
+            return laag
+    return None

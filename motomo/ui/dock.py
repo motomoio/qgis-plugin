@@ -1,11 +1,61 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 from qgis.gui import QgsDockWidget
-from qgis.PyQt.QtWidgets import QTabWidget
+from qgis.PyQt.QtWidgets import QTabWidget, QVBoxLayout, QWidget
+
+from .login_panel import LoginPanel
+from .projects_tab import ProjectsTab
+from .register_tab import RegisterTab
 
 
 class MotomoDock(QgsDockWidget):
-    def __init__(self, parent=None):
+    def __init__(
+        self,
+        session,
+        client,
+        melding,
+        kaartbeeld=lambda: None,
+        toon_op_kaart=lambda extent: None,
+        parent=None,
+        succes=None,
+        kaartbrug=lambda: None,
+    ):
         super().__init__("motomo", parent)
         self.setObjectName("MotomoDock")
         self.tabs = QTabWidget(self)
-        self.setWidget(self.tabs)
+        self.register = RegisterTab(client, melding, kaartbeeld, parent=self)
+        self.tabs.addTab(self.register, "Register")
+        self.login = LoginPanel(session, self)
+        self.projecten = ProjectsTab(
+            client,
+            melding,
+            ingelogd=lambda: session.session() is not None,
+            inloggen=self.login.inloggen.click,
+            in_catalogus=self.register.markeer_in_catalogus,
+            toon_op_kaart=toon_op_kaart,
+            kaartbeeld=kaartbeeld,
+            succes=succes,
+            kaartbrug=kaartbrug,
+            parent=self,
+        )
+        self.tabs.addTab(self.projecten, "Mijn projecten")
+        self.login.sessie_gewijzigd.connect(self.projecten.sessie_bijgewerkt)
+        self.login.sessie_verlopen.connect(lambda _: self.projecten.sessie_bijgewerkt())
+        self.projecten.sessie_bijgewerkt()
+        inhoud = QWidget(self)
+        kolom = QVBoxLayout(inhoud)
+        kolom.setContentsMargins(0, 0, 0, 0)
+        kolom.addWidget(self.tabs, 1)
+        kolom.addWidget(self.login)  # de statusregel onderin
+        self.setWidget(inhoud)
+
+    def closeEvent(self, event) -> None:
+        # Een gesloten dock heeft geen lopende aanvragen meer; het tabblad laadt opnieuw bij het volgende tonen.
+        self.register.annuleer()
+        self.projecten.annuleer()
+        super().closeEvent(event)
+
+    def shutdown(self) -> None:
+        """Bij het uitladen van de plugin: alle lopende taken afbreken en niets meer terugkoppelen."""
+        self.register.sluit()
+        self.projecten.sluit()
+        self.login.shutdown()

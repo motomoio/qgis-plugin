@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Pakt de plugin als dist/motomo-<versie>.zip, met alleen de map motomo/. De versie komt uit motomo/metadata.txt.
 set -euo pipefail
 

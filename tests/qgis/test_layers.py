@@ -1,0 +1,595 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Lagen uit het motomo-project overnemen. Zonder echte database: de lagen zijn ongeldig, de tests kijken naar de
+boom, de eigenschappen, de bron en de stijl."""
+
+import re
+import zipfile
+from io import BytesIO
+from pathlib import Path
+
+import pytest
+from qgis.core import (
+    QgsApplication,
+    QgsAuthMethodConfig,
+    QgsCoordinateReferenceSystem,
+    QgsLayerTreeGroup,
+    QgsLayerTreeLayer,
+    QgsProject,
+    QgsSingleSymbolRenderer,
+    QgsSymbol,
+)
+from qgis.PyQt.QtGui import QColor
+
+from motomo.api.catalog import Aspect, Entity
+from motomo.core import layers
+from motomo.core.layers import ImportResult, SourceLayer
+
+FIXTURES = Path(__file__).parent / "fixtures"
+ZONDER_WHEN = (FIXTURES / "zonder-when.qgz").read_bytes()
+REFERENTIE = (FIXTURES / "referentie-4.4.qgz").read_bytes()
+PID = "6f1c1d6a-0000-4000-8000-000000000001"
+ANDER = "6f1c1d6a-0000-4000-8000-000000000002"
+WACHTWOORD = "wachtwoord-dat-nergens-mag-staan"
+AUTHCFG = ""
+
+# De tekenvolgorde van zonder-when.qgs (<custom-order>), met tabel, geometriekolom, naam en groep.
+VERWACHT = [
+    ("meetpunt", "geometrie", "Meetpunt", "Overig"),
+    ("perceel", "geometry", "Perceelnummer", "Kadaster"),
+    ("perceel", "begrenzing", "Perceel", "Kadaster"),
+    ("pand_actueel", "geometrie", "Pand", "BAG"),
+    ("bgt_wegdeel", "geometrie", "Wegdeel", "BGT"),
+    ('Wijk "Oost"', "Geom", "Wijk <'Oost'>", "Overig"),
+    ("perceel__eigendom", "", "eigendom", "Kadaster"),
+    ("pand_actueel__gebruik", "", "gebruik", "Overig"),
+    ("wijk__x", "", "x", "Overig"),
+]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def auth_configuratie():
+    """Een echte Basic-configuratie: met een authcfg-id dat niet bestaat laadt QGIS de lagen niet (gemeten)."""
+    global AUTHCFG
+    manager = QgsApplication.authManager()
+    manager.setMasterPassword("testwachtwoord", True)
+    cfg = QgsAuthMethodConfig("Basic")
+    cfg.setName("motomo test")
+    cfg.setConfig("username", "mila")
+    cfg.setConfig("password", WACHTWOORD)
+    assert manager.storeAuthenticationConfig(cfg)[0]
+    AUTHCFG = cfg.id()
+    yield
+    manager.removeAuthenticationConfig(AUTHCFG)
+
+
+@pytest.fixture
+def project():
+    p = QgsProject.instance()
+    p.clear()
+    volger = layers.RemovalTracker(p)
+    yield p
+    volger.detach()
+    p.clear()
+
+
+# -- hulpjes ---------------------------------------------------------------------------------------------
+
+
+def qgs_van(qgz: bytes) -> str:
+    with zipfile.ZipFile(BytesIO(qgz)) as z:
+        return z.read("motomo.qgs").decode("utf-8")
+
+
+def qgz_van(qgs: str) -> bytes:
+    buf = BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("motomo.qgs", qgs)
+    return buf.getvalue()
+
+
+def met_extra_laag(qgz: bytes) -> bytes:
+    """zonder-when met een kopie van Meetpunt op de tabel `meetpunt_extra`, in de groep Overig."""
+    qgs = qgs_van(qgz)
+    blok = re.search(r"    <maplayer [^>]*>\s*<id>motomo_meetpunt_geometrie</id>.*?</maplayer>\n", qgs, re.S).group(0)
+    nieuw = blok.replace("motomo_meetpunt_geometrie", "motomo_meetpunt_extra_geometrie")
+    nieuw = nieuw.replace('"motomo_data"."meetpunt"', '"motomo_data"."meetpunt_extra"')
+    nieuw = nieuw.replace("<layername>Meetpunt</layername>", "<layername>Meetpunt extra</layername>")
+    qgs = qgs.replace(blok, blok + nieuw)
+    boomregel = re.search(
+        r'      <layer-tree-layer id="motomo_meetpunt_geometrie"[^\n]*\n(.*?</layer-tree-layer>\n)?', qgs, re.S
+    )
+    regel = boomregel.group(0)
+    nieuwe_regel = (
+        regel.replace("motomo_meetpunt_geometrie", "motomo_meetpunt_extra_geometrie")
+        .replace("&quot;meetpunt&quot;", "&quot;meetpunt_extra&quot;")
+        .replace('name="Meetpunt"', 'name="Meetpunt extra"')
+    )
+    qgs = qgs.replace(regel, regel + nieuwe_regel)
+    qgs = qgs.replace(
+        "<item>motomo_meetpunt_geometrie</item>",
+        "<item>motomo_meetpunt_geometrie</item>\n      <item>motomo_meetpunt_extra_geometrie</item>",
+    )
+    return qgz_van(qgs)
+
+
+def met_hoofdgroep(qgz: bytes, naam: str) -> bytes:
+    """zonder-when met alles in één hoofdgroep `naam`, zoals de schrijver van core het project nu maakt; de lagen van
+    Overig staan direct in die hoofdgroep."""
+    import xml.etree.ElementTree as ET
+
+    wortel = ET.fromstring(qgs_van(qgz))
+    boom = wortel.find("layer-tree-group")
+    hoofd = ET.Element("layer-tree-group", {"name": naam, "checked": "Qt::Checked", "expanded": "1"})
+    for kind in [k for k in boom if k.tag == "layer-tree-group"]:
+        boom.remove(kind)
+        if kind.get("name") == "Overig":
+            hoofd.extend(list(kind))
+        else:
+            hoofd.append(kind)
+    boom.insert(0, hoofd)
+    return qgz_van(ET.tostring(wortel, encoding="unicode"))
+
+
+def met_filter(qgz: bytes) -> bytes:
+    """zonder-when met een filter op Wegdeel, zoals de schrijver van core het zet (` sql=` als laatste)."""
+    qgs = qgs_van(qgz)
+    qgs = qgs.replace(
+        '"motomo_data"."bgt_wegdeel" (geometrie)</datasource>',
+        '"motomo_data"."bgt_wegdeel" (geometrie) sql="relatieve_hoogteligging" &gt; 0</datasource>',
+    )
+    qgs = qgs.replace(
+        '&quot;motomo_data&quot;.&quot;bgt_wegdeel&quot; (geometrie)"',
+        '&quot;motomo_data&quot;.&quot;bgt_wegdeel&quot; (geometrie) sql=&quot;relatieve_hoogteligging&quot; &gt; 0"',
+    )
+    return qgz_van(qgs)
+
+
+def motomo_lagen(p, project_id=PID):
+    return [la for la in p.mapLayers().values() if la.customProperty(layers.PROJECT_PROPERTY) == project_id]
+
+
+def per_sleutel(p, project_id=PID):
+    return {la.customProperty(layers.KEY_PROPERTY): la for la in motomo_lagen(p, project_id)}
+
+
+def projectgroepen(p):
+    return [g for g in p.layerTreeRoot().findGroups(True) if g.customProperty(layers.PROJECT_PROPERTY)]
+
+
+def zet_op(p, qgz=ZONDER_WHEN, project_id=PID, naam="Utrecht", **kw):
+    return layers.import_layers(qgz, p, project_id, naam, AUTHCFG, **kw)
+
+
+# -- read_layers -----------------------------------------------------------------------------------------
+
+
+def test_read_layers_geeft_de_lagen_in_tekenvolgorde_met_tabel_naam_en_groep():
+    gelezen = layers.read_layers(ZONDER_WHEN)
+    assert all(isinstance(s, SourceLayer) for s in gelezen)
+    assert [(s.table, s.key.split("|")[1], s.name, s.group) for s in gelezen] == VERWACHT
+    assert [s.key for s in gelezen][:2] == ["meetpunt|geometrie|", "perceel|geometry|"]
+
+
+def test_read_layers_neemt_het_filter_op_in_de_sleutel():
+    wegdeel = next(s for s in layers.read_layers(met_filter(ZONDER_WHEN)) if s.name == "Wegdeel")
+    assert wegdeel.key == 'bgt_wegdeel|geometrie|"relatieve_hoogteligging" > 0'
+
+
+def test_read_layers_van_het_referentieproject_van_qgis_zelf():
+    gelezen = layers.read_layers(REFERENTIE)
+    assert [(s.table, s.name, s.group) for s in gelezen] == [
+        ("meetpunt", "Meetpunt", "Kadaster"),
+        ("perceel", "Perceel", "Kadaster"),
+        ("perceel__eigendom", "Eigendom", None),
+    ]
+
+
+def test_read_layers_weigert_iets_dat_geen_project_is():
+    with pytest.raises(layers.ProjectFileError):
+        layers.read_layers(b"geen zip")
+
+
+# -- eerste keer -----------------------------------------------------------------------------------------
+
+
+def test_de_eerste_keer_komen_alle_lagen_in_een_groep_met_de_projectnaam(project):
+    uitkomst = zet_op(project)
+    assert isinstance(uitkomst, ImportResult)
+    assert list(uitkomst.added) == [s.key for s in layers.read_layers(ZONDER_WHEN)]
+    assert uitkomst.skipped_present == () and uitkomst.offered_again == ()
+    [groep] = projectgroepen(project)
+    assert groep.name() == "Utrecht"
+    assert groep.customProperty(layers.PROJECT_PROPERTY) == PID
+    assert [g.name() for g in groep.children() if isinstance(g, QgsLayerTreeGroup)] == [
+        "BAG",
+        "BGT",
+        "Kadaster",
+        "Overig",
+    ]
+    kadaster = next(g for g in groep.children() if g.name() == "Kadaster")
+    assert [n.name() for n in kadaster.children()] == ["Perceel", "Perceelnummer", "eigendom"]
+    assert len(motomo_lagen(project)) == 9
+
+
+def test_elke_laag_krijgt_de_eigenschappen_en_authcfg_in_de_bron_zonder_login(project):
+    entiteiten = [
+        Entity(
+            "pand",
+            "Pand",
+            "geometrie",
+            "pand_actueel",
+            None,
+            (Aspect("gebruik", "Gebruik", "pand_actueel__gebruik", None),),
+            (),
+        ),
+        Entity("perceel", "Perceel", "begrenzing", "perceel", None, (), ()),
+    ]
+    zet_op(project, entities=entiteiten)
+    lagen = per_sleutel(project)
+    assert lagen["pand_actueel|geometrie|"].customProperty(layers.ENTITY_PROPERTY) == "pand"
+    assert lagen["pand_actueel__gebruik||"].customProperty(layers.ENTITY_PROPERTY) == "pand"
+    assert lagen["perceel|begrenzing|"].customProperty(layers.ENTITY_PROPERTY) == "perceel"
+    assert lagen["meetpunt|geometrie|"].customProperty(layers.ENTITY_PROPERTY) == ""
+    for sleutel, laag in lagen.items():
+        assert laag.customProperty(layers.KEY_PROPERTY) == sleutel
+        assert f"authcfg={AUTHCFG}" in laag.source()
+        assert not re.search(r"\b(user|password)=", laag.source())
+        assert "table=" in laag.source()
+
+
+def test_het_filter_blijft_in_de_bron(project):
+    zet_op(project, met_filter(ZONDER_WHEN))
+    wegdeel = per_sleutel(project)['bgt_wegdeel|geometrie|"relatieve_hoogteligging" > 0']
+    assert wegdeel.source().endswith('sql="relatieve_hoogteligging" > 0')
+
+
+def test_stijlen_en_de_neutrale_renderer_blijven_behouden(project):
+    zet_op(project)
+    lagen = per_sleutel(project)
+    pand = lagen["pand_actueel|geometrie|"]
+    assert pand.renderer().type() == "RuleRenderer"
+    assert len(pand.renderer().rootRule().children()) == 7
+    assert pand.styleManager().styles() == ["Pand standaard", "Pand status"]
+    assert pand.styleManager().currentStyle() == "Pand standaard"
+    wijk = lagen['Wijk "Oost"|Geom|']  # een laag zonder motomo-stijl: de vaste grijze renderer uit het bronproject
+    assert wijk.renderer().type() == "singleSymbol"
+    assert wijk.renderer().symbol().color().name() == bron_kleur_van_wijk()
+
+
+def bron_kleur_van_wijk() -> str:
+    qgs = qgs_van(ZONDER_WHEN)
+    blok = qgs[qgs.index("<id>motomo_wijk_geom</id>") :]
+    blok = blok[: blok.index("</maplayer>")]
+    rgba = re.search(r'<Option type="QString" name="color" value="(\d+),(\d+),(\d+),\d+', blok)
+    return QColor(*(int(x) for x in rgba.groups())).name()
+
+
+def test_de_tekenvolgorde_volgt_het_bronproject_boven_de_lagen_van_de_gebruiker(project):
+    from qgis.core import QgsVectorLayer
+
+    eigen = QgsVectorLayer("Point?crs=EPSG:4326", "Mijn punten", "memory")
+    project.addMapLayer(eigen)
+    zet_op(project)
+    root = project.layerTreeRoot()
+    assert root.hasCustomLayerOrder()
+    namen = [la.name() for la in root.customLayerOrder()]
+    assert namen == ["Meetpunt", "Perceelnummer", "Perceel", "Pand", "Wegdeel", "Wijk <'Oost'>", "Mijn punten"]
+
+
+def test_een_leeg_project_neemt_het_crs_over_en_een_bestaand_project_niet(project):
+    zet_op(project)
+    assert project.crs().authid() == "EPSG:28992"
+
+    project.clear()
+    project.setCrs(QgsCoordinateReferenceSystem("EPSG:3857"))
+    zet_op(project)
+    assert project.crs().authid() == "EPSG:3857"
+
+
+# -- tweede keer en bijhouden ----------------------------------------------------------------------------
+
+
+def test_een_tweede_keer_voegt_niets_toe(project):
+    zet_op(project)
+    aantal = len(project.mapLayers())
+    uitkomst = zet_op(project)
+    assert uitkomst.added == ()
+    assert set(uitkomst.skipped_present) == {s.key for s in layers.read_layers(ZONDER_WHEN)}
+    assert len(project.mapLayers()) == aantal
+    assert len(projectgroepen(project)) == 1
+
+
+def test_hernoemen_en_verplaatsen_door_de_gebruiker_telt_nog_als_aanwezig(project):
+    zet_op(project)
+    [groep] = projectgroepen(project)
+    groep.setName("Mijn naam")
+    pand = per_sleutel(project)["pand_actueel|geometrie|"]
+    pand.setName("Huizen")
+    knoop = project.layerTreeRoot().findLayer(pand.id())
+    project.layerTreeRoot().insertChildNode(0, knoop.clone())
+    knoop.parent().removeChildNode(knoop)
+    assert project.mapLayer(pand.id()) is pand  # verplaatst, niet verwijderd
+
+    uitkomst = zet_op(project)
+    assert uitkomst.added == ()
+    assert len(motomo_lagen(project)) == 9
+    assert pand.name() == "Huizen"
+    assert project.layerTreeRoot().findLayer(pand.id()).parent() is project.layerTreeRoot()
+    assert [g.name() for g in projectgroepen(project)] == ["Mijn naam"]
+
+
+def test_een_gedupliceerde_laag_telt_als_aanwezig(project):
+    zet_op(project)
+    pand = per_sleutel(project)["pand_actueel|geometrie|"]
+    kopie = pand.clone()
+    project.addMapLayer(kopie)
+    assert kopie.customProperty(layers.KEY_PROPERTY) == "pand_actueel|geometrie|"
+    uitkomst = zet_op(project)
+    assert uitkomst.added == ()
+    assert len(motomo_lagen(project)) == 10
+
+
+def test_een_verwijderde_laag_wordt_opnieuw_aangeboden_en_komt_terug_met_only(project):
+    zet_op(project)
+    pand = per_sleutel(project)["pand_actueel|geometrie|"]
+    project.removeMapLayer(pand.id())
+    uitkomst = zet_op(project)
+    assert uitkomst.added == ()
+    assert uitkomst.offered_again == ("pand_actueel|geometrie|",)
+    assert "pand_actueel|geometrie|" not in per_sleutel(project)
+
+    uitkomst = zet_op(project, only=["pand_actueel|geometrie|"])
+    assert uitkomst.added == ("pand_actueel|geometrie|",)
+    terug = per_sleutel(project)["pand_actueel|geometrie|"]
+    assert project.layerTreeRoot().findLayer(terug.id()).parent().name() == "BAG"
+    assert zet_op(project).offered_again == ()  # niet meer als verwijderd onthouden
+
+
+def test_een_gedupliceerde_laag_verwijderen_is_geen_verwijdering(project):
+    zet_op(project)
+    pand = per_sleutel(project)["pand_actueel|geometrie|"]
+    kopie = pand.clone()
+    project.addMapLayer(kopie)
+    project.removeMapLayer(kopie.id())
+    assert zet_op(project).offered_again == ()
+
+
+def test_het_project_sluiten_telt_niet_als_verwijderen(project):
+    zet_op(project)
+    project.clear()
+    assert layers.removed_keys(project, PID) == []
+    zet_op(project)
+    project.removeAllMapLayers()  # de gebruiker haalt alles weg: dat telt wel
+    assert len(zet_op(project).offered_again) == 9
+
+
+def test_een_qgz_met_een_laag_meer_voegt_alleen_die_toe_in_zijn_groep(project):
+    zet_op(project)
+    uitkomst = zet_op(project, met_extra_laag(ZONDER_WHEN))
+    assert uitkomst.added == ("meetpunt_extra|geometrie|",)
+    extra = per_sleutel(project)["meetpunt_extra|geometrie|"]
+    knoop = project.layerTreeRoot().findLayer(extra.id())
+    assert knoop.parent().name() == "Overig"
+    assert knoop.parent().parent() is projectgroepen(project)[0]
+    namen = [n.name() for n in knoop.parent().children()]
+    assert namen.index("Meetpunt extra") == namen.index("Meetpunt") + 1
+    volgorde = [la.name() for la in project.layerTreeRoot().customLayerOrder()]
+    assert volgorde.index("Meetpunt extra") == volgorde.index("Meetpunt") + 1
+    assert len([g for g in projectgroepen(project)[0].children() if g.name() == "Overig"]) == 1
+
+
+def test_missing_layers_geeft_alleen_wat_ontbreekt(project):
+    assert len(layers.missing_layers(ZONDER_WHEN, project, PID)) == 9
+    zet_op(project)
+    assert layers.missing_layers(ZONDER_WHEN, project, PID) == []
+    [extra] = layers.missing_layers(met_extra_laag(ZONDER_WHEN), project, PID)
+    assert extra.key == "meetpunt_extra|geometrie|"
+    assert layers.missing_layers(ZONDER_WHEN, project, ANDER) != []
+
+
+def test_een_bestaande_laag_houdt_de_renderer_van_de_gebruiker(project):
+    zet_op(project)
+    pand = per_sleutel(project)["pand_actueel|geometrie|"]
+    eigen = QgsSingleSymbolRenderer(QgsSymbol.defaultSymbol(pand.geometryType()))
+    pand.setRenderer(eigen)
+    bron = pand.source()
+    zet_op(project, met_extra_laag(ZONDER_WHEN))
+    assert pand.renderer().type() == "singleSymbol"
+    assert pand.source() == bron and pand.name() == "Pand"
+
+
+def test_twee_projecten_met_dezelfde_naam_krijgen_elk_een_eigen_groep(project):
+    zet_op(project, project_id=PID, naam="Utrecht")
+    uitkomst = zet_op(project, project_id=ANDER, naam="Utrecht")
+    assert len(uitkomst.added) == 9
+    groepen = projectgroepen(project)
+    assert sorted(g.customProperty(layers.PROJECT_PROPERTY) for g in groepen) == sorted([PID, ANDER])
+    assert [g.name() for g in groepen] == ["Utrecht", "Utrecht"]
+    assert len(motomo_lagen(project, PID)) == 9 and len(motomo_lagen(project, ANDER)) == 9
+
+
+def test_een_bestaande_projectgroep_wordt_aangevuld_onder_welke_naam_ook(project):
+    zet_op(project)
+    [groep] = projectgroepen(project)
+    groep.setName("Hernoemd")
+    zet_op(project, met_extra_laag(ZONDER_WHEN), naam="Utrecht")
+    assert [g.name() for g in projectgroepen(project)] == ["Hernoemd"]
+
+
+def test_het_referentieproject_van_qgis_zelf_met_een_tabel_buiten_een_groep(project):
+    uitkomst = zet_op(project, REFERENTIE)
+    assert len(uitkomst.added) == 3
+    [groep] = projectgroepen(project)
+    eigendom = per_sleutel(project)["perceel__eigendom||"]
+    assert project.layerTreeRoot().findLayer(eigendom.id()).parent() is groep
+    perceel = per_sleutel(project)["perceel|geometry|"]
+    assert isinstance(project.layerTreeRoot().findLayer(perceel.id()), QgsLayerTreeLayer)
+    assert perceel.styleManager().styles() == ["standaard", "status"]
+
+
+def test_het_wachtwoord_staat_niet_in_het_opgeslagen_project(project, tmp_path):
+    zet_op(project)
+    pad = tmp_path / "proef.qgs"
+    assert project.write(str(pad))
+    inhoud = pad.read_text(encoding="utf-8")
+    assert f"authcfg={AUTHCFG}" in inhoud
+    assert not re.search(r"\b(user|password)=", inhoud)
+    assert WACHTWOORD not in inhoud
+
+
+# -- een hoofdgroep met de projectnaam en opruimen -------------------------------------------------------
+
+
+def test_een_hoofdgroep_met_de_projectnaam_wordt_geen_subgroep(project):
+    zet_op(project, met_hoofdgroep(ZONDER_WHEN, "Gelderland"), naam="Gelderland")
+    [groep] = projectgroepen(project)
+    assert groep.name() == "Gelderland"
+    subgroepen = [k.name() for k in groep.children() if isinstance(k, QgsLayerTreeGroup)]
+    assert subgroepen == ["BAG", "BGT", "Kadaster"]
+    direct = [k.name() for k in groep.children() if isinstance(k, QgsLayerTreeLayer)]
+    assert direct == ["Meetpunt", "Wijk <'Oost'>", "gebruik", "x"]
+
+
+def test_een_hoofdgroep_met_een_andere_naam_blijft_een_subgroep(project):
+    zet_op(project, met_hoofdgroep(ZONDER_WHEN, "Regio"), naam="Gelderland")
+    [groep] = projectgroepen(project)
+    assert [k.name() for k in groep.children() if isinstance(k, QgsLayerTreeGroup)] == [
+        "BAG",
+        "BGT",
+        "Kadaster",
+        "Regio",
+    ]
+
+
+def test_een_al_dubbel_genest_project_krijgt_niets_erbij_en_niets_verplaatst(project):
+    # Zoals de plugin het eerder deed: de hoofdgroep van het bronproject als subgroep in de projectgroep.
+    bron = met_hoofdgroep(ZONDER_WHEN, "Gelderland")
+    zet_op(project, bron, naam="Gelderland")
+    [groep] = projectgroepen(project)
+    dubbel = groep.addGroup("Gelderland")
+    for knoop in [k for k in groep.children() if isinstance(k, QgsLayerTreeLayer)]:
+        dubbel.addChildNode(knoop.clone())
+        groep.removeChildNode(knoop)
+    voor = boom_beeld(project)
+    uitkomst = zet_op(project, bron, naam="Gelderland")
+    assert uitkomst.added == ()
+    assert boom_beeld(project) == voor
+
+
+def boom_beeld(project):
+    def loop(knoop, pad):
+        for kind in knoop.children():
+            if isinstance(kind, QgsLayerTreeGroup):
+                yield from loop(kind, pad + (kind.name(),))
+            else:
+                yield pad + (kind.name(),)
+
+    return list(loop(project.layerTreeRoot(), ()))
+
+
+def test_een_fout_na_het_laden_laat_geen_tijdelijke_groep_en_geen_verwijderingen_achter(project, monkeypatch):
+    def stuk(*a, **kw):
+        raise RuntimeError("stuk")
+
+    monkeypatch.setattr(layers, "_verplaats", stuk)
+    with pytest.raises(RuntimeError):
+        zet_op(project)
+    assert [g.name() for g in project.layerTreeRoot().findGroups(True)] in ([], ["Utrecht"])
+    assert motomo_lagen(project) == []
+    assert layers.removed_keys(project, PID) == []
+
+
+def test_een_fout_bij_de_tekenvolgorde_ruimt_de_tijdelijke_groep_op(project, monkeypatch):
+    def stuk(*a, **kw):
+        raise RuntimeError("stuk")
+
+    monkeypatch.setattr(layers, "_tekenvolgorde", stuk)
+    with pytest.raises(RuntimeError):
+        zet_op(project)
+    assert "motomo" not in [g.name() for g in project.layerTreeRoot().findGroups(True)]
+
+
+# -- entiteiten zonder laag ------------------------------------------------------------------------------
+
+
+def test_entiteiten_zonder_laag_op_tabelnaam_met_aspecten():
+    bronlagen = layers.read_layers(ZONDER_WHEN)
+    entiteiten = [
+        Entity("pand", "Pand", "geometrie", "pand_actueel", None, (), ()),  # tabel in het project
+        Entity("x", "Iets", None, "ander", None, (Aspect("a", "A", "wijk__x", None),), ()),  # via een aspecttabel
+        Entity("fauna", "Faunavoorzieningen", "geometrie", "faunavoorziening", None, (), ()),
+        Entity("leeg", "Nog niet gevuld", None, None, None, (), ()),  # geen tabel: niets te zeggen
+        Entity("zonder_titel", None, "geometrie", "zonder_titel", None, (), ()),
+    ]
+    assert [e.entity for e in layers.entities_without_layer(bronlagen, entiteiten)] == ["fauna", "zonder_titel"]
+
+
+# -- de login op de database -----------------------------------------------------------------------------
+
+
+def db_login(wachtwoord=WACHTWOORD, gebruiker="mila_r"):
+    from motomo.api.catalog import DbLogin
+
+    return DbLogin(gebruiker, wachtwoord, "data-utrecht.db.motomo.nl", 5432, "data", "verify-full")
+
+
+def basic(authcfg):
+    cfg = QgsAuthMethodConfig()
+    ok, cfg = QgsApplication.authManager().loadAuthenticationConfig(authcfg, cfg, True)
+    assert ok
+    return cfg
+
+
+def test_ensure_db_authcfg_maakt_een_basic_configuratie_met_de_login():
+    authcfg = layers.ensure_db_authcfg(db_login(), "db-test-1")
+    try:
+        cfg = basic(authcfg)
+        assert cfg.method() == "Basic"
+        assert cfg.name() == "motomo data-utrecht.db.motomo.nl"
+        assert cfg.config("username") == "mila_r"
+        assert cfg.config("password") == WACHTWOORD
+    finally:
+        QgsApplication.authManager().removeAuthenticationConfig(authcfg)
+
+
+def test_een_nieuw_wachtwoord_werkt_dezelfde_configuratie_bij():
+    eerste = layers.ensure_db_authcfg(db_login(), "db-test-2")
+    try:
+        tweede = layers.ensure_db_authcfg(db_login("nieuw-geheim"), "db-test-2")
+        assert tweede == eerste
+        assert basic(eerste).config("password") == "nieuw-geheim"
+        namen = [QgsApplication.authManager().availableAuthMethodConfigs()[i].name() for i in [eerste]]
+        assert namen == ["motomo data-utrecht.db.motomo.nl"]
+    finally:
+        QgsApplication.authManager().removeAuthenticationConfig(eerste)
+
+
+def test_een_weggehaalde_configuratie_wordt_opnieuw_gemaakt():
+    eerste = layers.ensure_db_authcfg(db_login(), "db-test-3")
+    QgsApplication.authManager().removeAuthenticationConfig(eerste)
+    tweede = layers.ensure_db_authcfg(db_login(), "db-test-3")
+    try:
+        assert basic(tweede).config("password") == WACHTWOORD
+    finally:
+        QgsApplication.authManager().removeAuthenticationConfig(tweede)
+
+
+def test_het_wachtwoord_staat_niet_in_qsettings():
+    from qgis.PyQt.QtCore import QSettings
+
+    authcfg = layers.ensure_db_authcfg(db_login(), "db-test-4")
+    try:
+        instellingen = QSettings()
+        for sleutel in instellingen.allKeys():
+            assert WACHTWOORD not in str(instellingen.value(sleutel))
+    finally:
+        QgsApplication.authManager().removeAuthenticationConfig(authcfg)
+
+
+def test_zonder_bruikbare_kluis_een_fout_zonder_het_wachtwoord(monkeypatch):
+    manager = QgsApplication.authManager()
+    monkeypatch.setattr(manager.__class__, "storeAuthenticationConfig", lambda self, cfg, overwrite=False: (False, cfg))
+    with pytest.raises(layers.AuthStoreError) as fout:
+        layers.ensure_db_authcfg(db_login(), "db-test-5")
+    assert WACHTWOORD not in str(fout.value)
+    assert "hoofdwachtwoord" in str(fout.value)

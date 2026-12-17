@@ -1,22 +1,76 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
+from qgis.core import QgsProject
 from qgis.PyQt.QtCore import Qt
 
+from .api.client import ApiClient
+from .api.transport import QgisTransport
+from .auth.oauth import OAuthSession
+from .auth.store import QgsAuthStore
+from .core.layers import RemovalTracker
+from .core.tls import ensure_tls_roots
 from .ui.dock import MotomoDock
+from .ui.login_panel import BrowserOpener
+from .ui.projects_tab import zoom_naar_wgs84
+from .ui.register_tab import kaartbeeld_wgs84
 
 
 class MotomoPlugin:
     def __init__(self, iface):
         self.iface = iface
         self.dock = None
+        self.session = None
+        self._browser = None
+        self._volger = None
 
     def initGui(self):
-        self.dock = MotomoDock(self.iface.mainWindow())
+        ensure_tls_roots()  # vóór de eerste verbinding van een laag
+        self._volger = RemovalTracker(QgsProject.instance())
+        self._browser = BrowserOpener()
+        transport = QgisTransport()
+        self.session = OAuthSession(transport, QgsAuthStore(), self._browser)
+        self.dock = MotomoDock(
+            self.session,
+            ApiClient(transport, self.session),
+            self._melding,
+            self._kaartbeeld,
+            self._toon_op_kaart,
+            self.iface.mainWindow(),
+            succes=self._succes,
+            kaartbrug=self.iface.layerTreeCanvasBridge,
+        )
         self.iface.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.dock)
+        QgsProject.instance().readProject.connect(self._project_geopend)
+
+    def _melding(self, tekst):
+        self.iface.messageBar().pushWarning("motomo", tekst)
+
+    def _succes(self, tekst):
+        self.iface.messageBar().pushSuccess("motomo", tekst)
+
+    def _project_geopend(self, *_):
+        if self.dock is not None:
+            self.dock.projecten.project_geopend()
+
+    def _kaartbeeld(self):
+        return kaartbeeld_wgs84(self.iface.mapCanvas())
+
+    def _toon_op_kaart(self, extent):
+        zoom_naar_wgs84(self.iface.mapCanvas(), extent)
 
     def unload(self):
+        if self._volger is not None:
+            self._volger.detach()
+            self._volger = None
         if self.dock is None:
             return
+        try:
+            QgsProject.instance().readProject.disconnect(self._project_geopend)
+        except (TypeError, RuntimeError):
+            pass
+        self.dock.shutdown()
         self.iface.removeDockWidget(self.dock)
         self.dock.setParent(None)
         self.dock.deleteLater()
         self.dock = None
+        self.session = None
+        self._browser = None
