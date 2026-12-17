@@ -3,12 +3,13 @@
 
 from __future__ import annotations
 
+import html
 import math
 from collections.abc import Iterable
 from typing import Callable
 
 from qgis.core import QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsProject, QgsTask
-from qgis.PyQt.QtCore import Qt, QTimer
+from qgis.PyQt.QtCore import QEvent, QSize, Qt, QTimer, pyqtSignal
 from qgis.PyQt.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -18,13 +19,16 @@ from qgis.PyQt.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QPushButton,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
 from ..api.client import ApiClient
 from ..api.errors import ApiError
-from ..api.records import Bbox, Record, RecordPage, search
+from ..api.links import aanklikbare_link
+from ..api.records import Bbox, Record, RecordPage, Verwant, search
+from ..core.register_details import als_html, regels
 from ..core.verversing import verversing_label
 from .login_panel import open_url_in_browser
 from .taken import TaakBeheer
@@ -36,6 +40,9 @@ KAARTBEELD_ONBEKEND = (
     'Het kaartbeeld is niet te bepalen, dus er is niet gezocht. Zet "alleen in kaartbeeld" uit om overal te zoeken.'
 )
 SOORTEN = (("Entiteiten", "entiteiten"), ("Bronnen", "bronnen"))
+TOON_DETAILS = "Toon details"
+VERBERG_DETAILS = "Verberg details"
+VERWANT = "verwant:"  # eigen linkdoel voor een verwant item; tekst uit de dienst wordt nooit zo'n link
 
 
 def verversing_tekst(iso: str | None) -> str:
@@ -71,12 +78,48 @@ def kaartbeeld_wgs84(canvas) -> Bbox | None:
         return None
 
 
-class RecordRow(QWidget):
-    """Eén regel in de lijst: titel, verversing, het label "in je catalogus" en de link naar motomo.nl."""
+def _label_html(label: str, waarde_html: str) -> str:
+    return waarde_html if not label else f"<b>{html.escape(label)}:</b> {waarde_html}"
 
-    def __init__(self, record: Record, open_url: Callable[[str], None], parent: QWidget | None = None):
+
+def _verwant_titel(verwanten: tuple[Verwant, ...]) -> str:
+    """ "Bronnen" of "Entiteiten" als alle verwante items in die verzameling staan, anders "Verwant"."""
+    verzamelingen = {v.collection for v in verwanten if v.collection is not None}
+    if len(verzamelingen) == 1:
+        return next(tekst for tekst, id in SOORTEN if id in verzamelingen)
+    return "Verwant"
+
+
+class RecordRow(QWidget):
+    """Eén regel in de lijst: titel, verversing, het label "in je catalogus" en de link naar motomo.nl. Met het
+    pijltje klapt eronder de metadata uit hetzelfde zoekantwoord uit; die wordt pas bij het eerste uitklappen
+    opgebouwd."""
+
+    uitgeklapt = pyqtSignal(bool)
+
+    def __init__(
+        self,
+        record: Record,
+        open_url: Callable[[str], None],
+        parent: QWidget | None = None,
+        toon_verwant: Callable[[Verwant], None] = lambda verwant: None,
+    ):
         super().__init__(parent)
         self.record = record
+        self._open_url = open_url
+        self._toon_verwant = toon_verwant
+        self._regels = regels(record)
+        self.detail: QWidget | None = None
+        self.detail_labels: list[QLabel] = []
+        self.verwant_label: QLabel | None = None
+        self.uitklap = QToolButton(self)
+        self.uitklap.setAutoRaise(True)
+        self.uitklap.setCheckable(True)
+        self.uitklap.setArrowType(Qt.ArrowType.RightArrow)
+        self.uitklap.setToolTip(TOON_DETAILS)
+        self.uitklap.setAccessibleName(TOON_DETAILS)
+        self.uitklap.setHidden(not (self._regels or record.related))
+        self.uitklap.toggled.connect(self._klap)
         self.titel = QLabel(record.title, self)
         lettertype = self.titel.font()
         lettertype.setBold(True)
@@ -94,19 +137,85 @@ class RecordRow(QWidget):
             self.bekijk.clicked.connect(lambda: open_url(url))
         self.setToolTip(record.description)
 
+        boven = QHBoxLayout()
+        boven.setContentsMargins(0, 0, 0, 0)
+        boven.addWidget(self.uitklap, 0, Qt.AlignmentFlag.AlignTop)
+        boven.addWidget(self.titel, 1)
         onder = QHBoxLayout()
         onder.setContentsMargins(0, 0, 0, 0)
         onder.addWidget(self.verversing)
         onder.addWidget(self.in_catalogus)
         onder.addStretch(1)
         onder.addWidget(self.bekijk)
-        kolom = QVBoxLayout(self)
-        kolom.setContentsMargins(4, 2, 4, 2)
-        kolom.addWidget(self.titel)
-        kolom.addLayout(onder)
+        self._kolom = QVBoxLayout(self)
+        self._kolom.setContentsMargins(4, 2, 4, 2)
+        self._kolom.addLayout(boven)
+        self._kolom.addLayout(onder)
+        self._kolom.addStretch(1)  # ruimte over komt onderaan, niet tussen titel en verversing
+        self.breedte_dicht = self.sizeHint().width()
 
     def set_in_catalogus(self, ja: bool) -> None:
         self.in_catalogus.setVisible(ja)
+
+    def _klap(self, open: bool) -> None:
+        if open and self.detail is None:
+            self.detail = self._bouw_detail()
+            self._kolom.insertWidget(self._kolom.count() - 1, self.detail)
+        if self.detail is not None:
+            self.detail.setVisible(open)
+        self.uitklap.setArrowType(Qt.ArrowType.DownArrow if open else Qt.ArrowType.RightArrow)
+        tekst = VERBERG_DETAILS if open else TOON_DETAILS
+        self.uitklap.setToolTip(tekst)
+        self.uitklap.setAccessibleName(tekst)
+        self.uitgeklapt.emit(open)
+
+    def _tekstlabel(self, tekst_html: str, ouder: QWidget) -> QLabel:
+        """Een label met HTML die de plugin zelf maakt; tekst uit de dienst is daarin al geëscapet (`als_html`)."""
+        label = QLabel(ouder)
+        label.setTextFormat(Qt.TextFormat.RichText)
+        label.setText(tekst_html)
+        label.setWordWrap(True)
+        label.setOpenExternalLinks(False)
+        label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.LinksAccessibleByMouse | Qt.TextInteractionFlag.LinksAccessibleByKeyboard
+        )
+        self.detail_labels.append(label)
+        return label
+
+    def _bouw_detail(self) -> QWidget:
+        detail = QWidget(self)
+        kolom = QVBoxLayout(detail)
+        kolom.setContentsMargins(self.uitklap.sizeHint().width(), 0, 0, 4)
+        kolom.setSpacing(2)
+        for label, waarde in self._regels:
+            regel = self._tekstlabel(_label_html(label, als_html(waarde)), detail)
+            regel.linkActivated.connect(self._open_link)
+            kolom.addWidget(regel)
+        if self.record.related:
+            stukken = []
+            for i, verwant in enumerate(self.record.related):
+                titel = html.escape(verwant.title)
+                # Alleen een item met een bekende verzameling is in het register te zoeken.
+                stukken.append(titel if verwant.collection is None else f'<a href="{VERWANT}{i}">{titel}</a>')
+            self.verwant_label = self._tekstlabel(
+                _label_html(_verwant_titel(self.record.related), ", ".join(stukken)), detail
+            )
+            self.verwant_label.linkActivated.connect(self._open_verwant)
+            kolom.addWidget(self.verwant_label)
+        return detail
+
+    def _open_link(self, url: str) -> None:
+        # Nogmaals gecontroleerd: alleen https en mailto, wat er ook in het label terechtkwam.
+        if aanklikbare_link(url):
+            self._open_url(url)
+
+    def _open_verwant(self, doel: str) -> None:
+        nummer = doel[len(VERWANT) :] if doel.startswith(VERWANT) else ""
+        if not nummer.isdigit() or int(nummer) >= len(self.record.related):
+            return
+        verwant = self.record.related[int(nummer)]
+        if verwant.collection is not None:
+            self._toon_verwant(verwant)
 
 
 class RegisterTab(QWidget):
@@ -166,6 +275,41 @@ class RegisterTab(QWidget):
         self.alleen_kaartbeeld.toggled.connect(lambda _: self.tijdklok.start())
         self.meer.clicked.connect(self._meer_laden)
         self.destroyed.connect(self._beheer.sluit)
+        self.lijst.viewport().installEventFilter(self)
+
+    def eventFilter(self, bron, event) -> bool:
+        # Een smaller of breder dock: de uitgeklapte regels krijgen de hoogte die bij de nieuwe breedte past.
+        if bron is self.lijst.viewport() and event.type() == QEvent.Type.Resize:
+            for i in range(self.lijst.count()):
+                item = self.lijst.item(i)
+                rij = self.lijst.itemWidget(item)
+                if rij is not None and rij.uitklap.isChecked():
+                    self._pas_hoogte_aan(item, rij)
+        return super().eventFilter(bron, event)
+
+    def _pas_hoogte_aan(self, item: QListWidgetItem, rij: RecordRow) -> None:
+        """Dicht de hoogte van toen; open de hoogte bij de breedte die de regel krijgt. De breedte blijft die van de
+        dichte regel, zodat lange details afbreken in plaats van de lijst breder te maken."""
+        hoogte = rij.sizeHint().height()
+        if rij.uitklap.isChecked() and rij.hasHeightForWidth():
+            breedte = max(self.lijst.viewport().width(), rij.breedte_dicht)
+            hoogte = max(rij.minimumSizeHint().height(), rij.heightForWidth(breedte))
+        item.setSizeHint(QSize(rij.breedte_dicht, hoogte))
+
+    def toon_verwant(self, verwant: Verwant) -> None:
+        """Zoekt precies het verwante item (`ids`) in zijn verzameling; zoekveld en keuzelijst tonen dat item."""
+        soorten = [id for _, id in SOORTEN]
+        if verwant.collection not in soorten:
+            return
+        for widget in (self.zoek, self.soort):
+            widget.blockSignals(True)
+        try:
+            self.soort.setCurrentIndex(soorten.index(verwant.collection))
+            self.zoek.setText(verwant.id)
+        finally:
+            for widget in (self.zoek, self.soort):
+                widget.blockSignals(False)
+        self._zoeken(0, {"collection": verwant.collection, "q": "", "bbox": None, "ids": (verwant.id,)})
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
@@ -253,12 +397,13 @@ class RegisterTab(QWidget):
         self._status_bijwerken()
 
     def _toevoegen(self, record: Record) -> None:
-        rij = RecordRow(record, self._open_url)
+        rij = RecordRow(record, self._open_url, toon_verwant=self.toon_verwant)
         self._markeer(rij)
         item = QListWidgetItem(self.lijst)
         item.setSizeHint(rij.sizeHint())
         item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsSelectable)
         self.lijst.setItemWidget(item, rij)
+        rij.uitgeklapt.connect(lambda _: self._pas_hoogte_aan(item, rij))
 
     def _status_bijwerken(self) -> None:
         if self._weergegeven is None:
