@@ -19,7 +19,6 @@ import zipfile
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from io import BytesIO
-from xml.etree import ElementTree as ET
 
 from qgis.core import (
     Qgis,
@@ -34,7 +33,7 @@ from qgis.core import (
     QgsProject,
     QgsReadWriteContext,
 )
-from qgis.PyQt.QtXml import QDomDocument
+from qgis.PyQt.QtXml import QDomDocument, QDomElement
 
 from ..api.catalog import DbLogin, Entity
 from . import tls
@@ -138,30 +137,36 @@ def _verwijderd_pad(project_id: str) -> str:
 
 def _lees(qgz: bytes) -> list[_Bronlaag]:
     qgs = _qgs_tekst(qgz)
-    try:
-        wortel = ET.fromstring(qgs)
-    except ET.ParseError as fout:
-        raise ProjectFileError("Het QGIS-project is geen geldige XML.") from fout
+    doc = QDomDocument()
+    resultaat = doc.setContent(qgs)
+    # PyQt5 geeft een tuple (ok, melding, regel, kolom), PyQt6 een ParseResult dat als bool te lezen is.
+    if not (resultaat[0] if isinstance(resultaat, tuple) else bool(resultaat)):
+        raise ProjectFileError("Het QGIS-project is geen geldige XML.")
+    wortel = doc.documentElement()
     bronnen = {}
-    for laag in wortel.iter("maplayer"):
-        lid = laag.findtext("id")
+    for laag in _elementen(doc.elementsByTagName("maplayer")):
+        lid = _kindtekst(laag, "id")
         if lid:
-            bronnen[lid] = (laag.findtext("datasource") or "", laag.findtext("layername") or "")
-    boom = wortel.find("layer-tree-group")
+            bronnen[lid] = (_kindtekst(laag, "datasource"), _kindtekst(laag, "layername"))
+    boom = _kind(wortel, "layer-tree-group")
     if boom is None:
         raise ProjectFileError("Het QGIS-project heeft geen lagenboom.")
     in_boom: list[tuple[str, tuple[str, ...]]] = []
 
-    def loop(groep, pad: tuple[str, ...]) -> None:
-        for kind in groep:
-            if kind.tag == "layer-tree-group":
-                loop(kind, pad + (kind.get("name") or "",))
-            elif kind.tag == "layer-tree-layer" and kind.get("id") in bronnen:
-                in_boom.append((kind.get("id"), pad))
+    def loop(groep: QDomElement, pad: tuple[str, ...]) -> None:
+        for kind in _elementen(groep.childNodes()):
+            if kind.tagName() == "layer-tree-group":
+                loop(kind, pad + (kind.attribute("name"),))
+            elif kind.tagName() == "layer-tree-layer" and kind.attribute("id") in bronnen:
+                in_boom.append((kind.attribute("id"), pad))
 
     loop(boom, ())
-    volgorde = boom.find("custom-order")
-    eerst = [i.text for i in volgorde.iter("item")] if volgorde is not None and volgorde.get("enabled") == "1" else []
+    volgorde = _kind(boom, "custom-order")
+    eerst = (
+        [i.text() for i in _elementen(volgorde.elementsByTagName("item"))]
+        if volgorde is not None and volgorde.attribute("enabled") == "1"
+        else []
+    )
     plaats = {lid: n for n, (lid, _) in enumerate(in_boom)}
     groep_van = dict(in_boom)
     ids = [lid for lid in eerst if lid in plaats] + [lid for lid, _ in in_boom if lid not in set(eerst)]
@@ -174,6 +179,24 @@ def _lees(qgz: bytes) -> list[_Bronlaag]:
         bron = SourceLayer(sleutel, uri.table(), naam, pad[-1] if pad else None)
         uit.append(_Bronlaag(lid, bron, plaats[lid], pad))
     return uit
+
+
+def _elementen(knopen) -> list[QDomElement]:
+    """De elementen uit een QDomNodeList, in documentvolgorde."""
+    return [k.toElement() for k in (knopen.at(n) for n in range(knopen.count())) if k.isElement()]
+
+
+def _kind(element: QDomElement, tag: str) -> QDomElement | None:
+    """Het eerste directe kindelement met deze tag, of None."""
+    for kind in _elementen(element.childNodes()):
+        if kind.tagName() == tag:
+            return kind
+    return None
+
+
+def _kindtekst(element: QDomElement, tag: str) -> str:
+    kind = _kind(element, tag)
+    return kind.text() if kind is not None else ""
 
 
 def _qgs_tekst(qgz: bytes) -> str:
