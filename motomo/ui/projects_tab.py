@@ -141,6 +141,66 @@ ZONDER_SERVICE = (
 ZONDER_SERVICE_REGEL = "Zonder vaste certificaatinstelling (zie het logboek)."
 
 
+# Een laag die niet geladen kon worden komt niet in het project (motomoio/core#4431); de melding zegt waarom.
+ONBEREIKBAAR = "Geen lagen toegevoegd: de database is niet bereikbaar of weigerde de login. Probeer het later opnieuw."
+REDEN_ONBEREIKBAAR = "de database is niet bereikbaar of weigerde de login. Probeer het later opnieuw"
+REDEN_GEEN_TABEL = "de data staat nog niet in je database"
+REDEN_ONGELDIG = "QGIS kon de laag niet laden (zie het logboek)"
+
+
+def namen_tekst(namen: list[str]) -> str:
+    """ "A, B, C en 2 andere": hooguit drie namen, elk hooguit 40 tekens."""
+    korte = [korte_titel(n) for n in namen]
+    if len(korte) > 3:
+        return f"{', '.join(korte[:3])} en {len(korte) - 3} andere"
+    return ", ".join(korte)
+
+
+def overgeslagen_tekst(uitkomst: layers.ImportResult, namen: dict[str, str]) -> str:
+    """Wat er werd overgeslagen en waarom, of leeg. `namen`: de laagnaam per sleutel uit het .qgz."""
+    delen = []
+    if uitkomst.missing_table:
+        lijst = namen_tekst([namen.get(k, k) for k in uitkomst.missing_table])
+        delen.append(f"{len(uitkomst.missing_table)} overgeslagen omdat de data nog niet in je database staat: {lijst}")
+    if uitkomst.not_valid:
+        n = len(uitkomst.not_valid)
+        lijst = namen_tekst([namen.get(k, k) for k in uitkomst.not_valid])
+        delen.append(
+            f"{n} overgeslagen omdat QGIS {'de laag' if n == 1 else 'ze'} niet kon laden: {lijst} (zie het logboek)"
+        )
+    return "; ".join(delen)
+
+
+def zet_op_tekst(uitkomst: layers.ImportResult, namen: dict[str, str], weggehaald: bool = False) -> str:
+    """De uitkomst van Zet op: "2 lagen toegevoegd; 1 overgeslagen omdat de data nog niet in je database staat:
+    Drones." Zonder overgeslagen lagen als voorheen (`lagen_toegevoegd`)."""
+    if uitkomst.unreachable:
+        return ONBEREIKBAAR
+    overgeslagen = overgeslagen_tekst(uitkomst, namen)
+    if not overgeslagen:
+        return lagen_toegevoegd(len(uitkomst.added), weggehaald)
+    toegevoegd = lagen_toegevoegd(len(uitkomst.added)) if uitkomst.added else "Geen lagen toegevoegd"
+    return f"{toegevoegd}; {overgeslagen}."
+
+
+def entiteit_tekst(titel: str, uitkomst: layers.ImportResult, namen: dict[str, str]) -> str:
+    """De uitkomst van "Toevoegen" bij één entiteit, ook als er iets werd overgeslagen."""
+    redenen = [
+        r
+        for r, ja in (
+            (REDEN_ONBEREIKBAAR, uitkomst.unreachable),
+            (REDEN_GEEN_TABEL, uitkomst.missing_table),
+            (REDEN_ONGELDIG, uitkomst.not_valid),
+        )
+        if ja
+    ]
+    if not redenen:
+        return entiteit_toegevoegd(titel, len(uitkomst.added))
+    if not uitkomst.added:
+        return f"{titel}: niet toegevoegd; {'; '.join(redenen)}."
+    return f"{titel}: {zet_op_tekst(uitkomst, namen)}"
+
+
 def lagen_toegevoegd(n: int, weggehaald: bool = False) -> str:
     """`weggehaald`: er ontbreken lagen die de gebruiker eerder weghaalde (daar is de knop om ze terug te zetten)."""
     if n == 0:
@@ -687,32 +747,77 @@ class ProjectsTab(QWidget):
                     self._actie_mislukt(project, levering_tekst(resultaat) or LEVERING_ONBEKEND)
                 elif resultaat is not None:
                     database_id, login, qgz = resultaat
-                    if entiteit is None:
-                        self._opzetten_in_project(project, database_id, login, qgz, only)
-                    else:
-                        self._entiteit_opzetten(project, database_id, login, qgz, entiteit)
+                    authcfg = self._login_bewaren(project, database_id, login)
+                    if authcfg is not None:
+                        self._database_controleren(project, authcfg, qgz, only, entiteit)
             finally:
                 self._knoppen_bijwerken()
 
         self._beheer.start("motomo: zet op in QGIS", werk, klaar)
 
-    def _importeer(self, project: Project, database_id: str, login, qgz: bytes, only) -> layers.ImportResult | None:
-        """Op de hoofdthread: dit raakt QgsAuthManager, QgsProject en de lagenboom. None na een fout (die is dan al
-        gemeld)."""
+    def _login_bewaren(self, project: Project, database_id: str, login) -> str | None:
+        """Op de hoofdthread (QgsAuthManager): de auth-configuratie en de service. None na een fout (al gemeld)."""
         try:
-            authcfg = layers.ensure_db_authcfg(login, database_id)
-            with zonder_crs_van_eerste_laag(self._kaartbrug()):
-                return layers.import_layers(
-                    qgz, QgsProject.instance(), project.id, project.name, authcfg, only, entities=self._entiteiten
-                )
+            return layers.ensure_db_authcfg(login, database_id)
         except Exception as fout:  # noqa: BLE001 - elke fout wordt een melding, nooit een traceback in QGIS
-            if not isinstance(fout, (layers.ProjectFileError, layers.AuthStoreError)):
-                QgsMessageLog.logMessage(f"Zet op in QGIS: {type(fout).__name__}", "motomo", Qgis.MessageLevel.Warning)
-            self._actie_mislukt(project, zet_op_foutmelding(fout))
+            self._importfout(project, fout)
             return None
 
-    def _opzetten_in_project(self, project: Project, database_id: str, login, qgz: bytes, only) -> None:
-        uitkomst = self._importeer(project, database_id, login, qgz, only)
+    def _database_controleren(self, project: Project, authcfg: str, qgz: bytes, only, entiteit: str | None) -> None:
+        """In een taak: kan de login de database bereiken en welke tabellen staan erin (`layers.check_database`). Een
+        database die niet antwoordt houdt zo de taak vast en niet QGIS. Zet op blijft tot het eind bezig."""
+        self.zet_op_bezig = True
+
+        def werk(task: QgsTask):
+            return layers.check_database(qgz, authcfg)
+
+        def klaar(fout: BaseException | None, controle) -> None:
+            self.zet_op_bezig = False
+            try:
+                if fout is not None:
+                    # Onverwacht: laden zoals voorheen; een ongeldige laag gaat er na het laden toch weer uit.
+                    QgsMessageLog.logMessage(
+                        f"Database controleren: {type(fout).__name__}", "motomo", Qgis.MessageLevel.Warning
+                    )
+                    controle = None
+                if entiteit is None:
+                    self._opzetten_in_project(project, authcfg, qgz, only, controle)
+                else:
+                    self._entiteit_opzetten(project, authcfg, qgz, entiteit, controle)
+            finally:
+                self._knoppen_bijwerken()
+
+        self._beheer.start("motomo: database controleren", werk, klaar)
+
+    def _importfout(self, project: Project, fout: BaseException) -> None:
+        if not isinstance(fout, (layers.ProjectFileError, layers.AuthStoreError)):
+            QgsMessageLog.logMessage(f"Zet op in QGIS: {type(fout).__name__}", "motomo", Qgis.MessageLevel.Warning)
+        self._actie_mislukt(project, zet_op_foutmelding(fout))
+
+    def _importeer(
+        self, project: Project, authcfg: str, qgz: bytes, only, controle: layers.DatabaseCheck | None
+    ) -> layers.ImportResult | None:
+        """Op de hoofdthread: dit raakt QgsProject en de lagenboom. None na een fout (die is dan al gemeld)."""
+        try:
+            with zonder_crs_van_eerste_laag(self._kaartbrug()):
+                return layers.import_layers(
+                    qgz,
+                    QgsProject.instance(),
+                    project.id,
+                    project.name,
+                    authcfg,
+                    only,
+                    entities=self._entiteiten,
+                    database=controle,
+                )
+        except Exception as fout:  # noqa: BLE001 - elke fout wordt een melding, nooit een traceback in QGIS
+            self._importfout(project, fout)
+            return None
+
+    def _opzetten_in_project(
+        self, project: Project, authcfg: str, qgz: bytes, only, controle: layers.DatabaseCheck | None
+    ) -> None:
+        uitkomst = self._importeer(project, authcfg, qgz, only, controle)
         if uitkomst is None:
             return
         self._opnieuw[project.id] = uitkomst.offered_again
@@ -720,13 +825,15 @@ class ProjectsTab(QWidget):
         self._standen_bijwerken()
         bronnen = layers.read_layers(qgz)
         self._bron_sleutels[project.id] = sleutels_per_tabel(bronnen)
-        tekst = lagen_toegevoegd(len(uitkomst.added), bool(uitkomst.offered_again))
+        tekst = zet_op_tekst(uitkomst, {s.key: s.name for s in bronnen}, bool(uitkomst.offered_again))
         zonder = zonder_laag_tekst(self._zonder_laag(project, bronnen))
         if zonder:
             tekst = f"{tekst}. {zonder}" if not tekst.endswith(".") else f"{tekst} {zonder}"
         self._afronden(project, tekst, uitkomst)
 
-    def _entiteit_opzetten(self, project: Project, database_id: str, login, qgz: bytes, naam: str) -> None:
+    def _entiteit_opzetten(
+        self, project: Project, authcfg: str, qgz: bytes, naam: str, controle: layers.DatabaseCheck | None
+    ) -> None:
         """Alleen de lagen uit het .qgz op een gevulde tabel van deze entiteit (haar eigen tabel en gevulde
         aspecttabellen), ook als de gebruiker ze eerder weghaalde."""
         entiteit = next((e for e in self._entiteiten if e.entity == naam), None)
@@ -743,7 +850,7 @@ class ProjectsTab(QWidget):
             self._actie_mislukt(project, GEEN_LAAG_VOOR.format(titel))
             return
         weg = set(layers.removed_keys(QgsProject.instance(), project.id))
-        uitkomst = self._importeer(project, database_id, login, qgz, sleutels)
+        uitkomst = self._importeer(project, authcfg, qgz, sleutels, controle)
         if uitkomst is None:
             return
         # De tellingen van Zet op bijhouden: weggehaalde lagen telden als "terugzetten", de rest als nieuw.
@@ -753,13 +860,16 @@ class ProjectsTab(QWidget):
         if project.id in self._nieuw:
             self._nieuw[project.id] = max(0, self._nieuw[project.id] - len(toegevoegd - weg))
         self._standen_bijwerken()
-        self._afronden(project, entiteit_toegevoegd(titel, len(uitkomst.added)), uitkomst)
+        self._afronden(project, entiteit_tekst(titel, uitkomst, {s.key: s.name for s in bronnen}), uitkomst)
 
     def _afronden(self, project: Project, tekst: str, uitkomst: layers.ImportResult) -> None:
         if uitkomst.without_service:
             tekst = f"{tekst} {ZONDER_SERVICE_REGEL}" if tekst.endswith(".") else f"{tekst}. {ZONDER_SERVICE_REGEL}"
         self._regel[project.id] = tekst
-        self._succes(tekst)
+        if uitkomst.missing_table or uitkomst.not_valid or uitkomst.unreachable:
+            self._melding(tekst)  # er ontbreekt iets: een waarschuwing, geen succes
+        else:
+            self._succes(tekst)
         if uitkomst.without_service and not self._zonder_service_gemeld:
             self._zonder_service_gemeld = True  # één keer per sessie in de balk; de regel staat bij elk project
             self._melding(ZONDER_SERVICE)

@@ -6,9 +6,15 @@ DontResolveLayers, de lagen gaan via `QgsLayerDefinition` (een QLR-document) naa
 in de bron van dat document vóór er een laag bestaat die verbinding kan maken. Zo blijven stijl, stijlen, filter en
 naam behouden. De tekenvolgorde (`<custom-order>`) en de groepen zet deze module zelf.
 
+Een laag die na het laden niet geldig is (de tabel bestaat nog niet, de database is niet bereikbaar) komt niet in het
+project en telt nergens als aanwezig (motomoio/core#4431). `check_database` kijkt vooraf, buiten de hoofdthread, of de
+database te bereiken is en welke tabellen de login kan lezen: zo probeert `import_layers` niet tientallen lagen één
+voor één op de hoofdthread tegen een database die niet antwoordt (gemeten: 30 s per laag).
+
 Herkennen gaat alleen op de eigenschappen `motomo/project` en `motomo/key`, nooit op een laag- of groepsnaam. Een
-bestaande laag wordt nooit aangeraakt. `read_layers` en `missing_layers` mogen buiten de hoofdthread (ze lezen alleen
-XML en de lagen van het project); `import_layers` niet: die wijzigt het project.
+bestaande geldige laag wordt nooit aangeraakt; een ongeldige motomo-laag wordt vervangen als de nieuwe wel laadt.
+`read_layers` en `missing_layers` mogen buiten de hoofdthread (ze lezen alleen XML en de lagen van het project);
+`import_layers` niet: die wijzigt het project. `check_database` hoort juist buiten de hoofdthread.
 """
 
 from __future__ import annotations
@@ -31,6 +37,8 @@ from qgis.core import (
     QgsMapLayer,
     QgsMessageLog,
     QgsProject,
+    QgsProviderConnectionException,
+    QgsProviderRegistry,
     QgsReadWriteContext,
 )
 from qgis.PyQt.QtXml import QDomDocument, QDomElement
@@ -70,6 +78,7 @@ class SourceLayer:
     table: str
     name: str
     group: str | None
+    schema: str = ""
 
 
 @dataclass(frozen=True)
@@ -80,6 +89,20 @@ class ImportResult:
     # De lagen kregen de oude bron (sslmode=verify-* zonder service, `tls.service_for`): na een verbroken verbinding
     # kan QGIS ze pas na het herladen van het project weer verbinden (docs/METING.md, "TLS").
     without_service: bool = False
+    # Overgeslagen, niet in het project gezet en niet als toegevoegd geteld (motomoio/core#4431). Bij een volgende
+    # aanroep worden ze gewoon opnieuw geprobeerd.
+    missing_table: tuple[str, ...] = ()  # de controle vond de tabel niet (of de login kan hem niet lezen)
+    not_valid: tuple[str, ...] = ()  # geladen, maar QGIS vond de laag niet geldig
+    unreachable: tuple[str, ...] = ()  # de controle kon de database niet bereiken of de login werd geweigerd
+
+
+@dataclass(frozen=True)
+class DatabaseCheck:
+    """Wat `check_database` zag: of de database met deze login te bereiken is, en welke tabellen (schema, naam) de
+    login kan lezen."""
+
+    reachable: bool
+    tables: frozenset[tuple[str, str]] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -88,6 +111,7 @@ class _Bronlaag:
     source: SourceLayer
     tree_index: int  # plaats in de lagenboom van het bronproject
     group_path: tuple[str, ...] = ()  # de groepen boven de laag in het bronproject, van buiten naar binnen
+    datasource: str = ""
 
 
 # -- lezen -----------------------------------------------------------------------------------------------
@@ -176,8 +200,8 @@ def _lees(qgz: bytes) -> list[_Bronlaag]:
         uri = QgsDataSourceUri(bron)
         sleutel = f"{uri.table()}|{uri.geometryColumn()}|{uri.sql()}"
         pad = groep_van[lid]
-        bron = SourceLayer(sleutel, uri.table(), naam, pad[-1] if pad else None)
-        uit.append(_Bronlaag(lid, bron, plaats[lid], pad))
+        bron_laag = SourceLayer(sleutel, uri.table(), naam, pad[-1] if pad else None, uri.schema())
+        uit.append(_Bronlaag(lid, bron_laag, plaats[lid], pad, bron))
     return uit
 
 
@@ -211,8 +235,49 @@ def _qgs_tekst(qgz: bytes) -> str:
 
 
 def keys_in(project: QgsProject, project_id: str) -> set[str]:
-    """De sleutels (`motomo/key`) van de lagen van dit motomo-project die in het project staan."""
-    return {la.customProperty(KEY_PROPERTY) for la in _motomo_lagen(project, project_id)}
+    """De sleutels (`motomo/key`) van de geldige lagen van dit motomo-project die in het project staan. Een ongeldige
+    laag (uit een versie vóór 0.1.4, of een tabel die verdween) telt niet: Zet op en Toevoegen vervangen hem."""
+    return {la.customProperty(KEY_PROPERTY) for la in _motomo_lagen(project, project_id) if is_valid(la)}
+
+
+def is_valid(laag: QgsMapLayer) -> bool:
+    """Of QGIS de laag kon laden. Eén plek, zodat de tests zonder database hem kunnen vervangen (conftest)."""
+    return laag.isValid()
+
+
+# Alle tabellen, views en materialized views die de login kan lezen, buiten de systeemschema's. Vast, zonder
+# parameters: de tabellen uit het project worden in Python vergeleken.
+TABELLEN_SQL = (
+    "SELECT n.nspname, c.relname FROM pg_catalog.pg_class c "
+    "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+    "WHERE c.relkind IN ('r', 'v', 'm', 'p', 'f') "
+    "AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_toast%' "
+    "AND has_table_privilege(c.oid, 'SELECT')"
+)
+
+
+def check_database(qgz: bytes, authcfg: str) -> DatabaseCheck | None:
+    """Buiten de hoofdthread: verbindt zoals de lagen gaan verbinden (dezelfde service en `authcfg`, `_met_authcfg`)
+    met de database van de eerste PostgreSQL-laag, en vraagt welke tabellen de login kan lezen. Een database die niet
+    antwoordt houdt deze aanroep vast tot de time-out van QGIS (gemeten 30 s); daarom nooit op de hoofdthread. None
+    als het project geen PostgreSQL-laag heeft of QGIS geen PostgreSQL-provider heeft. De fouttekst van QGIS noemt
+    alleen de service en het id van de auth-configuratie, nooit de login."""
+    bron = next((b.datasource for b in _lees(qgz) if "table=" in b.datasource), None)
+    provider = QgsProviderRegistry.instance().providerMetadata("postgres")
+    if bron is None or provider is None:
+        return None
+    verbinding = QgsDataSourceUri(_met_authcfg(bron, authcfg, tls.service_for(authcfg))).connectionInfo(False)
+    try:
+        rijen = provider.createConnection(verbinding, {}).executeSql(TABELLEN_SQL)
+    except QgsProviderConnectionException:
+        return DatabaseCheck(reachable=False)
+    return DatabaseCheck(True, frozenset((str(r[0]), str(r[1])) for r in rijen if len(r) >= 2))
+
+
+def _heeft_tabel(controle: DatabaseCheck, bron: SourceLayer) -> bool:
+    if bron.schema:
+        return (bron.schema, bron.table) in controle.tables
+    return any(tabel == bron.table for _, tabel in controle.tables)  # zonder schema: het zoekpad van de login
 
 
 def _motomo_lagen(project: QgsProject, project_id: str) -> list[QgsMapLayer]:
@@ -231,10 +296,16 @@ def import_layers(
     only: Collection[str] | None = None,
     *,
     entities: Iterable[Entity] = (),
+    database: DatabaseCheck | None = None,
 ) -> ImportResult:
     """Voegt de ontbrekende lagen toe in de groep van het project. Zonder `only` alles wat ontbreekt behalve wat de
     gebruiker weghaalde (dat komt in `offered_again`); met `only` precies die sleutels, ook als ze weggehaald waren.
-    Alleen op de hoofdthread."""
+
+    Met `database` (de uitkomst van `check_database`): is de database niet bereikbaar, dan wordt niets geladen
+    (`unreachable`); een laag op een tabel die de controle niet vond wordt niet geladen (`missing_table`). Een laag
+    die na het laden niet geldig is, gaat er weer uit (`not_valid`). Een ongeldige laag van dit motomo-project met
+    dezelfde sleutel (uit een eerdere versie) wordt vervangen door de nieuwe als die wel geldig is. Alleen op de
+    hoofdthread."""
     bronlagen = _lees(qgz)
     aanwezig = keys_in(project, project_id)
     weg = set(removed_keys(project, project_id))
@@ -249,6 +320,14 @@ def import_layers(
         opnieuw = ()
     if not nieuw:
         return ImportResult((), overgeslagen, opnieuw)
+    if database is not None and not database.reachable:
+        return ImportResult((), overgeslagen, opnieuw, unreachable=tuple(b.source.key for b in nieuw))
+    zonder_tabel: tuple[str, ...] = ()
+    if database is not None:
+        zonder_tabel = tuple(b.source.key for b in nieuw if not _heeft_tabel(database, b.source))
+        nieuw = [b for b in nieuw if b.source.key not in zonder_tabel]
+        if not nieuw:
+            return ImportResult((), overgeslagen, opnieuw, missing_table=zonder_tabel)
 
     leeg = not project.mapLayers() and not project.isDirty()
     entiteit_van = _entiteit_per_tabel(entities)
@@ -260,7 +339,17 @@ def import_layers(
         if not bron.read(pad, Qgis.ProjectReadFlags(Qgis.ProjectReadFlag.DontResolveLayers)):
             raise ProjectFileError("Het QGIS-project kon niet worden gelezen.")
         service = tls.service_for(authcfg)
-        nieuwe_lagen, tijdelijk = _laad(bron, nieuw, project, authcfg, service)
+        geladen, tijdelijk = _laad(bron, nieuw, project, authcfg, service)
+        # Nog zonder motomo-eigenschappen: RemovalTracker telt het weghalen niet als weghalen door de gebruiker.
+        geldig = [is_valid(la) for la in geladen]  # vóór het weghalen: daarna bestaan de ongeldige lagen niet meer
+        ongeldig = tuple(b.source.key for b, ja in zip(nieuw, geldig) if not ja)
+        if ongeldig:
+            project.removeMapLayers([la.id() for la, ja in zip(geladen, geldig) if not ja])
+        nieuw = [b for b, ja in zip(nieuw, geldig) if ja]
+        nieuwe_lagen = [la for la, ja in zip(geladen, geldig) if ja]
+        if not nieuw:
+            project.layerTreeRoot().removeChildNode(tijdelijk)
+            return ImportResult((), overgeslagen, opnieuw, missing_table=zonder_tabel, not_valid=ongeldig)
         if leeg:
             project.setCrs(bron.crs())
             kaartbeeld = bron.viewSettings().defaultViewExtent()
@@ -293,6 +382,7 @@ def import_layers(
         if not gelukt:
             _ruim_op(project, project_id, groep_bestond)
     toegevoegd = tuple(b.source.key for b in nieuw)
+    _vervang_ongeldige(project, project_id, set(toegevoegd), {la.id() for la in nieuwe_lagen})
     if weg & set(toegevoegd):
         project.writeEntry(
             SCOPE, _verwijderd_pad(project_id), [k for k in removed_keys(project, project_id) if k not in toegevoegd]
@@ -300,7 +390,23 @@ def import_layers(
     zonder_service = service is None and any(_controleert_certificaat(la) for la in nieuwe_lagen)
     if zonder_service:
         QgsMessageLog.logMessage(ZONDER_SERVICE_LOG, "motomo", Qgis.MessageLevel.Warning)
-    return ImportResult(toegevoegd, overgeslagen, opnieuw, zonder_service)
+    return ImportResult(toegevoegd, overgeslagen, opnieuw, zonder_service, zonder_tabel, ongeldig)
+
+
+def _vervang_ongeldige(project: QgsProject, project_id: str, sleutels: set[str], nieuw: set[str]) -> None:
+    """Haalt de ongeldige lagen van dit motomo-project met een van deze sleutels weg, nu er een geldige nieuwe staat.
+    Eerst de eigenschappen eraf, zodat RemovalTracker het niet als weghalen door de gebruiker telt. Een geldige laag
+    blijft altijd staan."""
+    oud = [
+        la
+        for la in _motomo_lagen(project, project_id)
+        if la.id() not in nieuw and la.customProperty(KEY_PROPERTY) in sleutels and not is_valid(la)
+    ]
+    for la in oud:
+        for eigenschap in (PROJECT_PROPERTY, KEY_PROPERTY, ENTITY_PROPERTY):
+            la.removeCustomProperty(eigenschap)
+    if oud:
+        project.removeMapLayers([la.id() for la in oud])
 
 
 def _controleert_certificaat(laag: QgsMapLayer) -> bool:
@@ -377,14 +483,7 @@ def _zet_authcfg(doc: QDomDocument, authcfg: str, service: str | None = None) ->
     blijvend `sslrootcert`, zodat de laag na een verbroken verbinding weer verbindt (docs/METING.md, "TLS")."""
 
     def bron(tekst: str) -> str:
-        uri = QgsDataSourceUri(tekst)
-        if service:
-            uri.setConnection(service, uri.database(), "", "", QgsDataSourceUri.SslMode.SslPrefer, authcfg)
-        else:
-            uri.setUsername("")
-            uri.setPassword("")
-            uri.setAuthConfigId(authcfg)
-        return uri.uri(False)
+        return _met_authcfg(tekst, authcfg, service)
 
     bronnen = doc.elementsByTagName("datasource")
     for i in range(bronnen.count()):
@@ -400,6 +499,18 @@ def _zet_authcfg(doc: QDomDocument, authcfg: str, service: str | None = None) ->
         element = boom.at(i).toElement()
         if "table=" in element.attribute("source"):
             element.setAttribute("source", bron(element.attribute("source")))
+
+
+def _met_authcfg(tekst: str, authcfg: str, service: str | None) -> str:
+    """De laagbron met `authcfg` en zonder login; met een service ook zonder host, poort en sslmode (`_zet_authcfg`)."""
+    uri = QgsDataSourceUri(tekst)
+    if service:
+        uri.setConnection(service, uri.database(), "", "", QgsDataSourceUri.SslMode.SslPrefer, authcfg)
+    else:
+        uri.setUsername("")
+        uri.setPassword("")
+        uri.setAuthConfigId(authcfg)
+    return uri.uri(False)
 
 
 def _bestaande_projectgroep(project: QgsProject, project_id: str) -> QgsLayerTreeGroup | None:

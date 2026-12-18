@@ -572,3 +572,93 @@ def test_lagen_zonder_vaste_certificaatinstelling_geven_een_melding_per_sessie_e
     zet_op(o, aantal_meldingen=3)
     assert o.meldingen == [projects_tab.ZONDER_SERVICE]  # één keer per sessie in de balk
     assert o.succes[-1].endswith(projects_tab.ZONDER_SERVICE_REGEL)
+
+
+# -- lagen die niet geladen kunnen worden (motomoio/core#4431) ---------------------------------------------
+
+ALLE_TABELLEN = frozenset(("motomo_data", s.table) for s in layers.read_layers(ZONDER_WHEN))
+
+
+def controle(monkeypatch, *uitkomsten):
+    """`check_database` geeft achtereenvolgens deze uitkomsten; onthoudt in welke thread hij liep."""
+    rij, threads = list(uitkomsten), []
+
+    def check_database(qgz, authcfg):
+        threads.append(threading.current_thread())
+        return rij.pop(0) if len(rij) > 1 else rij[0]
+
+    monkeypatch.setattr(layers, "check_database", check_database)
+    return threads
+
+
+def test_een_laag_op_een_tabel_die_er_nog_niet_is_wordt_overgeslagen_met_een_melding(monkeypatch):
+    threads = controle(monkeypatch, layers.DatabaseCheck(True, ALLE_TABELLEN - {("motomo_data", "meetpunt")}))
+    o = ZetOpOpzet()
+    o.laad()
+    zet_op(o)
+    tekst = "8 lagen toegevoegd; 1 overgeslagen omdat de data nog niet in je database staat: Meetpunt."
+    assert o.meldingen == [tekst] and o.succes == []
+    assert o.tab.regel.text() == tekst
+    assert len(motomo_lagen()) == 8
+    assert "meetpunt|geometrie|" not in layers.keys_in(QgsProject.instance(), PID)
+    assert threads and all(t is not threading.main_thread() for t in threads)
+
+
+def test_een_overgeslagen_laag_komt_er_bij_de_volgende_zet_op_wel(monkeypatch):
+    controle(
+        monkeypatch,
+        layers.DatabaseCheck(True, ALLE_TABELLEN - {("motomo_data", "meetpunt")}),
+        layers.DatabaseCheck(True, ALLE_TABELLEN),
+    )
+    o = ZetOpOpzet()
+    o.laad()
+    zet_op(o)
+    zet_op(o, aantal_meldingen=2)
+    assert o.succes == ["1 laag toegevoegd"]
+    assert len(motomo_lagen()) == 9
+    assert layers.removed_keys(QgsProject.instance(), PID) == []
+
+
+def test_een_onbereikbare_database_geeft_een_melding_en_zet_niets_op(monkeypatch):
+    controle(monkeypatch, layers.DatabaseCheck(reachable=False))
+    o = ZetOpOpzet()
+    o.laad()
+    zet_op(o)
+    assert o.meldingen == [projects_tab.ONBEREIKBAAR] and o.succes == []
+    assert QgsProject.instance().mapLayers() == {}
+    assert not o.tab.zet_op_bezig and o.tab.zet_op.isEnabled()
+
+
+@pytest.mark.echte_lagen
+def test_met_de_echte_controle_is_een_onbekende_host_onbereikbaar():
+    # data-utrecht.db.motomo.invalid bestaat niet: de controle in de werkthread kan niet verbinden.
+    o = ZetOpOpzet()
+    o.laad()
+    zet_op(o)
+    assert o.meldingen == [projects_tab.ONBEREIKBAAR]
+    assert QgsProject.instance().mapLayers() == {}
+
+
+@pytest.mark.echte_lagen
+def test_lagen_die_qgis_niet_kan_laden_worden_overgeslagen_met_een_melding(monkeypatch):
+    # De controle kon niets zeggen (None, zoals na een onverwachte fout); de lagen zijn na het laden ongeldig.
+    monkeypatch.setattr(layers, "check_database", lambda qgz, authcfg: None)
+    o = ZetOpOpzet()
+    o.laad()
+    zet_op(o)
+    assert o.meldingen == [
+        "Geen lagen toegevoegd; 9 overgeslagen omdat QGIS ze niet kon laden: Meetpunt, Perceelnummer, Perceel en "
+        "6 andere (zie het logboek)."
+    ]
+    assert QgsProject.instance().mapLayers() == {}
+
+
+def test_een_fout_in_de_controle_laadt_de_lagen_zoals_voorheen(monkeypatch):
+    def kapot(qgz, authcfg):
+        raise RuntimeError("onverwacht")
+
+    monkeypatch.setattr(layers, "check_database", kapot)
+    o = ZetOpOpzet()
+    o.laad()
+    zet_op(o)
+    assert o.succes == ["9 lagen toegevoegd"]

@@ -41,7 +41,8 @@ jobs:
 
   herverbinden:
     # tests/qgis/test_herverbinden.py tegen een PostGIS met TLS in de QGIS-container zelf (PostgreSQL uit apt, geen
-    # extra image): de lagen van motomo na een verbroken verbinding (docs/METING.md, "TLS").
+    # extra image): de lagen van motomo na een verbroken verbinding (docs/METING.md, "TLS"). En test_ongeldige_laag.py:
+    # Zet op met een tabel die (nog) niet bestaat en een database die niet bereikbaar is (docs/METING.md).
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -58,9 +59,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: scripts/ci/postgis-tls.sh
-      - run: python3 -m pytest -rs tests/qgis/test_herverbinden.py
+      - run: python3 -m pytest -rs tests/qgis/test_herverbinden.py tests/qgis/test_ongeldige_laag.py
       - name: Geen overgeslagen test
-        run: python3 -m pytest -q tests/qgis/test_herverbinden.py | tail -n 1 | grep -v skipped
+        run: python3 -m pytest -q tests/qgis/test_herverbinden.py tests/qgis/test_ongeldige_laag.py | tail -n 1 | grep -v skipped
 
   package:
     runs-on: ubuntu-latest

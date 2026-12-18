@@ -704,3 +704,61 @@ def test_ensure_db_authcfg_lukt_ook_als_de_service_niet_geschreven_kan_worden(se
         assert services.service_for(authcfg) is None
     finally:
         QgsApplication.authManager().removeAuthenticationConfig(authcfg)
+
+
+# -- ongeldige lagen (motomoio/core#4431) ----------------------------------------------------------------
+
+
+@pytest.mark.echte_lagen
+def test_een_laag_die_na_het_laden_ongeldig_is_komt_niet_in_het_project(project):
+    # Geen database (host db.example): elke laag is na het laden ongeldig.
+    uitkomst = zet_op(project)
+    assert uitkomst.added == ()
+    assert set(uitkomst.not_valid) == {s.key for s in layers.read_layers(ZONDER_WHEN)}
+    assert project.mapLayers() == {}
+    assert project.layerTreeRoot().children() == []
+    assert layers.removed_keys(project, PID) == []
+
+
+@pytest.mark.echte_lagen
+def test_een_ongeldige_motomo_laag_telt_niet_als_aanwezig(project, monkeypatch):
+    with monkeypatch.context() as m:
+        m.setattr(layers, "is_valid", lambda laag: True)  # zoals 0.1.3: ongeldige lagen kwamen erin
+        zet_op(project)
+    assert len(motomo_lagen(project)) == 9
+    assert layers.keys_in(project, PID) == set()
+    assert len(layers.missing_layers(ZONDER_WHEN, project, PID)) == 9
+
+
+def test_lagen_op_een_tabel_die_de_controle_niet_vond_worden_niet_geladen(project, monkeypatch):
+    geladen = []
+    echt = layers._laad
+
+    def laad(bron, nieuw, *a, **kw):
+        geladen.extend(b.source.key for b in nieuw)
+        return echt(bron, nieuw, *a, **kw)
+
+    monkeypatch.setattr(layers, "_laad", laad)
+    controle = layers.DatabaseCheck(True, frozenset({("motomo_data", "perceel"), ("public", "meetpunt")}))
+    uitkomst = zet_op(project, database=controle)
+    assert set(uitkomst.added) == {"perceel|geometry|", "perceel|begrenzing|"} == set(geladen)
+    assert len(uitkomst.missing_table) == 7 and "meetpunt|geometrie|" in uitkomst.missing_table
+    assert set(per_sleutel(project)) == {"perceel|geometry|", "perceel|begrenzing|"}
+    assert layers.removed_keys(project, PID) == []
+
+
+def test_een_onbereikbare_database_laadt_niets(project, monkeypatch):
+    monkeypatch.setattr(layers, "_laad", lambda *a, **kw: pytest.fail("geladen zonder database"))
+    uitkomst = zet_op(project, database=layers.DatabaseCheck(reachable=False))
+    assert uitkomst.added == () and len(uitkomst.unreachable) == 9
+    assert project.mapLayers() == {} and project.layerTreeRoot().children() == []
+
+
+def test_een_weggehaalde_laag_die_wordt_overgeslagen_blijft_weggehaald(project):
+    zet_op(project)
+    sleutel = "meetpunt|geometrie|"
+    project.removeMapLayer(per_sleutel(project)[sleutel])
+    controle = layers.DatabaseCheck(True, frozenset())
+    uitkomst = zet_op(project, only=[sleutel], database=controle)
+    assert uitkomst.missing_table == (sleutel,)
+    assert layers.removed_keys(project, PID) == [sleutel]

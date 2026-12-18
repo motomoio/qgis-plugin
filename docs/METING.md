@@ -305,6 +305,33 @@ item van de API of de raster-dienst, geen antwoord met het veld `password`, geen
 GeoTIFF. Ook de items van vóór het herstel waren weg; het opruimen bij het laden werkt dus op een echte cache van
 tienduizenden items.
 
+## Een laag die niet laadt (2026-12-19, motomoio/core#4431)
+
+Gemeten met 0.1.3 in `qgis/qgis:3.44.16` en `qgis/qgis:4.4.0`, tegen de PostGIS van `scripts/ci/postgis-tls.sh`
+(login `meting`, service van de plugin, `verify-full`), met het referentieproject waarin Meetpunt naar een tabel
+`motomo_data.drone` wijst die er niet is. In beide versies hetzelfde:
+
+| geval | `added` | in het project | tijd op de hoofdthread |
+| --- | --- | --- | --- |
+| tabel `drone` bestaat niet, de rest wel | alle 3 | Drones ongeldig, Perceel en Eigendom geldig | 0,6 s (4.4: 0,9 s) |
+| daarna de tabel gemaakt, opnieuw Zet op | niets; alle 3 in `skipped_present` | Drones blijft ongeldig | 0,0 s |
+| verkeerd wachtwoord | alle 3 | alle 3 ongeldig | 0,6 s |
+| poort dicht (`localhost:5998`) | alle 3 | alle 3 ongeldig | 0,07 s |
+| poort neemt aan en antwoordt nooit | alle 3 | alle 3 ongeldig | 90 s: 30 s per laag |
+
+QGIS zet in het logboek (PostGIS, niveau waarschuwing) bij de ontbrekende tabel "Unable to determine table access
+privileges for the "motomo_data"."drone" relation ... relation "motomo_data.drone" does not exist", en bij een
+verbinding die mislukt "Connection to database failed" met de tekst van libpq. `keys_in` telde de ongeldige laag als
+aanwezig, `missing_layers` gaf hem niet meer, en de knop "Toevoegen" stond op "staat al in het project". Wat het
+venster van QGIS daarbij laat zien (de waarschuwing bij de laag in de lagenboom, een balk) is niet gemeten: de images
+draaien zonder QGIS-venster.
+
+De controle die 0.1.4 vooraf doet (`layers.check_database`: `createConnection` van de PostgreSQL-provider met dezelfde
+service en `authcfg` als de lagen, en één `executeSql` op `pg_class`), gemeten in een QgsTask: geeft de tabellen in
+0,2 s; verkeerd wachtwoord en dichte poort geven `QgsProviderConnectionException` in 0,06 en 0,0 s; een poort die
+niet antwoordt geeft die fout na 30 s, in de werkthread. Een verkeerd wachtwoord en een onbereikbare database zijn
+daarbij niet uit elkaar te houden zonder de tekst van libpq te lezen: de melding noemt ze samen.
+
 ## Open
 
 - **QGIS op Windows** (installer): niet gemeten. Te proberen zonder `PGSSLROOTCERT` in de omgeving: geeft "Zet op in

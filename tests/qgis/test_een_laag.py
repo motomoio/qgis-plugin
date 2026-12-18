@@ -365,3 +365,55 @@ def test_lagen_wijzigen_zonder_sessie_doet_niets(monkeypatch):
     for _ in range(10):
         QCoreApplication.processEvents()
     assert keer == []
+
+
+# -- lagen die niet geladen kunnen worden (motomoio/core#4431) ---------------------------------------------
+
+
+def test_toevoegen_op_een_tabel_die_er_nog_niet_is_zet_niets_neer_en_houdt_de_knop(monkeypatch):
+    uitkomsten = [
+        layers.DatabaseCheck(True, frozenset()),
+        layers.DatabaseCheck(True, frozenset({("motomo_data", "meetpunt")})),
+    ]
+    monkeypatch.setattr(layers, "check_database", lambda qgz, authcfg: uitkomsten.pop(0))
+    o = opzet()
+    klik(o, "meetpunt")
+    assert o.meldingen == ["Meetpunt: niet toegevoegd; de data staat nog niet in je database."]
+    assert motomo_lagen() == []
+    assert knop(o, "meetpunt").isEnabled()
+    klik(o, "meetpunt")
+    assert o.succes == ["Meetpunt: 1 laag toegevoegd"]
+    assert tabellen() == ["meetpunt"]
+    assert layers.removed_keys(QgsProject.instance(), PID) == []
+
+
+def test_een_ongeldige_laag_uit_een_eerdere_versie_krijgt_de_knop_en_wordt_vervangen(monkeypatch):
+    o = opzet()
+    klik(o, "meetpunt")
+    [oud] = motomo_lagen()
+    ongeldig = {oud.id()}  # de oude laag wordt weggehaald: daarna bestaat het object niet meer
+    monkeypatch.setattr(layers, "is_valid", lambda laag: laag.id() not in ongeldig)  # alleen de oude laag is kapot
+    o.tab._lagen_bijwerken()
+    assert knop(o, "meetpunt").isEnabled()
+    klik(o, "meetpunt")
+    assert o.succes[-1] == "Meetpunt: 1 laag toegevoegd"
+    [nieuw] = motomo_lagen()
+    assert nieuw.id() not in ongeldig
+    assert layers.removed_keys(QgsProject.instance(), PID) == []
+    assert item(o, "meetpunt").text(1) == projects_tab.AL_IN_PROJECT
+
+
+def test_een_geldige_laag_van_de_gebruiker_blijft_staan_naast_een_vervangen_laag(monkeypatch):
+    o = opzet()
+    klik(o, "pand")
+    klik(o, "meetpunt", aantal=1)
+    lagen_voor = {la.customProperty(layers.KEY_PROPERTY): la.id() for la in motomo_lagen()}
+    ongeldig = {lagen_voor["meetpunt|geometrie|"]}
+    monkeypatch.setattr(layers, "is_valid", lambda laag: laag.id() not in ongeldig)
+    o.tab._zet_op()
+    pomp(lambda: not o.tab.zet_op_bezig and o.succes[-1] != "Meetpunt: 1 laag toegevoegd")
+    na = {la.customProperty(layers.KEY_PROPERTY): la.id() for la in motomo_lagen()}
+    assert na["meetpunt|geometrie|"] != lagen_voor["meetpunt|geometrie|"]
+    assert na["pand_actueel|geometrie|"] == lagen_voor["pand_actueel|geometrie|"]
+    assert na["pand_actueel__gebruik||"] == lagen_voor["pand_actueel__gebruik||"]
+    assert len([la for la in motomo_lagen() if la.customProperty(layers.KEY_PROPERTY) == "meetpunt|geometrie|"]) == 1
