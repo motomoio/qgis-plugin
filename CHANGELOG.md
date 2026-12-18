@@ -2,6 +2,13 @@
 
 Het formaat volgt [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/); versies volgen [SemVer](https://semver.org/lang/nl/).
 
+## 0.1.3
+
+- Mijn projecten: bij het gekozen project staat bij elke gevulde entiteit die nog niet in je QGIS-project staat de knop
+  "Toevoegen". Die zet alleen de laag van die entiteit (en van haar gevulde aspecten) in het geopende project, met
+  dezelfde stijl, groep en verbinding als "Zet op in QGIS". Een entiteit die nog niet gevuld is krijgt geen knop; de
+  stand zegt waarom. Staat de laag er al, dan staat er "staat al in het project". "Zet op in QGIS" werkt als voorheen.
+
 ## 0.1.2
 
 - Register: met het pijltje voor een item klap je de details uit: licentie, bronhouder en verstrekker, thema's,
