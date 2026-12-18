@@ -57,7 +57,7 @@ Elke bronfile begint met `# SPDX-License-Identifier: GPL-2.0-or-later`. De plugi
 ## Een release maken
 
 1. Zet `version` in `motomo/metadata.txt` op de nieuwe versie, vul `changelog` daar in en voeg een kopje toe aan `CHANGELOG.md`. Merge naar `main`.
-2. Zet de tag en push hem: `git tag v0.1.1 && git push origin v0.1.1`. De tag moet gelijk zijn aan `v` + `version`; anders breekt `release.yml` af.
+2. Zet de tag en push hem: `git tag v0.1.2 && git push origin v0.1.2`. De tag moet gelijk zijn aan `v` + `version`; anders breekt `release.yml` af.
 3. `release.yml` draait de tests (die van `ci.yml`), pakt de zip en maakt er een GitHub-release van. Is het geheim `QGIS_PLUGINS_TOKEN` gezet, dan uploadt de workflow de zip daarna naar plugins.qgis.org; anders slaat die stap over en eindigt de workflow bij de GitHub-release.
 4. Een beheerder van plugins.qgis.org keurt de versie goed, na een automatische beveiligingscontrole. Dat kan van minuten tot dagen duren.
 

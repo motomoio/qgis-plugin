@@ -5,7 +5,7 @@ from fakes import FakeTokens, FakeTransport, json_response
 from motomo import config
 from motomo.api.client import ApiClient
 from motomo.api.errors import ApiError
-from motomo.api.records import Record, RecordPage, search
+from motomo.api.records import Contact, Record, RecordPage, Verwant, search
 
 LANDELIJK = {
     "type": "Polygon",
@@ -75,6 +75,7 @@ def test_twee_records_met_matched_en_volgende_pagina():
         web_url="https://motomo.nl/data/pand",
         related_ids=("bag", "bgt"),
         bbox=(3.2, 50.75, 7.22, 53.7),
+        related=(Verwant("bronnen", "bag", "bag"), Verwant("bronnen", "bgt", "bgt")),
     )
     assert tweede.keywords == () and tweede.update_frequency is None and tweede.related_ids == ()
 
@@ -189,3 +190,129 @@ def test_alleen_een_https_link_naar_de_website_wordt_getoond(href, verwacht):
     }
     c, _ = client(antwoord([kaal], matched=1))
     assert search(c, "entiteiten").items[0].web_url == verwacht
+
+
+# --- metadata uit het zoekantwoord (records-json.ts, recordProperties en recordLinks in motomoio/core) ---
+
+VOLLEDIG = {
+    "license": "CC-BY-4.0",
+    "rights": "Bron: Kadaster",
+    "contacts": [
+        {"organization": "Kadaster", "roles": ["custodian", "owner"]},
+        {"organization": "PDOK", "roles": ["distributor"]},
+    ],
+    "themes": [
+        {
+            "scheme": "https://motomo.example/data",
+            "concepts": [{"id": "gebouwen", "title": "Gebouwen"}, {"id": "adressen"}],
+        }
+    ],
+    "updateFrequency": "P1D",
+    "actuality": "wekelijks",
+    "history": "voorkomens",
+    "historySince": "2020-03-01",
+    "coverage": "zes provincies",
+}
+
+
+def een_record(eigenschappen=None, links=(), **kw):
+    kaal = {
+        "id": "pand",
+        "type": "Feature",
+        "geometry": None,
+        "properties": {"title": "Pand", **(eigenschappen or {})},
+        "links": list(links),
+        **kw,
+    }
+    c, _ = client(antwoord([kaal], matched=1))
+    return search(c, "entiteiten").items[0]
+
+
+def test_metadata_wordt_gelezen():
+    record = een_record(
+        VOLLEDIG,
+        links=[
+            {"rel": "related", "href": "https://api.example/records/collections/bronnen/items/bag", "title": "BAG"},
+            {"rel": "related", "href": "https://api.example/records/collections/bronnen/items/brk%20x", "title": ""},
+        ],
+    )
+    assert record.license == "CC-BY-4.0"
+    assert record.rights == "Bron: Kadaster"
+    assert record.contacts == (
+        Contact("Kadaster", ("custodian", "owner")),
+        Contact("PDOK", ("distributor",)),
+    )
+    assert record.themes == ("Gebouwen", "adressen")  # zonder titel het id
+    assert (record.actuality, record.history, record.history_since, record.coverage) == (
+        "wekelijks",
+        "voorkomens",
+        "2020-03-01",
+        "zes provincies",
+    )
+    assert record.related == (
+        Verwant("bronnen", "bag", "BAG"),
+        Verwant("bronnen", "brk x", "brk x"),  # gecodeerd id terug, zonder titel het id
+    )
+    assert record.related_ids == ("bag", "brk x")
+
+
+def test_zonder_metadata_blijven_de_velden_leeg():
+    record = een_record()
+    assert record.license is None and record.rights is None
+    assert record.contacts == () and record.themes == () and record.related == ()
+    assert record.actuality is None and record.history is None
+    assert record.history_since is None and record.coverage is None
+
+
+@pytest.mark.parametrize(
+    "eigenschappen",
+    [
+        {"license": 5, "rights": ["x"], "actuality": {}, "history": 1, "historySince": 2020, "coverage": None},
+        {"license": "", "rights": "  ", "actuality": "", "history": "", "historySince": "", "coverage": ""},
+        {"contacts": "Kadaster", "themes": {"concepts": []}},
+        {"contacts": [None, 5, {"organization": 3}, {"organization": " "}, {"roles": ["owner"]}], "themes": [None, 4]},
+        {"themes": [{"concepts": "x"}, {"concepts": [None, {"id": 5}, {"title": ""}]}]},
+    ],
+)
+def test_metadata_van_verkeerde_vorm_wordt_weggelaten(eigenschappen):
+    record = een_record(eigenschappen)
+    assert record.title == "Pand"
+    assert record.license is None and record.rights is None
+    assert record.contacts == () and record.themes == ()
+    assert record.actuality is None and record.history is None
+    assert record.history_since is None and record.coverage is None
+
+
+def test_contact_met_rollen_van_verkeerde_vorm_houdt_de_organisatie():
+    record = een_record(
+        {"contacts": [{"organization": "Kadaster", "roles": "owner"}, {"organization": "X", "roles": [1]}]}
+    )
+    assert record.contacts == (Contact("Kadaster", ()), Contact("X", ()))
+
+
+def test_verwant_met_een_onbekende_verzameling_houdt_alleen_titel_en_id():
+    record = een_record(
+        links=[
+            {"rel": "related", "href": "https://api.example/elders/bag", "title": "BAG"},
+            {"rel": "related", "href": 5},
+            {"rel": "related", "title": "zonder href"},
+            "geen link",
+        ]
+    )
+    assert record.related == (Verwant(None, "bag", "BAG"),)
+
+
+def test_zoeken_op_ids():
+    c, transport = client(antwoord([], matched=0))
+    search(c, "bronnen", ids=("bag", "brk x"))
+    assert transport.calls[0].url == f"{BASIS}/bronnen/items?limit=50&offset=0&ids=bag,brk%20x"
+
+
+def test_een_kapotte_verwante_href_slaat_alleen_dat_item_over():
+    record = een_record(
+        links=[
+            {"rel": "related", "href": "http://[", "title": "Kapot"},
+            {"rel": "related", "href": "https://api.example/records/collections/bronnen/items/bag", "title": "BAG"},
+        ]
+    )
+    assert record.related == (Verwant("bronnen", "bag", "BAG"),)

@@ -2,6 +2,14 @@
 
 Het formaat volgt [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/); versies volgen [SemVer](https://semver.org/lang/nl/).
 
+## 0.1.2
+
+- Register: met het pijltje voor een item klap je de details uit: licentie, bronhouder en verstrekker, thema's,
+  hoe vaak de bron ververst en hoe actueel de data bij motomo is, historie, afwijkende dekking en de verwante
+  bronnen of entiteiten. Een klik op een verwant item zoekt dat item op. De details komen uit hetzelfde zoekantwoord;
+  uitklappen doet geen extra verzoek.
+- Links en e-mailadressen in die teksten zijn aanklikbaar, alleen als `https:` of `mailto:`.
+
 ## 0.1.1
 
 Dezelfde inhoud als 0.1.0, dat op plugins.qgis.org door de beveiligingsscan werd geweigerd op meerdere Bandit-bevindingen:

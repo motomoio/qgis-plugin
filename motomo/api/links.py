@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import re
+import unicodedata
 from urllib.parse import urlsplit
 
 LOKAAL = ("127.0.0.1", "localhost")  # alleen voor tests en een lokale ontwikkelomgeving
@@ -17,3 +19,28 @@ def veilige_link(url: str) -> bool:
     if delen.scheme == "https":
         return bool(delen.hostname)
     return delen.scheme == "http" and delen.hostname in LOKAAL
+
+
+# De lookbehind laat een reeks alleen op zijn begin proberen en de lengtes zijn begrensd: zonder die twee kost een
+# lange tekst zonder `@` kwadratische tijd, op de hoofdthread.
+E_MAIL = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63})+")
+
+
+def _onzichtbaar(tekst: str) -> bool:
+    """Opmaaktekens (Unicode-categorie Cf), zoals een richtingswissel: in een link verbergen ze waar hij heen gaat."""
+    return any(unicodedata.category(teken) == "Cf" for teken in tekst)
+
+
+def aanklikbare_link(url: str) -> bool:
+    """Wat de plugin in een tekst uit de dienst aanklikbaar maakt: https met een host, of mailto naar één adres
+    zonder verdere velden. Strenger dan `veilige_link`: ook geen http naar deze machine."""
+    if _onzichtbaar(url):
+        return False
+    if url.startswith("mailto:"):
+        return E_MAIL.fullmatch(url[len("mailto:") :]) is not None
+    try:
+        delen = urlsplit(url)
+    except ValueError:
+        return False
+    # Geen gebruiker of wachtwoord: `https://motomo.nl@evil.example` gaat naar evil.example.
+    return delen.scheme == "https" and bool(delen.hostname) and "@" not in delen.netloc
