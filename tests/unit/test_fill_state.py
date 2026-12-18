@@ -73,3 +73,51 @@ def test_gevuld_zonder_aantal():
 
 def test_anders_vult_het_nog():
     assert fill_label(state()) == ("vult nog", "bezig")
+
+
+# -- klare tabellen: wat de knop "Toevoegen" van één entiteit mag neerzetten ---------------------------
+
+
+def entiteit(table="pand", entity_state=None, aspects=()):
+    from motomo.api.catalog import Entity
+
+    return Entity("pand", "Pand", None, table, entity_state, tuple(aspects), ())
+
+
+def aspect(table, aspect_state):
+    from motomo.api.catalog import Aspect
+
+    return Aspect("gebruik", "Gebruik", table, aspect_state)
+
+
+def test_een_gevulde_entiteit_levert_haar_tabel_en_de_gevulde_aspecttabellen():
+    from motomo.core.fill_state import klare_tabellen
+
+    e = entiteit(
+        entity_state=state(filled=True),
+        aspects=[
+            aspect("pand__gebruik", state(filled=True)),
+            aspect("pand__fout", state(filled=True, failed=True)),
+            aspect("pand__wacht", state(update="pending")),
+            aspect(None, state(filled=True)),
+        ],
+    )
+    assert klare_tabellen(e) == ("pand", "pand__gebruik")
+
+
+@pytest.mark.parametrize(
+    "entity_state",
+    [None, state(update="pending"), state(update="running"), state(failed=True), state(), state(idle="no-layers")],
+)
+def test_een_entiteit_die_niet_gevuld_is_levert_niets_ook_niet_met_gevulde_aspecten(entity_state):
+    from motomo.core.fill_state import klare_tabellen
+
+    e = entiteit(entity_state=entity_state, aspects=[aspect("pand__gebruik", state(filled=True))])
+    assert klare_tabellen(e) == ()
+
+
+def test_zonder_entiteit_of_zonder_tabel_niets():
+    from motomo.core.fill_state import klare_tabellen
+
+    assert klare_tabellen(None) == ()
+    assert klare_tabellen(entiteit(table=None, entity_state=state(filled=True))) == ()

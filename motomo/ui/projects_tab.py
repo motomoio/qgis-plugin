@@ -41,7 +41,7 @@ from ..api.client import ApiClient
 from ..api.errors import ApiError, NotLoggedIn
 from ..api.raster import Cutout
 from ..core import layers
-from ..core.fill_state import fill_label
+from ..core.fill_state import fill_label, klare_tabellen
 from ..core.geometry import geojson_to_wkt
 from ..tasks.ahn import MAP_ONTBREEKT, AhnTask, UitsnedeFout, laagnaam
 from .ahn_dialog import KAARTBEELD_ONBEKEND, AhnDialog, AhnKeuze, ahn_foutmelding, standaard_map
@@ -71,6 +71,14 @@ AHN = "AHN"
 AHN_TIP = "Vraag een AHN-hoogtemodel aan voor het gekozen project"
 ZET_OP = "Zet op in QGIS"
 TOEVOEGEN = "Toevoegen"
+EEN_LAAG_TIP = (
+    "Zet alleen deze laag in het geopende QGIS-project, met dezelfde stijl, groep en verbinding als Zet op in QGIS."
+)
+AL_IN_PROJECT = "staat al in het project"
+# Kort: een langere tekst drukt bij 340 px de projectkolom weg (QGIS 3.44). De uitleg staat in de tooltip.
+GEEN_LAAG = "geen laag"
+GEEN_LAAG_TIP = "Het QGIS-project van motomo heeft hier (nog) geen laag voor."
+GEEN_LAAG_VOOR = "Het QGIS-project van motomo heeft nog geen laag voor {}."
 ZET_OP_MISLUKT = "Zet op in QGIS is mislukt."
 # Een weigering bij "Zet op in QGIS", op het veld `code` van het foutlichaam (nooit op status of tekst).
 ZET_OP_UITLEG = {
@@ -90,6 +98,9 @@ KLEUREN = {
     "leeg": "#616161",
 }
 PROJECT_ID = Qt.ItemDataRole.UserRole
+# De naam van de entiteit op haar regel. PyQt6 geeft een enum zonder optelling, PyQt5 een int.
+ENTITEIT = int(getattr(PROJECT_ID, "value", PROJECT_ID)) + 1
+STAND_KOLOM = 1  # de stand, of bij het gekozen project de knop "Toevoegen" van een gevulde entiteit
 
 
 def project_url(project_id: str) -> str:
@@ -135,6 +146,19 @@ def lagen_toegevoegd(n: int, weggehaald: bool = False) -> str:
     if n == 0:
         return "Geen lagen toegevoegd." if weggehaald else "Geen lagen toegevoegd; ze staan er al."
     return "1 laag toegevoegd" if n == 1 else f"{n} lagen toegevoegd"
+
+
+def sleutels_per_tabel(bronnen: Iterable[layers.SourceLayer]) -> dict[str, frozenset[str]]:
+    """Per tabel de sleutels van de lagen erop: één tabel kan meer lagen hebben (ander filter of geometrie)."""
+    uit: dict[str, set[str]] = {}
+    for s in bronnen:
+        uit.setdefault(s.table, set()).add(s.key)
+    return {t: frozenset(k) for t, k in uit.items()}
+
+
+def entiteit_toegevoegd(titel: str, n: int) -> str:
+    """De uitkomst van "Toevoegen" bij één entiteit."""
+    return f"{titel}: {lagen_toegevoegd(n)}" if n else f"{titel} {AL_IN_PROJECT}."
 
 
 TITEL_MAX = 40
@@ -238,6 +262,8 @@ class ProjectsTab(QWidget):
         self._nieuw: dict[str, int] = {}  # per opgezet project: het aantal nieuwe lagen in het .qgz
         self._opnieuw: dict[str, tuple[str, ...]] = {}  # per project: weggehaalde lagen uit de laatste Zet op
         self._regel: dict[str, str] = {}  # per project: de uitkomst van de laatste actie of een stille weigering
+        # Per project, uit het laatst opgehaalde .qgz: per tabel de sleutels van de lagen erop.
+        self._bron_sleutels: dict[str, dict[str, frozenset[str]]] = {}
         self._controle_nummer = 0
         self.bezig = False
         self.gebied_bezig = False
@@ -322,6 +348,14 @@ class ProjectsTab(QWidget):
         self.boom.itemSelectionChanged.connect(self._knoppen_bijwerken)
         self.boom.currentItemChanged.connect(lambda *_: self._knoppen_bijwerken())
         self.destroyed.connect(self._beheer.sluit)
+        # Een laag die de gebruiker weghaalt of toevoegt verandert wat "Toevoegen" bij een entiteit kan. Een project
+        # openen geeft één signaal per laag: de timer maakt van alle signalen uit één ronde één bijwerking.
+        self._lagen_timer = QTimer(self)
+        self._lagen_timer.setSingleShot(True)
+        self._lagen_timer.setInterval(0)
+        self._lagen_timer.timeout.connect(self._lagen_bijwerken)
+        QgsProject.instance().layersAdded.connect(self._lagen_gewijzigd)
+        QgsProject.instance().layersRemoved.connect(self._lagen_gewijzigd)
         self._weergave_bijwerken()
         self._knoppen_bijwerken()
 
@@ -389,6 +423,12 @@ class ProjectsTab(QWidget):
     def sluit(self) -> None:
         """Bij unload: annuleren en daarna nooit meer een terugroep uitvoeren."""
         self._beheer.sluit()
+        self._lagen_timer.stop()
+        for signaal in (QgsProject.instance().layersAdded, QgsProject.instance().layersRemoved):
+            try:
+                signaal.disconnect(self._lagen_gewijzigd)
+            except (TypeError, RuntimeError):
+                pass
 
     def _klaar(self, volgnummer: int, fout: BaseException | None, resultaat) -> None:
         # Op de hoofdthread. Een oudere aanvraag is ingehaald: zijn antwoord en zijn fout zijn niet meer van belang.
@@ -430,6 +470,7 @@ class ProjectsTab(QWidget):
         self._nieuw = {}
         self._opnieuw = {}
         self._regel = {}
+        self._bron_sleutels = {}
         self.levering.setText("")
         self._zet_status("")
 
@@ -437,10 +478,10 @@ class ProjectsTab(QWidget):
         entiteiten = tuple(entiteiten)
         per_naam = {e.entity: e for e in entiteiten}
         gekozen = self._gekozen_id()
-        nieuw, opnieuw, regel = self._nieuw, self._opnieuw, self._regel
+        nieuw, opnieuw, regel, bron = self._nieuw, self._opnieuw, self._regel, self._bron_sleutels
         self._wissen()
         self._entiteiten = entiteiten
-        self._nieuw, self._opnieuw, self._regel = nieuw, opnieuw, regel
+        self._nieuw, self._opnieuw, self._regel, self._bron_sleutels = nieuw, opnieuw, regel, bron
         self.levering.setText(levering_tekst(levering))
         for project in projecten:
             self._projecten[project.id] = project
@@ -462,6 +503,7 @@ class ProjectsTab(QWidget):
 
     def _entiteit_item(self, ouder: QTreeWidgetItem, naam: str, entiteit: Entity | None) -> None:
         item = QTreeWidgetItem(ouder, [(entiteit.title if entiteit and entiteit.title else naam), ""])
+        item.setData(0, ENTITEIT, naam)
         self._stand(item, entiteit.state if entiteit else None)
         if entiteit is None:
             return
@@ -474,8 +516,9 @@ class ProjectsTab(QWidget):
     @staticmethod
     def _stand(item: QTreeWidgetItem, state) -> None:
         tekst, soort = fill_label(state)
-        item.setText(1, tekst)
-        item.setForeground(1, QBrush(QColor(KLEUREN[soort])))
+        item.setText(STAND_KOLOM, tekst)
+        item.setToolTip(STAND_KOLOM, tekst)
+        item.setForeground(STAND_KOLOM, QBrush(QColor(KLEUREN[soort])))
 
     # -- knoppen -----------------------------------------------------------------------------------------
 
@@ -512,6 +555,7 @@ class ProjectsTab(QWidget):
         self.regel.setVisible(ingelogd and bool(regel))
         self.ahn.setEnabled(project is not None and not self.ahn_bezig)
         self.ahn.setToolTip(KIES_EERST if project is None else AHN_TIP)
+        self._entiteitknoppen_bijwerken(project)
         if project is None:
             self.toon_gebied.setEnabled(False)
             self.toon_gebied.setToolTip(KIES_EERST)
@@ -523,6 +567,73 @@ class ProjectsTab(QWidget):
         self.toon_gebied.setToolTip(GEEN_GEBIED_TIP if geen_gebied else "")
         self.gebied_aanpassen.setEnabled(True)
         self.gebied_aanpassen.setToolTip("")
+
+    def _lagen_gewijzigd(self, *_) -> None:
+        """Alleen de timer starten: het werk volgt één keer na deze ronde van de event loop."""
+        if self._ingelogd() and self._projecten:
+            self._lagen_timer.start()
+
+    def _lagen_bijwerken(self) -> None:
+        if self._ingelogd() and self._projecten:
+            self._entiteitknoppen_bijwerken(self._gekozen_project())
+
+    def _entiteitknoppen_bijwerken(self, project: Project | None) -> None:
+        """In de standkolom van elke entiteit van het gekozen project: de knop "Toevoegen" als ze gevuld is en er nog
+        niet staat, "staat al in het project" als ze er staat, anders de stand (die zegt dan waarom). Bij de andere
+        projecten altijd de stand."""
+        gekozen = project.id if project is not None else None
+        per_naam = {e.entity: e for e in self._entiteiten}
+        aanwezig = layers.keys_in(QgsProject.instance(), gekozen) if gekozen else set()
+        bruikbaar = not self.zet_op_bezig and self._ingelogd()
+        for i in range(self.boom.topLevelItemCount()):
+            ouder = self.boom.topLevelItem(i)
+            pid = ouder.data(0, PROJECT_ID)
+            for j in range(ouder.childCount()):
+                item = ouder.child(j)
+                naam = item.data(0, ENTITEIT)
+                entiteit = per_naam.get(naam)
+                soort = self._entiteitsoort(pid, entiteit, aanwezig) if pid == gekozen else None
+                self._zet_entiteitstand(item, naam, entiteit, soort, bruikbaar)
+
+    def _entiteitsoort(self, project_id: str, entiteit: Entity | None, aanwezig: set[str]) -> str | None:
+        """None (niet gevuld), "knop", "erin" of "geen". Met een bekend .qgz: de sleutels van de lagen op de klare
+        tabellen tegen de sleutels in het project, en "geen" als het .qgz er geen laag voor heeft. Zonder (nog nooit
+        opgehaald): op tabel, en de knop zolang niet elke klare tabel een laag heeft."""
+        tabellen = klare_tabellen(entiteit)
+        if not tabellen:
+            return None
+        bekend = self._bron_sleutels.get(project_id)
+        if bekend is None:
+            aanwezige_tabellen = {k.split("|", 1)[0] for k in aanwezig if isinstance(k, str)}
+            return "erin" if all(t in aanwezige_tabellen for t in tabellen) else "knop"
+        sleutels = {k for t in tabellen for k in bekend.get(t, ())}
+        if not sleutels:
+            return "geen"
+        return "erin" if sleutels <= aanwezig else "knop"
+
+    def _zet_entiteitstand(
+        self, item: QTreeWidgetItem, naam: str, entiteit: Entity | None, soort: str | None, bruikbaar: bool
+    ) -> None:
+        bestaand = self.boom.itemWidget(item, STAND_KOLOM)
+        if soort == "knop":
+            item.setText(STAND_KOLOM, "")  # de knop staat erop; de stand blijft in de tooltip
+            if not isinstance(bestaand, QPushButton):
+                bestaand = QPushButton(TOEVOEGEN)
+                bestaand.setToolTip(EEN_LAAG_TIP)
+                bestaand.setAutoDefault(False)
+                bestaand.clicked.connect(lambda _=False, n=naam: self._entiteit_toevoegen(n))
+                self.boom.setItemWidget(item, STAND_KOLOM, bestaand)
+            bestaand.setEnabled(bruikbaar)
+            return
+        if bestaand is not None:
+            self.boom.removeItemWidget(item, STAND_KOLOM)
+        if soort in ("erin", "geen"):
+            item.setText(STAND_KOLOM, AL_IN_PROJECT if soort == "erin" else GEEN_LAAG)
+            stand = fill_label(entiteit.state if entiteit else None)[0]
+            item.setToolTip(STAND_KOLOM, stand if soort == "erin" else f"{stand}. {GEEN_LAAG_TIP}")
+            item.setForeground(STAND_KOLOM, QBrush(QColor(KLEUREN["stil"])))
+        else:
+            self._stand(item, entiteit.state if entiteit else None)
 
     def _projectstand(self, project: Project) -> str:
         delen = [WERKGEBIED] if project.work_area else []
@@ -544,8 +655,13 @@ class ProjectsTab(QWidget):
         if project is not None and self._opnieuw.get(project.id):
             self._zet_op(only=self._opnieuw[project.id])
 
-    def _zet_op(self, only: tuple[str, ...] | None = None) -> None:
-        """delivery → db_login → qgis_project in een taak; daarna op de hoofdthread de auth-configuratie en de lagen."""
+    def _entiteit_toevoegen(self, naam: str) -> None:
+        """ "Toevoegen" bij één entiteit van het gekozen project: dezelfde weg als Zet op, met alleen haar lagen."""
+        self._zet_op(entiteit=naam)
+
+    def _zet_op(self, only: tuple[str, ...] | None = None, entiteit: str | None = None) -> None:
+        """delivery → db_login → qgis_project in een taak; daarna op de hoofdthread de auth-configuratie en de lagen.
+        Met `entiteit` alleen de lagen van die entiteit (`_entiteit_opzetten`)."""
         project = self._gekozen_project()
         if project is None or self.zet_op_bezig or not self._ingelogd():
             return
@@ -571,32 +687,75 @@ class ProjectsTab(QWidget):
                     self._actie_mislukt(project, levering_tekst(resultaat) or LEVERING_ONBEKEND)
                 elif resultaat is not None:
                     database_id, login, qgz = resultaat
-                    self._opzetten_in_project(project, database_id, login, qgz, only)
+                    if entiteit is None:
+                        self._opzetten_in_project(project, database_id, login, qgz, only)
+                    else:
+                        self._entiteit_opzetten(project, database_id, login, qgz, entiteit)
             finally:
                 self._knoppen_bijwerken()
 
         self._beheer.start("motomo: zet op in QGIS", werk, klaar)
 
-    def _opzetten_in_project(self, project: Project, database_id: str, login, qgz: bytes, only) -> None:
-        # Op de hoofdthread: dit raakt QgsAuthManager, QgsProject en de lagenboom.
+    def _importeer(self, project: Project, database_id: str, login, qgz: bytes, only) -> layers.ImportResult | None:
+        """Op de hoofdthread: dit raakt QgsAuthManager, QgsProject en de lagenboom. None na een fout (die is dan al
+        gemeld)."""
         try:
             authcfg = layers.ensure_db_authcfg(login, database_id)
             with zonder_crs_van_eerste_laag(self._kaartbrug()):
-                uitkomst = layers.import_layers(
+                return layers.import_layers(
                     qgz, QgsProject.instance(), project.id, project.name, authcfg, only, entities=self._entiteiten
                 )
         except Exception as fout:  # noqa: BLE001 - elke fout wordt een melding, nooit een traceback in QGIS
             if not isinstance(fout, (layers.ProjectFileError, layers.AuthStoreError)):
                 QgsMessageLog.logMessage(f"Zet op in QGIS: {type(fout).__name__}", "motomo", Qgis.MessageLevel.Warning)
             self._actie_mislukt(project, zet_op_foutmelding(fout))
+            return None
+
+    def _opzetten_in_project(self, project: Project, database_id: str, login, qgz: bytes, only) -> None:
+        uitkomst = self._importeer(project, database_id, login, qgz, only)
+        if uitkomst is None:
             return
         self._opnieuw[project.id] = uitkomst.offered_again
         self._nieuw.pop(project.id, None)
         self._standen_bijwerken()
+        bronnen = layers.read_layers(qgz)
+        self._bron_sleutels[project.id] = sleutels_per_tabel(bronnen)
         tekst = lagen_toegevoegd(len(uitkomst.added), bool(uitkomst.offered_again))
-        zonder = zonder_laag_tekst(self._zonder_laag(project, qgz))
+        zonder = zonder_laag_tekst(self._zonder_laag(project, bronnen))
         if zonder:
             tekst = f"{tekst}. {zonder}" if not tekst.endswith(".") else f"{tekst} {zonder}"
+        self._afronden(project, tekst, uitkomst)
+
+    def _entiteit_opzetten(self, project: Project, database_id: str, login, qgz: bytes, naam: str) -> None:
+        """Alleen de lagen uit het .qgz op een gevulde tabel van deze entiteit (haar eigen tabel en gevulde
+        aspecttabellen), ook als de gebruiker ze eerder weghaalde."""
+        entiteit = next((e for e in self._entiteiten if e.entity == naam), None)
+        titel = korte_titel(entiteit.title or naam) if entiteit is not None else naam
+        try:
+            bronnen = layers.read_layers(qgz)
+        except layers.ProjectFileError as kapot:
+            self._actie_mislukt(project, str(kapot))
+            return
+        self._bron_sleutels[project.id] = sleutels_per_tabel(bronnen)
+        tabellen = set(klare_tabellen(entiteit))
+        sleutels = tuple(s.key for s in bronnen if s.table in tabellen)
+        if not sleutels:
+            self._actie_mislukt(project, GEEN_LAAG_VOOR.format(titel))
+            return
+        weg = set(layers.removed_keys(QgsProject.instance(), project.id))
+        uitkomst = self._importeer(project, database_id, login, qgz, sleutels)
+        if uitkomst is None:
+            return
+        # De tellingen van Zet op bijhouden: weggehaalde lagen telden als "terugzetten", de rest als nieuw.
+        toegevoegd = set(uitkomst.added)
+        if project.id in self._opnieuw:
+            self._opnieuw[project.id] = tuple(k for k in self._opnieuw[project.id] if k not in toegevoegd)
+        if project.id in self._nieuw:
+            self._nieuw[project.id] = max(0, self._nieuw[project.id] - len(toegevoegd - weg))
+        self._standen_bijwerken()
+        self._afronden(project, entiteit_toegevoegd(titel, len(uitkomst.added)), uitkomst)
+
+    def _afronden(self, project: Project, tekst: str, uitkomst: layers.ImportResult) -> None:
         if uitkomst.without_service:
             tekst = f"{tekst} {ZONDER_SERVICE_REGEL}" if tekst.endswith(".") else f"{tekst}. {ZONDER_SERVICE_REGEL}"
         self._regel[project.id] = tekst
@@ -610,11 +769,11 @@ class ProjectsTab(QWidget):
         self._regel[project.id] = tekst
         self._melding(tekst)
 
-    def _zonder_laag(self, project: Project, qgz: bytes) -> list[str]:
+    def _zonder_laag(self, project: Project, bronnen: list[layers.SourceLayer]) -> list[str]:
         """De titels van de entiteiten van het project waarvoor het .qgz geen laag heeft (op tabelnaam)."""
         per_naam = {e.entity: e for e in self._entiteiten}
         van_project = [per_naam[n] for n in project.entities if n in per_naam]
-        return [e.title or e.entity for e in layers.entities_without_layer(layers.read_layers(qgz), van_project)]
+        return [e.title or e.entity for e in layers.entities_without_layer(bronnen, van_project)]
 
     def project_geopend(self) -> None:
         """Aanroepen als de gebruiker een QGIS-project opent: kijk of er voor een opgezet project nieuwe lagen zijn."""
@@ -666,6 +825,7 @@ class ProjectsTab(QWidget):
                     continue
                 weg = set(layers.removed_keys(QgsProject.instance(), pid))
                 self._nieuw[pid] = len([s for s in ontbrekend if s.key not in weg])
+                self._bron_sleutels[pid] = sleutels_per_tabel(layers.read_layers(qgz))
             self._standen_bijwerken()
             self._knoppen_bijwerken()
 

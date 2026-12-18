@@ -3,7 +3,7 @@ name=motomo
 qgisMinimumVersion=3.44
 qgisMaximumVersion=4.99
 description=Browse the motomo Register and load the layers of your motomo projects into QGIS
-version=0.1.2
+version=0.1.3
 author=Motomo BV
 email=info@motomo.nl
 about=Browse the motomo Register (the catalogue of Dutch open and licensed geodata that motomo delivers), sign in with your motomo account and add the layers of your projects to your QGIS project with one click, as PostGIS layers from your hosted database, including a clip of the AHN elevation model. Browsing the Register works without an account; loading layers requires a motomo account. The interface is in Dutch. Experimental: this first version was tested on macOS with QGIS 3.44 and 4.4. Nederlands: bladeren door het Register van motomo, inloggen met je motomo-account en de lagen van je projecten met een druk op de knop in je QGIS-project zetten, inclusief een uitsnede van de AHN.
@@ -15,5 +15,6 @@ icon=icon.png
 experimental=True
 supportsQt6=True
 license=GPL-2.0-or-later
-changelog=0.1.2: the Register shows details per item: licence, source holder, themes, freshness at motomo, history, coverage and related items (click to show them).
+changelog=0.1.3: My projects has an Add button per filled entity that adds only that layer (with its aspects) to the open QGIS project.
+  0.1.2: the Register shows details per item: licence, source holder, themes, freshness at motomo, history, coverage and related items (click to show them).
   0.1.1: first published experimental release with sign-in, the Register, My projects, one-click project setup in QGIS and the AHN clip.
