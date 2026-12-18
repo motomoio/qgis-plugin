@@ -101,7 +101,7 @@ def read_layers(qgz: bytes) -> list[SourceLayer]:
 
 def missing_layers(qgz: bytes, project: QgsProject, project_id: str) -> list[SourceLayer]:
     """De lagen uit het `.qgz` die nog niet in het project staan voor dit motomo-project (ook de weggehaalde)."""
-    aanwezig = _aanwezige_sleutels(project, project_id)
+    aanwezig = keys_in(project, project_id)
     return [s for s in read_layers(qgz) if s.key not in aanwezig]
 
 
@@ -121,12 +121,6 @@ def removed_keys(project: QgsProject, project_id: str) -> list[str]:
     """De sleutels van lagen die de gebruiker uit dit motomo-project weghaalde."""
     waarden, _ = project.readListEntry(SCOPE, _verwijderd_pad(project_id), [])
     return list(waarden)
-
-
-def tables_in(project: QgsProject, project_id: str) -> set[str]:
-    """De tabellen waarvan een laag van dit motomo-project in het project staat (uit `motomo/key`)."""
-    sleutels = _aanwezige_sleutels(project, project_id)
-    return {k.split("|", 1)[0] for k in sleutels if isinstance(k, str) and k}
 
 
 def project_ids_in(project: QgsProject) -> set[str]:
@@ -216,7 +210,8 @@ def _qgs_tekst(qgz: bytes) -> str:
         raise ProjectFileError("Het QGIS-project is geen geldig .qgz.") from fout
 
 
-def _aanwezige_sleutels(project: QgsProject, project_id: str) -> set[str]:
+def keys_in(project: QgsProject, project_id: str) -> set[str]:
+    """De sleutels (`motomo/key`) van de lagen van dit motomo-project die in het project staan."""
     return {la.customProperty(KEY_PROPERTY) for la in _motomo_lagen(project, project_id)}
 
 
@@ -241,7 +236,7 @@ def import_layers(
     gebruiker weghaalde (dat komt in `offered_again`); met `only` precies die sleutels, ook als ze weggehaald waren.
     Alleen op de hoofdthread."""
     bronlagen = _lees(qgz)
-    aanwezig = _aanwezige_sleutels(project, project_id)
+    aanwezig = keys_in(project, project_id)
     weg = set(removed_keys(project, project_id))
     overgeslagen = tuple(b.source.key for b in bronlagen if b.source.key in aanwezig)
     ontbrekend = [b for b in bronlagen if b.source.key not in aanwezig]

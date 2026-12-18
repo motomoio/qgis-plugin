@@ -10,7 +10,16 @@ from qgis.core import QgsApplication, QgsCoordinateReferenceSystem, QgsProject, 
 from qgis.gui import QgsLayerTreeMapCanvasBridge, QgsMapCanvas
 from qgis.PyQt.QtCore import QCoreApplication
 from test_layers import met_extra_laag
-from test_projects_tab import BASIS, ENTITEITEN, PID, Opzet, Routes, pomp, project
+from test_projects_tab import (
+    BASIS,
+    ENTITEITEN,
+    PID,
+    Opzet,
+    Routes,
+    pomp,
+    project,
+    tabs_sluiten,  # noqa: F401 - autouse: de tabs na elke test sluiten
+)
 
 from motomo import config
 from motomo.api.transport import Response

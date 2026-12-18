@@ -3,11 +3,19 @@
 
 import threading
 
-import pytest
 from fakes import json_response
 from qgis.core import QgsProject
+from qgis.PyQt.QtCore import QCoreApplication
 from qgis.PyQt.QtWidgets import QPushButton
-from test_projects_tab import PID, ZONDER, pomp, project, stand
+from test_layers import met_extra_laag
+from test_projects_tab import (
+    PID,
+    ZONDER,
+    pomp,
+    project,
+    stand,
+    tabs_sluiten,  # noqa: F401 - autouse: de tabs na elke test sluiten
+)
 from test_zet_op import (
     ZetOpOpzet,
     ZetOpRoutes,
@@ -49,7 +57,8 @@ PROJECTEN = [
 
 def routes(**kw):
     kw.setdefault("entities", json_response(200, ENTITEITEN))
-    return ZetOpRoutes(projects=json_response(200, PROJECTEN), **kw)
+    kw.setdefault("projects", json_response(200, PROJECTEN))
+    return ZetOpRoutes(**kw)
 
 
 def opzet(**kw):
@@ -101,6 +110,8 @@ def test_een_gevulde_entiteit_die_er_nog_niet_staat_heeft_een_knop_toevoegen_met
     assert item(o, "pand").text(1) == "" and item(o, "pand").toolTip(1) == "gevuld, 1.200 rijen"
     assert "alleen" in k.toolTip() and "Zet op in QGIS" in k.toolTip()
     assert knop(o, "meetpunt").isEnabled()
+    # Het QGIS-project is nog nooit opgehaald: of er een laag voor "weg" is, weet het tabblad nog niet.
+    assert knop(o, "weg").isEnabled()
 
 
 def test_een_entiteit_die_nog_wacht_heeft_geen_knop_en_de_stand_zegt_waarom():
@@ -189,6 +200,7 @@ def test_een_laag_weghalen_maakt_de_knop_weer_bruikbaar():
     klik(o, "meetpunt")
     [laag] = motomo_lagen()
     QgsProject.instance().removeMapLayer(laag.id())
+    pomp(lambda: isinstance(widget(o, "meetpunt"), QPushButton))
     assert knop(o, "meetpunt").isEnabled()
     klik(o, "meetpunt")  # ook een weggehaalde laag komt op deze knop terug
     assert o.succes[-1] == "Meetpunt: 1 laag toegevoegd"
@@ -222,7 +234,17 @@ def test_zonder_laag_in_het_qgis_project_een_melding_en_niets_toegevoegd():
     assert o.meldingen == ["Het QGIS-project van motomo heeft nog geen laag voor Weg."]
     assert motomo_lagen() == []
     assert o.tab.regel.text() == o.meldingen[0]
-    assert widget(o, "weg") is not None  # de weergave blijft werken
+    # Nu het QGIS-project bekend is: geen knop die alleen kan mislukken, wel waarom.
+    assert widget(o, "weg") is None
+    assert item(o, "weg").text(1) == projects_tab.GEEN_LAAG == "geen laag"
+    tip = item(o, "weg").toolTip(1)
+    assert tip.startswith("gevuld, 1.200 rijen") and "QGIS-project van motomo heeft hier (nog) geen laag" in tip
+
+
+def test_na_zet_op_heeft_een_entiteit_zonder_laag_geen_knop():
+    o = opzet()
+    zet_op(o)
+    assert widget(o, "weg") is None and item(o, "weg").text(1) == projects_tab.GEEN_LAAG
 
 
 def test_een_weigering_bij_toevoegen_is_een_melding_zoals_bij_zet_op():
@@ -233,20 +255,113 @@ def test_een_weigering_bij_toevoegen_is_een_melding_zoals_bij_zet_op():
     assert knop(o, "pand").isEnabled()
 
 
-@pytest.mark.parametrize("weggehaald", [False, True])
-def test_toevoegen_houdt_de_tellingen_van_zet_op_bij(weggehaald):
+def test_toevoegen_telt_een_nieuwe_laag_uit_de_controle_af():
+    extra = entiteit("extra", "Extra", "meetpunt_extra", stand())
+    ents = json_response(200, [*ENTITEITEN, extra])
+    projecten = json_response(200, [project(entiteiten=("pand", "meetpunt", "extra"))])
+    o = ZetOpOpzet(routes(entities=ents, projects=projecten))
+    o.laad()
+    zet_op(o)
+    o.routes.antwoorden[f"/projects/{PID}/qgis"] = qgz_antwoord(met_extra_laag(qgz_antwoord().body))
+    o.tab.vernieuwen()
+    pomp(lambda: "nieuwe laag" in o.projecten()[0].text(1))
+    o.kies(0)
+    assert not o.tab.toevoegen.isHidden()
+    klik(o, "extra")
+    assert o.succes[-1] == "Extra: 1 laag toegevoegd"
+    assert o.projecten()[0].text(1) == ""
+    assert o.tab.toevoegen.isHidden()
+
+
+def test_toevoegen_haalt_teruggezette_lagen_van_de_knop_terugzetten_af():
     o = opzet()
     zet_op(o)
     pand = [la for la in motomo_lagen() if la.customProperty(layers.ENTITY_PROPERTY) == "pand"]
     QgsProject.instance().removeMapLayers([la.id() for la in pand])
-    if not weggehaald:
-        # Nieuwe lagen in plaats van weggehaalde: de controle telt ze als nieuw.
-        QgsProject.instance().writeEntry(layers.SCOPE, layers._verwijderd_pad(PID), [])
-        o.tab._nieuw[PID] = 2
-    else:
-        o.tab._opnieuw[PID] = tuple(layers.removed_keys(QgsProject.instance(), PID))
-    o.tab._knoppen_bijwerken()
+    zet_op(o, aantal_meldingen=2)  # biedt de weggehaalde lagen aan om terug te zetten
+    assert o.tab.terugzetten.text() == "2 eerder verwijderde lagen terugzetten"
     klik(o, "pand")
-    assert o.tab._nieuw.get(PID, 0) == 0
-    assert o.tab._opnieuw.get(PID, ()) == ()
-    assert o.tab.toevoegen.isHidden() and o.tab.terugzetten.isHidden()
+    assert o.succes[-1] == "Pand: 2 lagen toegevoegd"
+    assert o.tab.terugzetten.isHidden()
+
+
+# -- twee lagen op één tabel, aspecten en andere projecten ----------------------------------------------
+
+EIGENDOM = {"aspect": "eigendom", "title": "Eigendom", "table": "perceel__eigendom", "state": stand()}
+MET_PERCEEL = [entiteit("perceel", "Perceel", "perceel", stand(), [EIGENDOM]), *ENTITEITEN[2:]]
+
+
+def perceel_opzet():
+    o = opzet(entities=json_response(200, MET_PERCEEL))
+    klik(o, "perceel")
+    assert o.succes == ["Perceel: 3 lagen toegevoegd"]
+    return o
+
+
+def namen():
+    return sorted(la.name() for la in motomo_lagen())
+
+
+def test_een_van_twee_lagen_op_een_tabel_weghalen_brengt_de_knop_terug():
+    o = perceel_opzet()
+    assert item(o, "perceel").text(1) == projects_tab.AL_IN_PROJECT
+    [nummer] = [la for la in motomo_lagen() if la.name() == "Perceelnummer"]
+    QgsProject.instance().removeMapLayer(nummer.id())
+    pomp(lambda: isinstance(widget(o, "perceel"), QPushButton))
+    klik(o, "perceel")
+    assert o.succes[-1] == "Perceel: 1 laag toegevoegd"
+    assert namen() == ["Perceel", "Perceelnummer", "eigendom"]
+
+
+def test_alleen_de_aspectlaag_weghalen_brengt_de_knop_terug_voor_alleen_het_aspect():
+    o = perceel_opzet()
+    [eigendom] = [la for la in motomo_lagen() if la.name() == "eigendom"]
+    QgsProject.instance().removeMapLayer(eigendom.id())
+    pomp(lambda: isinstance(widget(o, "perceel"), QPushButton))
+    klik(o, "perceel")
+    assert o.succes[-1] == "Perceel: 1 laag toegevoegd"
+    assert namen() == ["Perceel", "Perceelnummer", "eigendom"]
+
+
+def test_een_ander_project_met_dezelfde_entiteit_houdt_de_knop():
+    o = opzet()
+    klik(o, "meetpunt")
+    assert item(o, "meetpunt").text(1) == projects_tab.AL_IN_PROJECT
+    o.kies(1)
+    assert knop(o, "meetpunt", project=1).isEnabled()
+
+
+# -- bijwerken na lagen in het project ------------------------------------------------------------------
+
+
+def test_veel_lagen_tegelijk_geven_een_bijwerking_en_na_sluiten_geen(monkeypatch):
+    from qgis.core import QgsVectorLayer
+
+    o = opzet()
+    keer = []
+    monkeypatch.setattr(o.tab, "_entiteitknoppen_bijwerken", lambda project: keer.append(project))
+    for n in range(50):
+        QgsProject.instance().addMapLayer(QgsVectorLayer("Point?crs=EPSG:4326", f"eigen {n}", "memory"))
+    assert keer == []  # nog niets in de signalen zelf
+    pomp(lambda: keer)
+    for _ in range(10):
+        QCoreApplication.processEvents()
+    assert len(keer) == 1
+    o.tab.sluit()
+    QgsProject.instance().addMapLayer(QgsVectorLayer("Point?crs=EPSG:4326", "na sluiten", "memory"))
+    for _ in range(10):
+        QCoreApplication.processEvents()
+    assert len(keer) == 1
+
+
+def test_lagen_wijzigen_zonder_sessie_doet_niets(monkeypatch):
+    from qgis.core import QgsVectorLayer
+
+    o = opzet()
+    keer = []
+    monkeypatch.setattr(o.tab, "_entiteitknoppen_bijwerken", lambda project: keer.append(project))
+    o.ingelogd = False
+    QgsProject.instance().addMapLayer(QgsVectorLayer("Point?crs=EPSG:4326", "eigen", "memory"))
+    for _ in range(10):
+        QCoreApplication.processEvents()
+    assert keer == []

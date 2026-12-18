@@ -102,6 +102,21 @@ def pomp(voorwaarde, seconden=5):
     raise AssertionError("voorwaarde niet bereikt")
 
 
+OPEN_TABS = []  # elke tab uit Opzet; `tabs_sluiten` sluit ze na de test
+
+
+@pytest.fixture(autouse=True)
+def tabs_sluiten():
+    """Een tab hangt aan de signalen van QgsProject.instance(); na de test sluiten zodat hij niet doorleeft."""
+    yield
+    while OPEN_TABS:
+        tab = OPEN_TABS.pop()
+        try:
+            tab.sluit()
+        except RuntimeError:  # het C++-object is al weg
+            pass
+
+
 class Opzet:
     def __init__(self, routes=None, ingelogd=True):
         self.routes = routes or Routes()
@@ -122,6 +137,7 @@ class Opzet:
             open_url=self.geopend.append,
             parent=self.ouder,
         )
+        OPEN_TABS.append(self.tab)
         self.tab.sessie_bijgewerkt()
 
     def _inloggen(self):

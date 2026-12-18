@@ -7,7 +7,8 @@ Het formaat volgt [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/); vers
 - Mijn projecten: bij het gekozen project staat bij elke gevulde entiteit die nog niet in je QGIS-project staat de knop
   "Toevoegen". Die zet alleen de laag van die entiteit (en van haar gevulde aspecten) in het geopende project, met
   dezelfde stijl, groep en verbinding als "Zet op in QGIS". Een entiteit die nog niet gevuld is krijgt geen knop; de
-  stand zegt waarom. Staat de laag er al, dan staat er "staat al in het project". "Zet op in QGIS" werkt als voorheen.
+  stand zegt waarom. Staat de laag er al, dan staat er "staat al in het project"; heeft het QGIS-project van motomo
+  er geen laag voor, dan "geen laag". "Zet op in QGIS" werkt als voorheen.
 
 ## 0.1.2
 
