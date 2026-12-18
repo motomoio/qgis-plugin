@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from ..api.catalog import TableState
+from ..api.catalog import Entity, TableState
 
 STIL = {
     "database-stopped": "database staat uit",
@@ -34,3 +34,12 @@ def fill_label(state: TableState | None) -> tuple[str, str]:
         aantal = f"{state.rows:,}".replace(",", ".")
         return (f"gevuld, {aantal} rijen", "ok")
     return ("vult nog", "bezig")
+
+
+def klare_tabellen(entiteit: Entity | None) -> tuple[str, ...]:
+    """De tabellen van een entiteit die gevuld zijn: haar eigen tabel en de gevulde aspecttabellen. Leeg zolang de
+    tabel van de entiteit zelf niet gevuld is ("Toevoegen" bij één entiteit, nooit een laag op een lege tabel)."""
+    if entiteit is None or not entiteit.table or fill_label(entiteit.state)[1] != "ok":
+        return ()
+    aspecten = (a.table for a in entiteit.aspects if a.table and fill_label(a.state)[1] == "ok")
+    return (entiteit.table, *aspecten)

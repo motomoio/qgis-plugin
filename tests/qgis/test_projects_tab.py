@@ -192,7 +192,9 @@ def test_de_boom_toont_projecten_met_werkgebied_entiteiten_en_stand():
     assert (utrecht.text(0), utrecht.text(1)) == ("Utrecht", "werkgebied")
     assert (heel.text(0), heel.text(1)) == ("Heel NL", "")
     pand, perceel = (utrecht.child(i) for i in range(2))
-    assert (pand.text(0), pand.text(1)) == ("Pand", "gevuld, 1.200 rijen")
+    # Bij het gekozen project staat op een gevulde entiteit de knop "Toevoegen"; de stand staat dan in de tooltip.
+    assert (pand.text(0), pand.toolTip(1)) == ("Pand", "gevuld, 1.200 rijen")
+    assert (heel.child(0).text(0), heel.child(0).text(1)) == ("Pand", "gevuld, 1.200 rijen")
     assert (perceel.text(0), perceel.text(1)) == ("perceel", "nog geen tabel")
     assert (pand.child(0).text(0), pand.child(0).text(1)) == ("Gebruiksdoel", "fout bij het vullen")
     assert o.tab.levering.isHidden()

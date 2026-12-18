@@ -123,6 +123,12 @@ def removed_keys(project: QgsProject, project_id: str) -> list[str]:
     return list(waarden)
 
 
+def tables_in(project: QgsProject, project_id: str) -> set[str]:
+    """De tabellen waarvan een laag van dit motomo-project in het project staat (uit `motomo/key`)."""
+    sleutels = _aanwezige_sleutels(project, project_id)
+    return {k.split("|", 1)[0] for k in sleutels if isinstance(k, str) and k}
+
+
 def project_ids_in(project: QgsProject) -> set[str]:
     """De motomo-projecten die in het project zijn opgezet: een groep of een laag met `motomo/project`."""
     ids = {g.customProperty(PROJECT_PROPERTY) for g in project.layerTreeRoot().findGroups(True)}

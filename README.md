@@ -18,9 +18,9 @@ Via de pluginbeheerder, zodra de plugin op plugins.qgis.org staat:
 
 ## Projecten met lagen van motomo
 
-Lagen die "Zet op in QGIS" neerzet, verbinden via een PostgreSQL-service van de plugin (`service='motomo-…'`) en een
-login in de authenticatieopslag van QGIS. Beide staan in je QGIS-profiel. Zo'n project opent dus alleen goed **met de
-plugin aan, in hetzelfde profiel**. Anders zijn de lagen ongeldig en meldt QGIS
+Lagen die "Zet op in QGIS" of "Toevoegen" bij één entiteit neerzet, verbinden via een PostgreSQL-service van de
+plugin (`service='motomo-…'`) en een login in de authenticatieopslag van QGIS. Beide staan in je QGIS-profiel. Zo'n
+project opent dus alleen goed **met de plugin aan, in hetzelfde profiel**. Anders zijn de lagen ongeldig en meldt QGIS
 `definition of service "motomo-…" not found`. Wat je dan doet:
 
 - Zet de plugin aan (Plugins > Plugins beheren en installeren > Geïnstalleerd) en open het project opnieuw.
