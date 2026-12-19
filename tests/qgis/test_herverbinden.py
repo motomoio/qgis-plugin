@@ -21,7 +21,6 @@ from pathlib import Path
 import pytest
 from qgis.core import (
     QgsApplication,
-    QgsCredentials,
     QgsMapRendererParallelJob,
     QgsMapSettings,
     QgsProject,
@@ -39,28 +38,6 @@ pytestmark = pytest.mark.skipif(not (HOST and WACHTWOORD and BEHEER), reason="ge
 
 REFERENTIE = Path(__file__).parent / "fixtures" / "referentie-4.4.qgz"
 PID = "6f1c1d6a-0000-4000-8000-0000000000aa"
-
-
-class Spion(QgsCredentials):
-    """Elk venster "Enter Credentials" komt hier binnen in plaats van op het scherm; het antwoord is annuleren."""
-
-    def __init__(self):
-        super().__init__()
-        self.vragen = []
-
-    def request(self, realm, username, password, message=None, requestCredentials=True):
-        self.vragen.append((realm.replace(WACHTWOORD, "<geheim>"), (message or "").replace(WACHTWOORD, "<geheim>")))
-        return False, username, password
-
-    def requestMasterPassword(self, password, stored=False):
-        return False, password
-
-
-@pytest.fixture(scope="module")
-def spion():
-    s = Spion()
-    s.setInstance(s)
-    return s
 
 
 @pytest.fixture

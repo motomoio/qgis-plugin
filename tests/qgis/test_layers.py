@@ -708,6 +708,13 @@ def test_ensure_db_authcfg_lukt_ook_als_de_service_niet_geschreven_kan_worden(se
 
 # -- ongeldige lagen (motomoio/core#4431) ----------------------------------------------------------------
 
+# De database van de lagen in zonder-when.qgz, zoals check_database hem noteert.
+VERBINDING = ("db.example", "5432", "o'brien", "")
+
+
+def controle(tabellen):
+    return layers.DatabaseCheck(True, frozenset(tabellen), VERBINDING)
+
 
 @pytest.mark.echte_lagen
 def test_een_laag_die_na_het_laden_ongeldig_is_komt_niet_in_het_project(project):
@@ -720,14 +727,50 @@ def test_een_laag_die_na_het_laden_ongeldig_is_komt_niet_in_het_project(project)
     assert layers.removed_keys(project, PID) == []
 
 
-@pytest.mark.echte_lagen
-def test_een_ongeldige_motomo_laag_telt_niet_als_aanwezig(project, monkeypatch):
+def zoals_013(project, monkeypatch):
+    """De lagen ongeldig in het project, zoals 0.1.3 ze neerzette (of zoals ze na openen zonder netwerk zijn)."""
     with monkeypatch.context() as m:
-        m.setattr(layers, "is_valid", lambda laag: True)  # zoals 0.1.3: ongeldige lagen kwamen erin
+        m.setattr(layers, "is_valid", lambda laag: True)
         zet_op(project)
-    assert len(motomo_lagen(project)) == 9
-    assert layers.keys_in(project, PID) == set()
-    assert len(layers.missing_layers(ZONDER_WHEN, project, PID)) == 9
+    return {la.id() for la in project.mapLayers().values()}
+
+
+@pytest.mark.echte_lagen
+def test_een_ongeldige_motomo_laag_is_niet_nieuw_maar_niet_geladen(project, monkeypatch):
+    zoals_013(project, monkeypatch)
+    alle = {s.key for s in layers.read_layers(ZONDER_WHEN)}
+    assert layers.keys_in(project, PID) == alle
+    assert layers.valid_keys_in(project, PID) == set()
+    assert layers.invalid_keys_in(project, PID) == alle
+    assert layers.missing_layers(ZONDER_WHEN, project, PID) == []
+
+
+@pytest.mark.echte_lagen
+def test_zonder_controle_wordt_een_ongeldige_laag_niet_aangeraakt(project, monkeypatch):
+    ids = zoals_013(project, monkeypatch)
+    uitkomst = zet_op(project)
+    assert uitkomst.added == () and uitkomst.repaired == ()
+    assert len(uitkomst.still_invalid) == 9
+    assert {la.id() for la in project.mapLayers().values()} == ids
+
+
+@pytest.mark.echte_lagen
+def test_een_ongeldige_laag_die_niet_herstelt_blijft_staan_en_er_komt_geen_tweede_bij(project, monkeypatch):
+    ids = zoals_013(project, monkeypatch)
+    alle = {("motomo_data", s.table) for s in layers.read_layers(ZONDER_WHEN)}
+    uitkomst = zet_op(project, database=controle(alle))  # bereikbaar volgens de controle, maar db.example bestaat niet
+    assert uitkomst.added == () and uitkomst.repaired == ()
+    assert len(uitkomst.still_invalid) == 9
+    assert {la.id() for la in project.mapLayers().values()} == ids
+    assert layers.removed_keys(project, PID) == []
+
+
+@pytest.mark.echte_lagen
+def test_een_onbereikbare_database_noemt_ook_de_ongeldige_lagen(project, monkeypatch):
+    ids = zoals_013(project, monkeypatch)
+    uitkomst = zet_op(project, database=layers.DatabaseCheck(reachable=False))
+    assert len(uitkomst.unreachable) == 9 and uitkomst.still_invalid == ()
+    assert {la.id() for la in project.mapLayers().values()} == ids
 
 
 def test_lagen_op_een_tabel_die_de_controle_niet_vond_worden_niet_geladen(project, monkeypatch):
@@ -739,12 +782,16 @@ def test_lagen_op_een_tabel_die_de_controle_niet_vond_worden_niet_geladen(projec
         return echt(bron, nieuw, *a, **kw)
 
     monkeypatch.setattr(layers, "_laad", laad)
-    controle = layers.DatabaseCheck(True, frozenset({("motomo_data", "perceel"), ("public", "meetpunt")}))
-    uitkomst = zet_op(project, database=controle)
+    uitkomst = zet_op(project, database=controle({("motomo_data", "perceel"), ("public", "meetpunt")}))
     assert set(uitkomst.added) == {"perceel|geometry|", "perceel|begrenzing|"} == set(geladen)
     assert len(uitkomst.missing_table) == 7 and "meetpunt|geometrie|" in uitkomst.missing_table
     assert set(per_sleutel(project)) == {"perceel|geometry|", "perceel|begrenzing|"}
     assert layers.removed_keys(project, PID) == []
+
+
+def test_een_onbekende_tabellenlijst_laadt_alles(project):
+    uitkomst = zet_op(project, database=layers.DatabaseCheck(True, None, VERBINDING))
+    assert len(uitkomst.added) == 9 and uitkomst.missing_table == ()
 
 
 def test_een_onbereikbare_database_laadt_niets(project, monkeypatch):
@@ -758,7 +805,40 @@ def test_een_weggehaalde_laag_die_wordt_overgeslagen_blijft_weggehaald(project):
     zet_op(project)
     sleutel = "meetpunt|geometrie|"
     project.removeMapLayer(per_sleutel(project)[sleutel])
-    controle = layers.DatabaseCheck(True, frozenset())
-    uitkomst = zet_op(project, only=[sleutel], database=controle)
+    uitkomst = zet_op(project, only=[sleutel], database=controle(()))
     assert uitkomst.missing_table == (sleutel,)
     assert layers.removed_keys(project, PID) == [sleutel]
+
+
+def met_andere_bronnen(qgz: bytes) -> bytes:
+    """zonder-when met Meetpunt uit een GeoPackage (provider ogr), Wegdeel op een subquery en eigendom op een andere
+    database: geen van drieën staat in de tabellenlijst van de gecontroleerde database."""
+    qgs = qgs_van(qgz)
+    blok = re.search(r"    <maplayer [^>]*>\s*<id>motomo_meetpunt_geometrie</id>.*?</maplayer>\n", qgs, re.S).group(0)
+    nieuw = re.sub(
+        r"<datasource>[^<]*</datasource>",
+        "<datasource>/data.example/meetpunt.gpkg|layername=meetpunt</datasource>",
+        blok,
+    )
+    nieuw = nieuw.replace(">postgres</provider>", ">ogr</provider>")
+    qgs = qgs.replace(blok, nieuw)
+    qgs = re.sub(
+        r'(<layer-tree-layer id="motomo_meetpunt_geometrie"[^>]*providerKey=")postgres(" source=")[^"]*"',
+        r'\1ogr\2/data.example/meetpunt.gpkg|layername=meetpunt"',
+        qgs,
+    )
+    qgs = qgs.replace('"motomo_data"."bgt_wegdeel"', '"(SELECT * FROM motomo_data.bgt_wegdeel)"')
+    qgs = qgs.replace(
+        "&quot;motomo_data&quot;.&quot;bgt_wegdeel&quot;", "&quot;(SELECT * FROM motomo_data.bgt_wegdeel)&quot;"
+    )
+    # Eén regel per bron (datasource en lagenboom): alleen die van perceel__eigendom naar een andere host.
+    qgs = re.sub(r"host=db\.example(?=[^\n]*perceel__eigendom)", "host=ander.example", qgs)
+    return qgz_van(qgs)
+
+
+def test_lagen_buiten_de_gecontroleerde_database_krijgen_geen_tabelcontrole(project):
+    qgz = met_andere_bronnen(ZONDER_WHEN)
+    bronnen = {s.name: s.key for s in layers.read_layers(qgz)}
+    uitkomst = zet_op(project, qgz, database=controle(()))
+    assert {bronnen["Meetpunt"], bronnen["Wegdeel"], bronnen["eigendom"]} <= set(uitkomst.added)
+    assert len(uitkomst.missing_table) == 6

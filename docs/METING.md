@@ -308,7 +308,7 @@ tienduizenden items.
 ## Een laag die niet laadt (2026-12-19, motomoio/core#4431)
 
 Gemeten met 0.1.3 in `qgis/qgis:3.44.16` en `qgis/qgis:4.4.0`, tegen de PostGIS van `scripts/ci/postgis-tls.sh`
-(login `meting`, service van de plugin, `verify-full`), met het referentieproject waarin Meetpunt naar een tabel
+(een login die alleen leest, de service van de plugin, `verify-full`), met het referentieproject waarin Meetpunt naar een tabel
 `motomo_data.drone` wijst die er niet is. In beide versies hetzelfde:
 
 | geval | `added` | in het project | tijd op de hoofdthread |
@@ -316,8 +316,8 @@ Gemeten met 0.1.3 in `qgis/qgis:3.44.16` en `qgis/qgis:4.4.0`, tegen de PostGIS 
 | tabel `drone` bestaat niet, de rest wel | alle 3 | Drones ongeldig, Perceel en Eigendom geldig | 0,6 s (4.4: 0,9 s) |
 | daarna de tabel gemaakt, opnieuw Zet op | niets; alle 3 in `skipped_present` | Drones blijft ongeldig | 0,0 s |
 | verkeerd wachtwoord | alle 3 | alle 3 ongeldig | 0,6 s |
-| poort dicht (`localhost:5998`) | alle 3 | alle 3 ongeldig | 0,07 s |
-| poort neemt aan en antwoordt nooit | alle 3 | alle 3 ongeldig | 90 s: 30 s per laag |
+| poort dicht | alle 3 | alle 3 ongeldig | 0,07 s |
+| poort neemt verbindingen aan en antwoordt nooit | alle 3 | alle 3 ongeldig | 90 s: 30 s per laag |
 
 QGIS zet in het logboek (PostGIS, niveau waarschuwing) bij de ontbrekende tabel "Unable to determine table access
 privileges for the "motomo_data"."drone" relation ... relation "motomo_data.drone" does not exist", en bij een
@@ -331,6 +331,33 @@ service en `authcfg` als de lagen, en één `executeSql` op `pg_class`), gemeten
 0,2 s; verkeerd wachtwoord en dichte poort geven `QgsProviderConnectionException` in 0,06 en 0,0 s; een poort die
 niet antwoordt geeft die fout na 30 s, in de werkthread. Een verkeerd wachtwoord en een onbereikbare database zijn
 daarbij niet uit elkaar te houden zonder de tekst van libpq te lezen: de melding noemt ze samen.
+
+### Een ongeldige laag ter plekke herstellen (2026-12-19)
+
+Een ongeldige laag die er al staat wordt niet vervangen maar hersteld met `setDataSource(bron, naam, provider,
+ProviderOptions(), loadDefaultStyleFlag)` op dezelfde laag, met de bron opnieuw door `_met_authcfg`. Gemeten in beide
+images tegen dezelfde database (`n2-4431/meet3.py`): Perceel opgezet, door de "gebruiker" rood gemaakt, labels op
+`gemeente`, filter `gemeente = 'Utrecht'`, verplaatst naar een eigen groep; opgeslagen; geopend zonder `PGSYSCONFDIR`
+(de service van de plugin onvindbaar): ongeldig, met renderer, kleur, labels, id en plek nog in de laag, het filter
+leeg. Daarna hersteld:
+
+| | 3.44.16 | 4.4.0 |
+| --- | --- | --- |
+| `loadDefaultStyleFlag=False`: id, renderer, kleur, labels, filter, groep, plek | alles gelijk, geldig, 1 rij | alles gelijk, geldig, 1 rij |
+| `loadDefaultStyleFlag=True` | kleur wordt een willekeurige standaardkleur | idem |
+| laag uit 0.1.3 (ongeldig binnengekomen, daarna tabel gemaakt) | geldig, zelfde id en stijl uit het project | idem |
+| tabel ontbreekt nog | blijft ongeldig, niets veranderd | idem |
+
+De plugin gebruikt dus `False`. Het filter staat in de bron (`sql=`) en komt daarmee terug.
+
+Niet gemeten: verwijzingen naar het laag-id buiten de laag (lay-outs, kaartthema's, joins, relaties). Het id blijft
+gelijk, dus ze zouden moeten blijven kloppen.
+
+De controle verbindt eerst met `SELECT 1` en vraagt daarna de tabellen; mislukt alleen de tweede, dan geldt de
+database als bereikbaar met een onbekende tabellenlijst (alles laden, de controle na het laden beslist). De time-out
+van een verbinding is die van QGIS (Instellingen, `PostgreSQL/default_timeout`, standaard 30 s); met 3 s duurde de
+controle tegen een poort die niet antwoordt 3,0 s, in de werkthread, terwijl de hoofdthread elke 50 ms een timer
+afhandelde.
 
 ## Open
 

@@ -4,6 +4,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from qgis.core import QgsCredentials
 from qgis.PyQt.QtWidgets import QMainWindow
 from qgis.testing import start_app
 
@@ -47,6 +48,37 @@ def lagen_zonder_database(request):
     layers.check_database = lambda qgz, authcfg: None
     yield
     layers.is_valid, layers.check_database = geldig, controle
+
+
+class Spion(QgsCredentials):
+    """Elk venster "Enter Credentials" komt hier binnen in plaats van op het scherm; het antwoord is annuleren."""
+
+    def __init__(self):
+        super().__init__()
+        self.vragen = []
+
+    def request(self, realm, username, password, message=None, requestCredentials=True):
+        geheim = os.environ.get("MOTOMO_TEST_PG_WACHTWOORD") or "\0"
+        self.vragen.append((realm.replace(geheim, "<geheim>"), (message or "").replace(geheim, "<geheim>")))
+        return False, username, password
+
+    def requestMasterPassword(self, password, stored=False):
+        return False, password
+
+
+_SPION: list[Spion] = []  # vastgehouden tot het proces stopt: QgsCredentials::instance() blijft ernaar wijzen
+
+
+@pytest.fixture(scope="session")
+def spion():
+    """Eén Spion voor de hele sessie, nooit losgelaten. Een Spion per module werd aan het einde van zijn module
+    opgeruimd terwijl QgsCredentials er nog naar wees; de volgende vraag om inloggegevens las dan vrijgegeven geheugen
+    (segfault in 3.44 als de databasetests en de rest in één run draaien)."""
+    if not _SPION:
+        s = Spion()
+        s.setInstance(s)
+        _SPION.append(s)
+    return _SPION[0]
 
 
 class FakeIface:

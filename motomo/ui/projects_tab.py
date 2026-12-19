@@ -141,11 +141,19 @@ ZONDER_SERVICE = (
 ZONDER_SERVICE_REGEL = "Zonder vaste certificaatinstelling (zie het logboek)."
 
 
-# Een laag die niet geladen kon worden komt niet in het project (motomoio/core#4431); de melding zegt waarom.
+# Een laag die niet geladen kon worden komt niet in het project, en een ongeldige laag die er al staat wordt hersteld,
+# nooit vervangen (motomoio/core#4431); de melding zegt wat er gebeurde.
 ONBEREIKBAAR = "Geen lagen toegevoegd: de database is niet bereikbaar of weigerde de login. Probeer het later opnieuw."
 REDEN_ONBEREIKBAAR = "de database is niet bereikbaar of weigerde de login. Probeer het later opnieuw"
 REDEN_GEEN_TABEL = "de data staat nog niet in je database"
 REDEN_ONGELDIG = "QGIS kon de laag niet laden (zie het logboek)"
+REDEN_LAADT_NIET = "de laag staat er nog maar laadt niet"
+AFGEBROKEN = "Zet op in QGIS is afgebroken; er is niets veranderd."
+HERSTELLEN = "Herstellen"
+HERSTEL_TIP = (
+    "De laag staat al in je QGIS-project maar laadt niet. Herstellen verbindt hem opnieuw; stijl, filter en plek "
+    "blijven zoals ze zijn."
+)
 
 
 def namen_tekst(namen: list[str]) -> str:
@@ -156,49 +164,88 @@ def namen_tekst(namen: list[str]) -> str:
     return ", ".join(korte)
 
 
+def lagen_hersteld(n: int) -> str:
+    return "1 laag hersteld" if n == 1 else f"{n} lagen hersteld"
+
+
+def mislukt(uitkomst: layers.ImportResult) -> bool:
+    """Of er iets niet lukte: dan een waarschuwing in plaats van een succesmelding."""
+    return bool(uitkomst.missing_table or uitkomst.not_valid or uitkomst.unreachable or uitkomst.still_invalid)
+
+
 def overgeslagen_tekst(uitkomst: layers.ImportResult, namen: dict[str, str]) -> str:
-    """Wat er werd overgeslagen en waarom, of leeg. `namen`: de laagnaam per sleutel uit het .qgz."""
+    """Wat er werd overgeslagen of niet laadt, en waarom, of leeg. `namen`: de laagnaam per sleutel uit het .qgz."""
+
+    def lijst(sleutels: tuple[str, ...]) -> str:
+        return namen_tekst([namen.get(k, k) for k in sleutels])
+
     delen = []
     if uitkomst.missing_table:
-        lijst = namen_tekst([namen.get(k, k) for k in uitkomst.missing_table])
-        delen.append(f"{len(uitkomst.missing_table)} overgeslagen omdat de data nog niet in je database staat: {lijst}")
+        n = len(uitkomst.missing_table)
+        delen.append(f"{n} overgeslagen omdat de data nog niet in je database staat: {lijst(uitkomst.missing_table)}")
     if uitkomst.not_valid:
         n = len(uitkomst.not_valid)
-        lijst = namen_tekst([namen.get(k, k) for k in uitkomst.not_valid])
         delen.append(
-            f"{n} overgeslagen omdat QGIS {'de laag' if n == 1 else 'ze'} niet kon laden: {lijst} (zie het logboek)"
+            f"{n} overgeslagen omdat QGIS {'de laag' if n == 1 else 'ze'} niet kon laden: {lijst(uitkomst.not_valid)}"
+            " (zie het logboek)"
         )
+    if uitkomst.still_invalid:
+        n = len(uitkomst.still_invalid)
+        werkwoord = "staat er nog maar laadt niet" if n == 1 else "staan er nog maar laden niet"
+        delen.append(f"{n} {werkwoord}: {lijst(uitkomst.still_invalid)}")
     return "; ".join(delen)
 
 
 def zet_op_tekst(uitkomst: layers.ImportResult, namen: dict[str, str], weggehaald: bool = False) -> str:
-    """De uitkomst van Zet op: "2 lagen toegevoegd; 1 overgeslagen omdat de data nog niet in je database staat:
-    Drones." Zonder overgeslagen lagen als voorheen (`lagen_toegevoegd`)."""
+    """De uitkomst van Zet op: "2 lagen toegevoegd; 1 hersteld; 1 overgeslagen omdat de data nog niet in je database
+    staat: Drones." Zonder iets bijzonders als voorheen (`lagen_toegevoegd`)."""
     if uitkomst.unreachable:
         return ONBEREIKBAAR
+    delen = [f"{len(uitkomst.repaired)} hersteld"] if uitkomst.added and uitkomst.repaired else []
     overgeslagen = overgeslagen_tekst(uitkomst, namen)
-    if not overgeslagen:
-        return lagen_toegevoegd(len(uitkomst.added), weggehaald)
-    toegevoegd = lagen_toegevoegd(len(uitkomst.added)) if uitkomst.added else "Geen lagen toegevoegd"
-    return f"{toegevoegd}; {overgeslagen}."
+    if overgeslagen:
+        delen.append(overgeslagen)
+    if uitkomst.added:
+        kop = lagen_toegevoegd(len(uitkomst.added))
+    elif uitkomst.repaired:
+        kop = lagen_hersteld(len(uitkomst.repaired))
+    elif delen:
+        kop = "Geen lagen toegevoegd"
+    else:
+        return lagen_toegevoegd(0, weggehaald)
+    return f"{kop}; {'; '.join(delen)}." if delen else kop
 
 
 def entiteit_tekst(titel: str, uitkomst: layers.ImportResult, namen: dict[str, str]) -> str:
-    """De uitkomst van "Toevoegen" bij één entiteit, ook als er iets werd overgeslagen."""
+    """De uitkomst van "Toevoegen" of "Herstellen" bij één entiteit."""
+    if not mislukt(uitkomst):
+        if uitkomst.repaired and not uitkomst.added:
+            return f"{titel}: {lagen_hersteld(len(uitkomst.repaired))}"
+        if uitkomst.added and uitkomst.repaired:
+            return f"{titel}: {zet_op_tekst(uitkomst, namen)}"
+        return entiteit_toegevoegd(titel, len(uitkomst.added))
+    if uitkomst.added or uitkomst.repaired:
+        return f"{titel}: {zet_op_tekst(uitkomst, namen)}"
     redenen = [
         r
         for r, ja in (
             (REDEN_ONBEREIKBAAR, uitkomst.unreachable),
             (REDEN_GEEN_TABEL, uitkomst.missing_table),
             (REDEN_ONGELDIG, uitkomst.not_valid),
+            (REDEN_LAADT_NIET, uitkomst.still_invalid),
         )
         if ja
     ]
-    if not redenen:
-        return entiteit_toegevoegd(titel, len(uitkomst.added))
-    if not uitkomst.added:
-        return f"{titel}: niet toegevoegd; {'; '.join(redenen)}."
-    return f"{titel}: {zet_op_tekst(uitkomst, namen)}"
+    werkwoord = "niet hersteld" if uitkomst.still_invalid and not uitkomst.missing_table else "niet toegevoegd"
+    return f"{titel}: {werkwoord}; {'; '.join(redenen)}."
+
+
+def niet_geladen_tekst(n: int) -> str:
+    return "1 laag niet geladen" if n == 1 else f"{n} lagen niet geladen"
+
+
+class _Afgebroken(Exception):
+    """De controle van de database is in de taakbeheerder afgebroken."""
 
 
 def lagen_toegevoegd(n: int, weggehaald: bool = False) -> str:
@@ -636,6 +683,7 @@ class ProjectsTab(QWidget):
     def _lagen_bijwerken(self) -> None:
         if self._ingelogd() and self._projecten:
             self._entiteitknoppen_bijwerken(self._gekozen_project())
+            self._standen_bijwerken()
 
     def _entiteitknoppen_bijwerken(self, project: Project | None) -> None:
         """In de standkolom van elke entiteit van het gekozen project: de knop "Toevoegen" als ze gevuld is en er nog
@@ -643,7 +691,8 @@ class ProjectsTab(QWidget):
         projecten altijd de stand."""
         gekozen = project.id if project is not None else None
         per_naam = {e.entity: e for e in self._entiteiten}
-        aanwezig = layers.keys_in(QgsProject.instance(), gekozen) if gekozen else set()
+        aanwezig = layers.valid_keys_in(QgsProject.instance(), gekozen) if gekozen else set()
+        kapot = layers.invalid_keys_in(QgsProject.instance(), gekozen) if gekozen else set()
         bruikbaar = not self.zet_op_bezig and self._ingelogd()
         for i in range(self.boom.topLevelItemCount()):
             ouder = self.boom.topLevelItem(i)
@@ -652,37 +701,51 @@ class ProjectsTab(QWidget):
                 item = ouder.child(j)
                 naam = item.data(0, ENTITEIT)
                 entiteit = per_naam.get(naam)
-                soort = self._entiteitsoort(pid, entiteit, aanwezig) if pid == gekozen else None
+                soort = self._entiteitsoort(pid, entiteit, aanwezig, kapot) if pid == gekozen else None
                 self._zet_entiteitstand(item, naam, entiteit, soort, bruikbaar)
 
-    def _entiteitsoort(self, project_id: str, entiteit: Entity | None, aanwezig: set[str]) -> str | None:
-        """None (niet gevuld), "knop", "erin" of "geen". Met een bekend .qgz: de sleutels van de lagen op de klare
-        tabellen tegen de sleutels in het project, en "geen" als het .qgz er geen laag voor heeft. Zonder (nog nooit
-        opgehaald): op tabel, en de knop zolang niet elke klare tabel een laag heeft."""
+    def _entiteitsoort(
+        self, project_id: str, entiteit: Entity | None, aanwezig: set[str], kapot: set[str] = frozenset()
+    ) -> str | None:
+        """None (niet gevuld), "knop", "herstel", "erin" of "geen". `aanwezig`: sleutels met een geldige laag;
+        `kapot`: sleutels met alleen ongeldige lagen. Met een bekend .qgz: de sleutels van de lagen op de klare
+        tabellen tegen die in het project, en "geen" als het .qgz er geen laag voor heeft. Zonder (nog nooit
+        opgehaald): op tabel, en de knop zolang niet elke klare tabel een laag heeft. "herstel" als wat ontbreekt er
+        wel staat maar niet laadt."""
         tabellen = klare_tabellen(entiteit)
         if not tabellen:
             return None
         bekend = self._bron_sleutels.get(project_id)
         if bekend is None:
-            aanwezige_tabellen = {k.split("|", 1)[0] for k in aanwezig if isinstance(k, str)}
-            return "erin" if all(t in aanwezige_tabellen for t in tabellen) else "knop"
+
+            def op_tabel(sleutels: set[str]) -> set[str]:
+                return {k.split("|", 1)[0] for k in sleutels if isinstance(k, str)}
+
+            geldig, alle = op_tabel(aanwezig), op_tabel(aanwezig | set(kapot))
+            if all(t in geldig for t in tabellen):
+                return "erin"
+            return "herstel" if all(t in alle for t in tabellen) else "knop"
         sleutels = {k for t in tabellen for k in bekend.get(t, ())}
         if not sleutels:
             return "geen"
-        return "erin" if sleutels <= aanwezig else "knop"
+        if sleutels <= aanwezig:
+            return "erin"
+        return "herstel" if sleutels <= aanwezig | set(kapot) else "knop"
 
     def _zet_entiteitstand(
         self, item: QTreeWidgetItem, naam: str, entiteit: Entity | None, soort: str | None, bruikbaar: bool
     ) -> None:
         bestaand = self.boom.itemWidget(item, STAND_KOLOM)
-        if soort == "knop":
+        if soort in ("knop", "herstel"):
             item.setText(STAND_KOLOM, "")  # de knop staat erop; de stand blijft in de tooltip
             if not isinstance(bestaand, QPushButton):
                 bestaand = QPushButton(TOEVOEGEN)
-                bestaand.setToolTip(EEN_LAAG_TIP)
                 bestaand.setAutoDefault(False)
                 bestaand.clicked.connect(lambda _=False, n=naam: self._entiteit_toevoegen(n))
                 self.boom.setItemWidget(item, STAND_KOLOM, bestaand)
+            # Dezelfde knop; de tekst zegt wat hij doet.
+            bestaand.setText(HERSTELLEN if soort == "herstel" else TOEVOEGEN)
+            bestaand.setToolTip(HERSTEL_TIP if soort == "herstel" else EEN_LAAG_TIP)
             bestaand.setEnabled(bruikbaar)
             return
         if bestaand is not None:
@@ -699,6 +762,10 @@ class ProjectsTab(QWidget):
         delen = [WERKGEBIED] if project.work_area else []
         if self._nieuw.get(project.id):
             delen.append(nieuwe_lagen_tekst(self._nieuw[project.id]))
+        # Apart van "nieuw": een laag die er staat maar niet laadt is niet nieuw; Zet op herstelt hem ter plekke.
+        niet_geladen = len(layers.invalid_keys_in(QgsProject.instance(), project.id)) if self._ingelogd() else 0
+        if niet_geladen:
+            delen.append(niet_geladen_tekst(niet_geladen))
         return " · ".join(delen)
 
     def _standen_bijwerken(self) -> None:
@@ -769,17 +836,25 @@ class ProjectsTab(QWidget):
         self.zet_op_bezig = True
 
         def werk(task: QgsTask):
-            return layers.check_database(qgz, authcfg)
+            controle = layers.check_database(qgz, authcfg)
+            if task.isCanceled():
+                raise _Afgebroken()
+            return controle
 
         def klaar(fout: BaseException | None, controle) -> None:
             self.zet_op_bezig = False
             try:
                 if fout is not None:
-                    # Onverwacht: laden zoals voorheen; een ongeldige laag gaat er na het laden toch weer uit.
-                    QgsMessageLog.logMessage(
-                        f"Database controleren: {type(fout).__name__}", "motomo", Qgis.MessageLevel.Warning
-                    )
-                    controle = None
+                    # Afgebroken of onverwacht mislukt: niets laden. Laden zonder controle zou bij een dode database
+                    # weer de hoofdthread vasthouden, 30 s per laag.
+                    if isinstance(fout, _Afgebroken) or taak.isCanceled():
+                        self._actie_mislukt(project, AFGEBROKEN)
+                    else:
+                        QgsMessageLog.logMessage(
+                            f"Database controleren: {type(fout).__name__}", "motomo", Qgis.MessageLevel.Warning
+                        )
+                        self._actie_mislukt(project, ZET_OP_MISLUKT)
+                    return
                 if entiteit is None:
                     self._opzetten_in_project(project, authcfg, qgz, only, controle)
                 else:
@@ -787,7 +862,7 @@ class ProjectsTab(QWidget):
             finally:
                 self._knoppen_bijwerken()
 
-        self._beheer.start("motomo: database controleren", werk, klaar)
+        taak = self._beheer.start("motomo: database controleren", werk, klaar)
 
     def _importfout(self, project: Project, fout: BaseException) -> None:
         if not isinstance(fout, (layers.ProjectFileError, layers.AuthStoreError)):
@@ -866,7 +941,7 @@ class ProjectsTab(QWidget):
         if uitkomst.without_service:
             tekst = f"{tekst} {ZONDER_SERVICE_REGEL}" if tekst.endswith(".") else f"{tekst}. {ZONDER_SERVICE_REGEL}"
         self._regel[project.id] = tekst
-        if uitkomst.missing_table or uitkomst.not_valid or uitkomst.unreachable:
+        if mislukt(uitkomst):
             self._melding(tekst)  # er ontbreekt iets: een waarschuwing, geen succes
         else:
             self._succes(tekst)

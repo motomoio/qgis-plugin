@@ -6,17 +6,27 @@ die omgeving wordt de module overgeslagen. De tabel `motomo_data.drone` maakt en
 `postgres`.
 
 Gemeten vóór het herstel (0.1.3, QGIS 3.44.16 en 4.4.0): de laag op de ontbrekende tabel kwam als ongeldige laag in
-het project, telde in `added` mee en daarna als aanwezig, ook nadat de tabel er was.
+het project, telde in `added` mee en daarna als aanwezig, ook nadat de tabel er was. Een ongeldige laag die er al staat
+wordt nooit vervangen of weggehaald, maar ter plekke hersteld (`setDataSource`, docs/METING.md).
 """
 
+import os
 import socket
 import threading
 import time
 
 import pytest
-from qgis.core import QgsApplication, QgsProject, QgsTask
-from qgis.PyQt.QtCore import QCoreApplication
-from test_herverbinden import BEHEER, HOST, WACHTWOORD, qgz_voor, spion  # noqa: F401 - spion: geen loginvenster
+from qgis.core import (
+    QgsApplication,
+    QgsPalLayerSettings,
+    QgsProject,
+    QgsSettings,
+    QgsTask,
+    QgsVectorLayerSimpleLabeling,
+)
+from qgis.PyQt.QtCore import QCoreApplication, QTimer
+from qgis.PyQt.QtGui import QColor
+from test_herverbinden import BEHEER, HOST, WACHTWOORD, qgz_voor
 
 from motomo.api.catalog import DbLogin
 from motomo.core import layers, tls
@@ -51,6 +61,7 @@ def met_drones(qgz: bytes) -> bytes:
 def beheer(sql: str) -> None:
     import psycopg2
 
+    # De beheerlogin van de test zelf (tabel maken en weghalen); de plugin verbindt nooit zo.
     c = psycopg2.connect(host=HOST, dbname="klant", user="postgres", password=BEHEER, sslmode="require")
     c.autocommit = True
     c.cursor().execute(sql)
@@ -65,7 +76,7 @@ def maak_drones() -> None:
 
 
 @pytest.fixture
-def db(tmp_path, monkeypatch, spion):  # noqa: F811
+def db(tmp_path, monkeypatch, spion):
     """De wortels, de service en de login van de plugin, zoals bij "Zet op in QGIS"; een leeg project."""
     monkeypatch.setattr(tls, "pg_map", lambda: str(tmp_path / "motomo" / "pg"))
     monkeypatch.setenv("PGSYSCONFDIR", "")
@@ -163,40 +174,124 @@ def test_als_de_tabel_er_is_komt_de_laag_er_bij_de_volgende_zet_op(db):
     assert len(QgsProject.instance().mapLayers()) == 3
 
 
-def test_een_ongeldige_laag_uit_een_eerdere_versie_wordt_vervangen_door_een_werkende(db, monkeypatch):
-    authcfg = db()
+def oude_drones(authcfg, monkeypatch):
+    """Zoals 0.1.3 het deed: de laag op de ontbrekende tabel komt ongeldig in het project."""
     with monkeypatch.context() as m:
-        m.setattr(layers, "is_valid", lambda laag: True)  # zoals 0.1.3: de ongeldige laag komt erin
+        m.setattr(layers, "is_valid", lambda laag: True)
         zet_op(authcfg, controleren=False)
     oud = lagen()[DRONE]
     assert not oud.isValid()
-    oud_id = oud.id()  # de oude laag wordt weggehaald: daarna bestaat het object niet meer
+    return oud.id()
+
+
+def test_een_ongeldige_laag_uit_een_eerdere_versie_wordt_ter_plekke_hersteld(db, monkeypatch):
+    authcfg = db()
+    oud_id = oude_drones(authcfg, monkeypatch)
     perceel = lagen()[PERCEEL]
-    assert DRONE not in layers.keys_in(QgsProject.instance(), PID)  # telt niet als "staat al in het project"
+    assert DRONE in layers.keys_in(QgsProject.instance(), PID)  # er komt geen tweede laag voor deze sleutel
+    assert layers.invalid_keys_in(QgsProject.instance(), PID) == {DRONE}
     maak_drones()
     uitkomst = zet_op(authcfg)
-    assert uitkomst.added == (DRONE,)
+    assert uitkomst.added == () and uitkomst.repaired == (DRONE,)
     drones = [la for la in QgsProject.instance().mapLayers().values() if la.name() == "Drones"]
-    assert len(drones) == 1 and drones[0].isValid() and drones[0].id() != oud_id
-    assert lagen()[PERCEEL] is perceel  # een geldige laag blijft zoals hij was
+    assert [la.id() for la in drones] == [oud_id] and drones[0].isValid()
+    assert lagen()[PERCEEL] is perceel
     assert layers.removed_keys(QgsProject.instance(), PID) == []
 
 
 def test_een_ongeldige_laag_blijft_staan_zolang_de_tabel_er_niet_is(db, monkeypatch):
     authcfg = db()
-    with monkeypatch.context() as m:
-        m.setattr(layers, "is_valid", lambda laag: True)
-        zet_op(authcfg, controleren=False)
-    oud = lagen()[DRONE]
+    oud_id = oude_drones(authcfg, monkeypatch)
     uitkomst = zet_op(authcfg)
-    assert uitkomst.missing_table == (DRONE,) and uitkomst.added == ()
-    assert [la.id() for la in QgsProject.instance().mapLayers().values() if la.name() == "Drones"] == [oud.id()]
+    assert uitkomst.still_invalid == (DRONE,) and uitkomst.added == () and uitkomst.repaired == ()
+    assert [la.id() for la in QgsProject.instance().mapLayers().values() if la.name() == "Drones"] == [oud_id]
+
+
+def test_een_gedupliceerde_ongeldige_laag_wordt_nooit_weggehaald(db, monkeypatch):
+    authcfg = db()
+    oude_drones(authcfg, monkeypatch)
+    kopie = lagen()[DRONE].clone()  # "Laag dupliceren" neemt de eigenschappen van motomo mee
+    QgsProject.instance().addMapLayer(kopie)
+    ids = {la.id() for la in QgsProject.instance().mapLayers().values()}
+    zet_op(authcfg)  # de tabel ontbreekt nog
+    maak_drones()
+    uitkomst = zet_op(authcfg)
+    assert uitkomst.repaired == (DRONE,)
+    assert {la.id() for la in QgsProject.instance().mapLayers().values()} == ids
+    assert all(la.isValid() for la in QgsProject.instance().mapLayers().values())
+
+
+def test_herstel_houdt_stijl_labels_filter_id_en_plek_in_de_boom(db, tmp_path, monkeypatch):
+    # Opgezet en door de gebruiker aangepast, opgeslagen, en geopend toen de service niet te vinden was (zoals zonder
+    # de plugin of zonder netwerk): de laag is ongeldig. Daarna herstelt Zet op hem.
+    authcfg = db()
+    project = QgsProject.instance()
+    zet_op(authcfg, qgz_voor(HOST))
+    perceel = lagen()[PERCEEL]
+    perceel.renderer().symbol().setColor(QColor("#ff0000"))
+    label = QgsPalLayerSettings()
+    label.fieldName = "gemeente"
+    label.enabled = True
+    perceel.setLabeling(QgsVectorLayerSimpleLabeling(label))
+    perceel.setLabelsEnabled(True)
+    perceel.setSubsetString("gemeente = 'Utrecht'")
+    knoop = project.layerTreeRoot().findLayer(perceel.id())
+    eigen = project.layerTreeRoot().addGroup("Eigen groep")
+    eigen.addGroup("Iets anders")
+    eigen.insertChildNode(1, knoop.clone())
+    knoop.parent().removeChildNode(knoop)
+    voor = beeld(perceel)
+    pad = str(tmp_path / "eigen.qgz")
+    assert project.write(pad)
+    project.clear()
+    pg = os.environ.pop("PGSYSCONFDIR")
+    assert project.read(pad)
+    assert not lagen()[PERCEEL].isValid()
+    os.environ["PGSYSCONFDIR"] = pg
+    uitkomst = zet_op(authcfg, qgz_voor(HOST))
+    assert set(uitkomst.repaired) == {PERCEEL, "meetpunt|geometry|", EIGENDOM}
+    assert beeld(lagen()[PERCEEL]) == voor
+    assert lagen()[PERCEEL].featureCount() == 1
+
+
+def beeld(laag) -> dict:
+    knoop = QgsProject.instance().layerTreeRoot().findLayer(laag.id())
+    return {
+        "id": laag.id(),
+        "kleur": laag.renderer().symbol().color().name(),
+        "labels": laag.labeling().settings().fieldName if laag.labelsEnabled() else None,
+        "filter": laag.subsetString(),
+        "groep": knoop.parent().name(),
+        "plek": knoop.parent().children().index(knoop),
+        "geldig": laag.isValid(),
+    }
+
+
+def test_een_mislukte_tabellenquery_is_niet_onbereikbaar(db, monkeypatch):
+    # Verbinden lukt, de tabellenlijst niet (beperkte pg_catalog, statement_timeout): laden, en de controle na het
+    # laden beslist.
+    monkeypatch.setattr(layers, "TABELLEN_SQL", "SELECT * FROM tabel_die_er_niet_is")
+    authcfg = db()
+    controle, _ = in_werkthread(lambda: layers.check_database(met_drones(qgz_voor(HOST)), authcfg))
+    assert controle.reachable and controle.tables is None
+    uitkomst = zet_op(authcfg)
+    assert set(uitkomst.added) == {PERCEEL, EIGENDOM}
+    assert uitkomst.not_valid == (DRONE,) and uitkomst.missing_table == ()
+
+
+def vrije_poort() -> int:
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    poort = s.getsockname()[1]
+    s.close()
+    return poort
 
 
 @pytest.mark.parametrize("geval", ["verkeerde login", "poort dicht"])
 def test_een_onbereikbare_database_laadt_geen_enkele_laag(db, geval):
-    authcfg = db("verkeerd") if geval == "verkeerde login" else db(poort=5998)
-    uitkomst = zet_op(authcfg, qgz_voor(HOST) if geval == "verkeerde login" else poort(qgz_voor(HOST), 5998))
+    nummer = vrije_poort()
+    authcfg = db("verkeerd") if geval == "verkeerde login" else db(poort=nummer)
+    uitkomst = zet_op(authcfg, qgz_voor(HOST) if geval == "verkeerde login" else poort(qgz_voor(HOST), nummer))
     assert uitkomst.added == ()
     assert set(uitkomst.unreachable) == {"meetpunt|geometry|", PERCEEL, EIGENDOM}
     assert QgsProject.instance().mapLayers() == {}
@@ -215,24 +310,40 @@ def poort(qgz: bytes, nummer: int) -> bytes:
     return uit.getvalue()
 
 
-def test_een_database_die_niet_antwoordt_houdt_de_hoofdthread_niet_vast(db):
-    # Een poort die verbindingen aanneemt en nooit antwoordt: libpq wacht 30 s per verbinding (gemeten). Na een
-    # controle die "niet bereikbaar" zei, probeert import_layers geen enkele laag.
+@pytest.fixture
+def korte_time_out():
+    """De time-out van QGIS voor een PostgreSQL-verbinding (standaard 30 s) voor deze test op 3 s."""
+    instellingen = QgsSettings()
+    sleutel, sectie = "PostgreSQL/default_timeout", QgsSettings.Section.Providers
+    oud = instellingen.value(sleutel, None, section=sectie)
+    instellingen.setValue(sleutel, 3, section=sectie)
+    yield
+    if oud is None:
+        instellingen.remove(sleutel, sectie)
+    else:
+        instellingen.setValue(sleutel, oud, section=sectie)
+
+
+def test_een_database_die_niet_antwoordt_houdt_de_hoofdthread_niet_vast(db, korte_time_out):
+    # Een poort die verbindingen aanneemt en nooit antwoordt: de controle wacht in de werkthread tot de time-out,
+    # en de hoofdthread verwerkt intussen gewoon events.
     luisteraar = socket.socket()
-    luisteraar.bind(("127.0.0.1", 5997))
+    luisteraar.bind(("127.0.0.1", 0))
     luisteraar.listen(16)
+    nummer = luisteraar.getsockname()[1]
+    tikken = []
+    klok = QTimer()
+    klok.timeout.connect(lambda: tikken.append(time.monotonic()))
+    klok.start(50)
     try:
-        authcfg = db(poort=5997)
+        authcfg = db(poort=nummer)
         begin = time.monotonic()
-        uitkomst = layers.import_layers(
-            poort(qgz_voor(HOST), 5997),
-            QgsProject.instance(),
-            PID,
-            "Drones",
-            authcfg,
-            database=layers.DatabaseCheck(reachable=False),
-        )
-        assert time.monotonic() - begin < 2
-        assert uitkomst.added == () and len(uitkomst.unreachable) == 3
+        controle, werkthread = in_werkthread(lambda: layers.check_database(poort(qgz_voor(HOST), nummer), authcfg))
+        duur = time.monotonic() - begin
     finally:
+        klok.stop()
         luisteraar.close()
+    assert werkthread and controle.reachable is False
+    assert duur >= 2.5  # hij wachtte echt op de time-out
+    assert len(tikken) >= duur / 0.05 * 0.5  # en de hoofdthread liep door
+    assert max(b - a for a, b in zip(tikken, tikken[1:])) < 1
