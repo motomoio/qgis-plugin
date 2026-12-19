@@ -143,10 +143,12 @@ def weigering(fout: BaseException) -> Weigering:
         abonnement = False
     else:
         abonnement = fout.status == 402
-    return Weigering(_met_punt(_dienst_tekst(fout)) + " " + NIETS_GEWIJZIGD, abonnement=abonnement)
+    return Weigering(met_punt(dienst_tekst(fout)) + " " + NIETS_GEWIJZIGD, abonnement=abonnement)
 
 
-def _dienst_tekst(fout: ApiError) -> str:
+def dienst_tekst(fout: ApiError, eigen_zin: dict[int, str] = EIGEN_ZIN, geweigerd: str = GEWEIGERD) -> str:
+    """De tekst van de dienst als hij voor de gebruiker is (met code, Nederlands); anders de eigen zin bij de status.
+    Ook gebruikt door core/loskoppelen.py, met zijn eigen zinnen."""
     tekst = fout.message.strip()
     if fout.code is None and tekst.startswith("bearer niet toegestaan"):
         return VANUIT_QGIS
@@ -157,9 +159,9 @@ def _dienst_tekst(fout: ApiError) -> str:
         or tekst.startswith(("Cannot ", "insufficient_scope", "{", "["))
     )
     if technisch:
-        return EIGEN_ZIN.get(fout.status, GEWEIGERD.format(status=fout.status))
+        return eigen_zin.get(fout.status, geweigerd.format(status=fout.status))
     return tekst
 
 
-def _met_punt(tekst: str) -> str:
+def met_punt(tekst: str) -> str:
     return tekst if tekst.endswith((".", "!", "?")) else tekst + "."

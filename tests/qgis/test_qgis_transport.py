@@ -40,6 +40,23 @@ class Handler(BaseHTTPRequestHandler):
         lengte = int(self.headers.get("Content-Length", 0))
         self._antwoord(200, b"PUT:" + self.rfile.read(lengte) + b"|" + self.headers.get("Authorization", "").encode())
 
+    def do_DELETE(self):
+        if self.path == "/omleiding":
+            self._antwoord(307, b"", Location="/elders")
+            return
+        if self.path == "/stil":
+            time.sleep(5)
+            return
+        lengte = int(self.headers.get("Content-Length", 0) or 0)
+        if lengte:
+            self.rfile.read(lengte)
+            self._antwoord(400, b"lichaam")
+            return
+        self.send_response(204)
+        self.send_header("X-Pad", self.path)
+        self.send_header("X-Auth", self.headers.get("Authorization", ""))
+        self.end_headers()
+
     def _antwoord(self, status, body, **headers):
         self.send_response(status)
         for naam, waarde in headers.items():
@@ -130,7 +147,33 @@ def test_put_die_niet_antwoordt_geeft_apierror_binnen_de_tijdslimiet(server):
     assert fout.value.status == 0
 
 
+def test_delete_zonder_lichaam_met_query_en_headers(server):
+    antwoord = QgisTransport().request("DELETE", server + "/ding?confirmed=true", {"Authorization": "Bearer t"}, None)
+    assert antwoord.status == 204
+    assert antwoord.body == b""
+    assert antwoord.headers["x-pad"] == "/ding?confirmed=true"
+    assert antwoord.headers["x-auth"] == "Bearer t"
+
+
+def test_delete_volgt_geen_omleiding(server):
+    antwoord = QgisTransport().request("DELETE", server + "/omleiding", {"Authorization": "Bearer t"}, None)
+    assert antwoord.status == 307
+
+
+def test_delete_die_niet_antwoordt_geeft_apierror_binnen_de_tijdslimiet(server):
+    begin = time.monotonic()
+    with pytest.raises(ApiError) as fout:
+        QgisTransport().request("DELETE", server + "/stil", {}, None, timeout_s=1)
+    assert time.monotonic() - begin < 4
+    assert fout.value.status == 0
+
+
+def test_delete_met_lichaam_wordt_niet_verstuurd(server):
+    with pytest.raises(ValueError):
+        QgisTransport().request("DELETE", server + "/ding", {}, b"x")
+
+
 def test_andere_methoden_blijven_geweigerd(server):
-    for methode in ("DELETE", "PATCH"):
+    for methode in ("PATCH", "HEAD"):
         with pytest.raises(ValueError):
             QgisTransport().request(methode, server + "/ding", {}, None)

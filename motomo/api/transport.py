@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Het transport: één HTTP-aanroep (GET, POST of PUT), blokkerend. `Response` en `Transport` hebben geen qgis nodig;
-`QgisTransport` haalt qgis pas binnen bij de eerste aanroep, zodat `tests/unit` dit bestand zonder QGIS laadt."""
+"""Het transport: één HTTP-aanroep (GET, POST, PUT of DELETE), blokkerend. `Response` en `Transport` hebben geen
+qgis nodig; `QgisTransport` haalt qgis pas binnen bij de eerste aanroep, zodat `tests/unit` dit bestand zonder
+QGIS laadt."""
 
 from __future__ import annotations
 
@@ -104,7 +105,7 @@ class QgisTransport:
 
         from .errors import ApiError  # hier, want errors importeert Response uit dit bestand
 
-        if method not in ("GET", "POST", "PUT"):
+        if method not in ("GET", "POST", "PUT", "DELETE"):
             raise ValueError(f"niet ondersteunde methode: {method}")
         verzoek = _verzoek(url, headers)
         # Inactiviteitslimiet van Qt; de timer hieronder begrenst de totale duur.
@@ -119,6 +120,10 @@ class QgisTransport:
             antwoord = beheerder.get(verzoek)
         elif method == "PUT":
             antwoord = beheerder.put(verzoek, QByteArray(body or b""))
+        elif method == "DELETE":
+            if body:
+                raise ValueError("DELETE zonder lichaam")
+            antwoord = beheerder.deleteResource(verzoek)
         else:
             antwoord = beheerder.post(verzoek, QByteArray(body or b""))
         lus = QEventLoop()
