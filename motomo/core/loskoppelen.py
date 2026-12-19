@@ -26,9 +26,10 @@ VERLAAT = (
     "Daarmee verlaat dit de catalogus van je organisatie:\n\n{lijst}\n\n"
     "Die data verdwijnt uit de database van je organisatie, ook voor je collega's, met de tabel."
 )
+# Leeg betekent: een ander project houdt haar, of ze hangt al niet (meer) aan dit project. Dus neutraal.
 BLIJFT = (
-    "Een ander project van je organisatie houdt deze entiteit in de catalogus. Er verdwijnt geen data uit de "
-    "database; alleen dit project heeft haar niet meer."
+    "Er verlaat niets de catalogus van je organisatie: er verdwijnt geen data uit de database. De entiteit gaat "
+    "alleen uit dit project."
 )
 EN_NOG = "en nog {aantal}"
 GELUKT = "{entiteit} is losgekoppeld van {project}."
@@ -39,6 +40,7 @@ VOORVERTONING_ONBRUIKBAAR = (
 )
 TE_VEEL = "motomo krijgt nu te veel verzoeken. Wacht even en probeer het opnieuw. " + NIETS_LOSGEKOPPELD
 TE_VEEL_SCHRIJVEN = "motomo krijgt nu te veel verzoeken. Wacht even en probeer het opnieuw. " + NIETS_GEWIJZIGD
+MISLUKT_IN_PLUGIN = "Loskoppelen is mislukt door een fout in de plugin (zie het logboek). " + NIETS_LOSGEKOPPELD
 ONZEKER = (
     "Het is niet zeker of de entiteit is losgekoppeld: motomo gaf geen bruikbaar antwoord. Mijn projecten wordt "
     "ververst; kijk daar of ze er nog bij staat."

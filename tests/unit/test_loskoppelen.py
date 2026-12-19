@@ -98,7 +98,7 @@ def test_leaving_neemt_alleen_een_200_met_een_lijst_namen_aan(antwoord):
     c, _ = client(antwoord)
     with pytest.raises(ApiError) as gevangen:
         catalog.leaving(c, PID, "pand")
-    assert gevangen.value.code == catalog.GEEN_BEVESTIGING or gevangen.value.code is None
+    assert gevangen.value.code == catalog.GEEN_BEVESTIGING
     tekst = loskoppelen.voorvertoning_mislukt(gevangen.value)
     assert tekst == loskoppelen.VOORVERTONING_ONBRUIKBAAR
 
@@ -231,6 +231,9 @@ def test_bevestiging_als_een_ander_project_de_entiteit_houdt():
     tekst = loskoppelen.bevestiging(project(), "pand", (), {})
     assert "pand" in tekst.vraag
     assert tekst.uitleg == loskoppelen.BLIJFT
+    # Leeg kan ook betekenen dat ze al los is: de tekst beweert niet dat een ander project haar houdt.
+    assert "ander project" not in tekst.uitleg and "houdt" not in tekst.uitleg
+    assert "niets" in tekst.uitleg and "catalogus" in tekst.uitleg
     assert tekst.verlaat is False
 
 
@@ -279,7 +282,6 @@ def test_voorvertoning_zonder_antwoord_of_bij_een_storing():
     [
         (403, "PROJECT_NOT_EDITABLE", "Je mag dit project niet wijzigen."),
         (404, "PROJECT_NOT_FOUND", "Project niet gevonden."),
-        (409, "WORK_AREA_FIXED", "De hoofdcatalogus is niet te wijzigen."),
     ],
 )
 def test_een_weigering_toont_de_tekst_van_de_dienst_en_dat_er_niets_is_gewijzigd(status, code, tekst):

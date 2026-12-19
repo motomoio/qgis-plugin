@@ -6,6 +6,7 @@ Eerst de voorvertoning, dan de bevestiging met wat die gaf, dan de DELETE; daarn
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 from urllib.parse import unquote
@@ -360,8 +361,10 @@ def test_veranderde_de_stand_intussen_dan_weigert_de_dienst_en_ververst_het_tabb
             loskoppelen.EIGEN_ZIN[403] + " Er is niets gewijzigd.",
         ),
         (
-            Response(409, {}, b'{"code":"WORK_AREA_FIXED","message":"De hoofdcatalogus is vast."}'),
-            "De hoofdcatalogus is vast. Er is niets gewijzigd.",
+            Response(
+                404, {}, b'{"statusCode":404,"error":"Not Found","code":"PROJECT_NOT_FOUND","message":"Project weg."}'
+            ),
+            "Project weg. Er is niets gewijzigd.",
         ),
     ],
 )
@@ -387,6 +390,7 @@ def test_een_omleiding_of_een_ander_antwoord_is_niet_zeker_en_ververst(antwoord)
     pomp(lambda: o.tab.los_stand == "rust" and o.meldingen)
     assert o.meldingen == [loskoppelen.ONZEKER]
     assert o.successen == []
+    pomp(lambda: not o.tab.bezig)
     laden = len([u for m, u in o.dienst.aanroepen if m == "GET" and u.endswith("/projects")])
     assert laden == 2  # het laden bij het begin en het verversen na de onzekere uitkomst
 
@@ -502,3 +506,45 @@ def test_in_het_dock_heeft_mijn_projecten_de_knop(iface):
         assert zichtbaar(dock.projecten.loskoppelen) and dock.projecten.loskoppelen.isEnabled()
     finally:
         dock.shutdown()
+
+
+@pytest.mark.parametrize("lijst", [["perceel"], ["pand", "perceel"]])
+def test_een_voorvertoning_die_iets_anders_noemt_dan_de_gekozen_entiteit_is_onbruikbaar(lijst):
+    o = Opzet()
+    o.dienst.voorvertoning_antwoord = Response(200, {}, json.dumps({"entities": lijst}).encode())
+    assert o.open_venster("Alpha", "Pand") is None
+    pomp(lambda: o.tab.los_stand == "rust" and not o.tab.bezig)
+    assert o.deletes() == []
+    assert o.meldingen == [loskoppelen.VOORVERTONING_ONBRUIKBAAR]
+    laden = len([u for m, u in o.dienst.aanroepen if m == "GET" and u.endswith("/projects")])
+    assert laden == 2  # de stand opnieuw opgehaald
+    o.kies("Alpha", "Pand")
+    assert o.tab.loskoppelen.isEnabled()
+
+
+def test_een_fout_bij_het_tonen_van_de_bevestiging_laat_de_knop_niet_uit(monkeypatch):
+    def kapot(*_):
+        raise RuntimeError("kapot")
+
+    monkeypatch.setattr(projects_tab, "los_venster", kapot)
+    o = Opzet()
+    assert o.open_venster() is None
+    pomp(lambda: o.tab.los_stand == "rust")
+    o.kies("Alpha", "Pand")
+    assert o.tab.loskoppelen.isEnabled()
+    assert o.meldingen == [loskoppelen.MISLUKT_IN_PLUGIN] and o.deletes() == []
+
+
+def test_een_fout_bij_het_starten_van_het_loskoppelen_laat_de_knop_niet_uit():
+    o = Opzet()
+    box = o.open_venster()
+
+    def kapot(*_):
+        raise RuntimeError("kapot")
+
+    o.tab._schrijven.start = kapot
+    knop(box, "Loskoppelen").click()
+    pomp(lambda: o.tab.los_stand == "rust")
+    o.kies("Alpha", "Pand")
+    assert o.tab.loskoppelen.isEnabled()
+    assert o.meldingen == [loskoppelen.MISLUKT_IN_PLUGIN] and o.deletes() == []

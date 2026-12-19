@@ -892,13 +892,20 @@ class ProjectsTab(QWidget):
             "motomo: nagaan wat de catalogus verlaat",
             # In een tupel: QgsTask.fromFunction geeft een leeg (onwaar) resultaat niet door.
             lambda _taak: (catalog.leaving(client, pid, entiteit),),
-            lambda fout, uitkomst: self._na_voorvertoning(project, entiteit, fout, uitkomst),
+            lambda fout, uitkomst: self._los_afgeschermd(self._na_voorvertoning, project, entiteit, fout, uitkomst),
         )
 
     def _na_voorvertoning(self, project: Project, entiteit: str, fout: BaseException | None, uitkomst) -> None:
         if self.los_stand != "voorvertoning":
             return
         verlaat = uitkomst[0] if isinstance(uitkomst, tuple) and len(uitkomst) == 1 else None
+        if fout is None and isinstance(verlaat, tuple) and verlaat not in ((), (entiteit,)):
+            # De voorvertoning noemt iets anders dan de gekozen entiteit: daarop bevestigt de gebruiker niet.
+            self.los_stand = "rust"
+            self._knoppen_bijwerken()
+            self._melding(loskoppelen.VOORVERTONING_ONBRUIKBAAR)
+            self.vernieuwen()
+            return
         if fout is not None or not isinstance(verlaat, tuple):
             # Zonder voorvertoning geen bevestiging, en dus geen loskoppeling.
             self.los_stand = "rust"
@@ -924,8 +931,20 @@ class ProjectsTab(QWidget):
                 return
             self._schrijf_los(project, entiteit, tekst.verlaat, titels)
 
-        box.finished.connect(gesloten)
+        box.finished.connect(lambda code=0: self._los_afgeschermd(gesloten, code))
         box.open()
+
+    def _los_afgeschermd(self, stap: Callable[..., None], *args) -> None:
+        """Een stap van het loskoppelen vóór de DELETE de deur uit is. Gooit hij een fout, dan blijft de stand niet
+        hangen: venster dicht, knop weer aan, een melding. Gelogd als typenaam: een tekst kan een token bevatten."""
+        try:
+            stap(*args)
+        except Exception as fout:
+            QgsMessageLog.logMessage(f"loskoppelen mislukt: {type(fout).__name__}", "motomo", Qgis.MessageLevel.Warning)
+            self._sluit_los_venster()
+            self.los_stand = "rust"
+            afgeschermd(self._knoppen_bijwerken)
+            afgeschermd(self._melding, loskoppelen.MISLUKT_IN_PLUGIN)
 
     def _sluit_los_venster(self) -> None:
         box, self.los_venster = self.los_venster, None
