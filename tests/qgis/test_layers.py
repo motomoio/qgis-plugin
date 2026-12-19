@@ -704,3 +704,237 @@ def test_ensure_db_authcfg_lukt_ook_als_de_service_niet_geschreven_kan_worden(se
         assert services.service_for(authcfg) is None
     finally:
         QgsApplication.authManager().removeAuthenticationConfig(authcfg)
+
+
+# -- ongeldige lagen (motomoio/core#4431) ----------------------------------------------------------------
+
+# De database van de lagen in zonder-when.qgz, zoals check_database hem noteert.
+VERBINDING = ("db.example", "5432", "o'brien", "")
+
+
+def controle(tabellen):
+    return layers.DatabaseCheck(True, frozenset(tabellen), VERBINDING)
+
+
+@pytest.mark.echte_lagen
+def test_een_laag_die_na_het_laden_ongeldig_is_komt_niet_in_het_project(project):
+    # Geen database (host db.example): elke laag is na het laden ongeldig.
+    uitkomst = zet_op(project)
+    assert uitkomst.added == ()
+    assert set(uitkomst.not_valid) == {s.key for s in layers.read_layers(ZONDER_WHEN)}
+    assert project.mapLayers() == {}
+    assert project.layerTreeRoot().children() == []
+    assert layers.removed_keys(project, PID) == []
+
+
+def zoals_013(project, monkeypatch):
+    """De lagen ongeldig in het project, zoals 0.1.3 ze neerzette (of zoals ze na openen zonder netwerk zijn)."""
+    with monkeypatch.context() as m:
+        m.setattr(layers, "is_valid", lambda laag: True)
+        zet_op(project)
+    return {la.id() for la in project.mapLayers().values()}
+
+
+@pytest.mark.echte_lagen
+def test_een_ongeldige_motomo_laag_is_niet_nieuw_maar_niet_geladen(project, monkeypatch):
+    zoals_013(project, monkeypatch)
+    alle = {s.key for s in layers.read_layers(ZONDER_WHEN)}
+    assert layers.keys_in(project, PID) == alle
+    assert layers.valid_keys_in(project, PID) == set()
+    assert layers.invalid_keys_in(project, PID) == alle
+    assert layers.missing_layers(ZONDER_WHEN, project, PID) == []
+
+
+@pytest.mark.echte_lagen
+def test_zonder_controle_wordt_een_ongeldige_laag_niet_aangeraakt(project, monkeypatch):
+    ids = zoals_013(project, monkeypatch)
+    uitkomst = zet_op(project)
+    assert uitkomst.added == () and uitkomst.repaired == ()
+    assert len(uitkomst.still_invalid) == 9
+    assert {la.id() for la in project.mapLayers().values()} == ids
+
+
+@pytest.mark.echte_lagen
+def test_een_ongeldige_laag_die_niet_herstelt_blijft_staan_en_er_komt_geen_tweede_bij(project, monkeypatch):
+    ids = zoals_013(project, monkeypatch)
+    alle = {("motomo_data", s.table) for s in layers.read_layers(ZONDER_WHEN)}
+    uitkomst = zet_op(project, database=controle(alle))  # bereikbaar volgens de controle, maar db.example bestaat niet
+    assert uitkomst.added == () and uitkomst.repaired == ()
+    assert len(uitkomst.still_invalid) == 9
+    assert {la.id() for la in project.mapLayers().values()} == ids
+    assert layers.removed_keys(project, PID) == []
+
+
+@pytest.mark.echte_lagen
+def test_een_onbereikbare_database_noemt_ook_de_ongeldige_lagen(project, monkeypatch):
+    ids = zoals_013(project, monkeypatch)
+    uitkomst = zet_op(project, database=layers.DatabaseCheck(reachable=False))
+    assert len(uitkomst.unreachable) == 9 and uitkomst.still_invalid == ()
+    assert {la.id() for la in project.mapLayers().values()} == ids
+
+
+def test_lagen_op_een_tabel_die_de_controle_niet_vond_worden_niet_geladen(project, monkeypatch):
+    geladen = []
+    echt = layers._laad
+
+    def laad(bron, nieuw, *a, **kw):
+        geladen.extend(b.source.key for b in nieuw)
+        return echt(bron, nieuw, *a, **kw)
+
+    monkeypatch.setattr(layers, "_laad", laad)
+    uitkomst = zet_op(project, database=controle({("motomo_data", "perceel"), ("public", "meetpunt")}))
+    assert set(uitkomst.added) == {"perceel|geometry|", "perceel|begrenzing|"} == set(geladen)
+    assert len(uitkomst.missing_table) == 7 and "meetpunt|geometrie|" in uitkomst.missing_table
+    assert set(per_sleutel(project)) == {"perceel|geometry|", "perceel|begrenzing|"}
+    assert layers.removed_keys(project, PID) == []
+
+
+def test_een_onbekende_tabellenlijst_laadt_alles(project):
+    uitkomst = zet_op(project, database=layers.DatabaseCheck(True, None, VERBINDING))
+    assert len(uitkomst.added) == 9 and uitkomst.missing_table == ()
+
+
+def test_een_onbereikbare_database_laadt_niets(project, monkeypatch):
+    monkeypatch.setattr(layers, "_laad", lambda *a, **kw: pytest.fail("geladen zonder database"))
+    uitkomst = zet_op(project, database=layers.DatabaseCheck(reachable=False))
+    assert uitkomst.added == () and len(uitkomst.unreachable) == 9
+    assert project.mapLayers() == {} and project.layerTreeRoot().children() == []
+
+
+def test_een_weggehaalde_laag_die_wordt_overgeslagen_blijft_weggehaald(project):
+    zet_op(project)
+    sleutel = "meetpunt|geometrie|"
+    project.removeMapLayer(per_sleutel(project)[sleutel])
+    uitkomst = zet_op(project, only=[sleutel], database=controle(()))
+    assert uitkomst.missing_table == (sleutel,)
+    assert layers.removed_keys(project, PID) == [sleutel]
+
+
+def met_andere_bronnen(qgz: bytes) -> bytes:
+    """zonder-when met Meetpunt uit een GeoPackage (provider ogr), Wegdeel op een subquery en eigendom op een andere
+    database: geen van drieën staat in de tabellenlijst van de gecontroleerde database."""
+    qgs = qgs_van(qgz)
+    blok = re.search(r"    <maplayer [^>]*>\s*<id>motomo_meetpunt_geometrie</id>.*?</maplayer>\n", qgs, re.S).group(0)
+    nieuw = re.sub(
+        r"<datasource>[^<]*</datasource>",
+        "<datasource>/data.example/meetpunt.gpkg|layername=meetpunt</datasource>",
+        blok,
+    )
+    nieuw = nieuw.replace(">postgres</provider>", ">ogr</provider>")
+    qgs = qgs.replace(blok, nieuw)
+    qgs = re.sub(
+        r'(<layer-tree-layer id="motomo_meetpunt_geometrie"[^>]*providerKey=")postgres(" source=")[^"]*"',
+        r'\1ogr\2/data.example/meetpunt.gpkg|layername=meetpunt"',
+        qgs,
+    )
+    qgs = qgs.replace('"motomo_data"."bgt_wegdeel"', '"(SELECT * FROM motomo_data.bgt_wegdeel)"')
+    qgs = qgs.replace(
+        "&quot;motomo_data&quot;.&quot;bgt_wegdeel&quot;", "&quot;(SELECT * FROM motomo_data.bgt_wegdeel)&quot;"
+    )
+    # Eén regel per bron (datasource en lagenboom): alleen die van perceel__eigendom naar een andere host.
+    qgs = re.sub(r"host=db\.example(?=[^\n]*perceel__eigendom)", "host=ander.example", qgs)
+    return qgz_van(qgs)
+
+
+def test_lagen_buiten_de_gecontroleerde_database_krijgen_geen_tabelcontrole(project):
+    qgz = met_andere_bronnen(ZONDER_WHEN)
+    bronnen = {s.name: s.key for s in layers.read_layers(qgz)}
+    uitkomst = zet_op(project, qgz, database=controle(()))
+    assert {bronnen["Meetpunt"], bronnen["Wegdeel"], bronnen["eigendom"]} <= set(uitkomst.added)
+    assert len(uitkomst.missing_table) == 6
+
+
+@pytest.mark.echte_lagen
+def test_een_bestaande_ongeldige_laag_zonder_tabel_wordt_niet_aangeraakt(project, monkeypatch):
+    zoals_013(project, monkeypatch)
+    bronnen = {la.id(): la.source() for la in project.mapLayers().values()}
+    monkeypatch.setattr(layers, "_zet_bron", lambda *a: pytest.fail("verbinding geprobeerd"))
+    uitkomst = zet_op(project, database=controle(()))
+    assert len(uitkomst.still_missing_table) == 9 and uitkomst.still_invalid == ()
+    assert {la.id(): la.source() for la in project.mapLayers().values()} == bronnen
+
+
+def zet_bron(laag, bron: str) -> None:
+    from qgis.core import QgsDataProvider
+
+    laag.setDataSource(bron, laag.name(), laag.providerType(), QgsDataProvider.ProviderOptions(), False)
+
+
+@pytest.mark.echte_lagen
+def test_een_laag_op_een_andere_host_wordt_niet_aangeraakt(project, monkeypatch):
+    zoals_013(project, monkeypatch)
+    laag = per_sleutel(project)["meetpunt|geometrie|"]
+    zet_bron(laag, laag.source().replace("host=db.example", "host=ander.example"))
+    bron = laag.source()
+    alle = {("motomo_data", s.table) for s in layers.read_layers(ZONDER_WHEN)}
+    uitkomst = zet_op(project, database=controle(alle))
+    assert per_sleutel(project)["meetpunt|geometrie|"].source() == bron
+    assert "meetpunt|geometrie|" in uitkomst.still_invalid
+
+
+# -- welke bron mag herstel aanraken (herstelronde 3) ---------------------------------------------------
+
+MOTOMO = (
+    "dbname='klant' host=data.example port=5432 sslmode=verify-full key='id' table=\"motomo_data\".\"drone\" (geometry)"
+)
+NU = "nu0001"  # het authcfg van de huidige login; zijn service heet motomo-nu0001
+
+
+def bron(verbinding: str, tabel: str = '"motomo_data"."drone" (geometry)', db: str = "klant") -> str:
+    return f"dbname='{db}' {verbinding} key='id' table={tabel}"
+
+
+@pytest.fixture
+def profielservices(monkeypatch):
+    """De eigen services van dit profiel: die van de huidige login en die van een andere organisatie."""
+    bekend = {
+        "motomo-nu0001": {"host": "data.example", "port": "5432", "sslmode": "verify-full"},
+        "motomo-ander01": {"host": "ander.example", "port": "5432", "sslmode": "verify-full"},
+        "motomo-oud0001": {"host": "data.example", "port": "5432", "sslmode": "verify-full"},
+    }
+    monkeypatch.setattr(layers.tls, "_eigen_services", lambda: dict(bekend))
+
+
+@pytest.mark.parametrize(
+    "laagbron",
+    [
+        bron("service='motomo-nu0001' authcfg=nu0001"),  # (i) zoals de plugin hem nu zou zetten
+        bron("host=data.example port=5432 sslmode=verify-full"),  # (i) ruw
+        bron("service='motomo-wees999' authcfg=wees999"),  # (ii) een id dat dit profiel niet kent
+        bron("service='motomo-oud0001' authcfg=oud0001"),  # (ii) bekend, zelfde host en poort
+        bron("host=data.example port=5432 sslmode=verify-full authcfg=ander9"),  # (iii) oude hostvorm
+        bron("service='motomo-wees999' authcfg=wees999", '"motomo_data"."drone" (geometry) sql=soort = 1'),  # filter
+    ],
+    ids=["huidig", "ruw", "verweesd", "bekend-zelfde-host", "hostvorm", "eigen-filter"],
+)
+def test_herstel_mag_aan_deze_bronnen_komen(profielservices, laagbron):
+    assert layers._zelfde_bron(laagbron, MOTOMO, NU, "motomo-nu0001")
+
+
+@pytest.mark.parametrize(
+    "laagbron",
+    [
+        bron("service='mijn-eigen-dienst' authcfg=nu0001"),  # een eigen service van de gebruiker
+        bron("host=ander.example port=5432 sslmode=verify-full authcfg=nu0001"),  # andere host in de hostvorm
+        bron("host=data.example port=6543 sslmode=verify-full authcfg=nu0001"),  # andere poort in de hostvorm
+        bron("service='motomo-aaa111' authcfg=bbb222"),  # service en authcfg horen niet bij elkaar
+        bron("service='motomo-ander01' authcfg=ander01"),  # bekende service van een andere organisatie
+        bron("service='motomo-wees999' authcfg=wees999", db="andere_db"),  # andere database
+        bron("service='motomo-wees999' authcfg=wees999", '"motomo_data"."perceel" (geometry)'),  # andere tabel
+        bron("service='motomo-wees999' host=data.example authcfg=wees999"),  # servicevorm met host
+        bron("host=data.example port=5432 user='mila' sslmode=verify-full"),  # eigen gebruiker
+    ],
+    ids=[
+        "eigen-service",
+        "andere-host",
+        "andere-poort",
+        "service-en-id-los",
+        "andere-organisatie",
+        "andere-database",
+        "andere-tabel",
+        "service-met-host",
+        "eigen-gebruiker",
+    ],
+)
+def test_herstel_blijft_van_deze_bronnen_af(profielservices, laagbron):
+    assert not layers._zelfde_bron(laagbron, MOTOMO, NU, "motomo-nu0001")

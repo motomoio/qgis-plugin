@@ -2,6 +2,23 @@
 
 Het formaat volgt [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/); versies volgen [SemVer](https://semver.org/lang/nl/).
 
+## 0.1.4
+
+- "Zet op in QGIS" en "Toevoegen" zetten geen nieuwe laag meer in je project die QGIS niet kan laden. De melding zegt wat
+  er is overgeslagen en waarom, bijvoorbeeld "2 lagen toegevoegd; 1 overgeslagen omdat de data nog niet in je database
+  staat: Drones". Een overgeslagen laag wordt de volgende keer gewoon opnieuw geprobeerd, ook met "Toevoegen".
+- Is de database niet bereikbaar (of weigert hij de login), dan zet de plugin niets op en zegt dat. Dat wordt eerst op
+  de achtergrond nagegaan: QGIS bevriest niet meer een halve minuut per laag. Lagen die niet op die database staan
+  (een GeoPackage, een WMS, een subquery, een andere database) worden zoals voorheen geladen.
+- Een laag van motomo die al in je project staat maar niet laadt (bijvoorbeeld omdat je het project zonder netwerk
+  opende, of omdat hij uit 0.1.3 komt) wordt nooit vervangen of weggehaald. "Zet op in QGIS" en "Herstellen" (op de
+  plek van "Toevoegen") verbinden hem opnieuw; stijl, labels, filter, groep en plek blijven zoals ze waren. Laadt hij
+  dan nog niet, dan blijft hij staan met zijn oude bron en zegt de melding dat. Dat geldt ook voor een laag uit een
+  projectbestand van een ander QGIS-profiel of van een collega (een motomo-login die dit profiel niet kent) en voor een
+  laag met de oude verbinding op host en poort: die krijgt je huidige login. Een laag die je zelf naar een andere
+  bron wees (een andere database, tabel, host, eigen service of login) wordt nooit aangeraakt. Mijn projecten toont zulke lagen als
+  "niet geladen", niet als nieuw.
+
 ## 0.1.3
 
 - Mijn projecten: bij het gekozen project staat bij elke gevulde entiteit die nog niet in je QGIS-project staat de knop

@@ -1,6 +1,9 @@
 # Alleen instellingen voor pytest en ruff; de plugin zelf heeft geen build-systeem.
 [tool.pytest.ini_options]
 pythonpath = ["."]
+markers = [
+  "echte_lagen: de echte geldigheid van lagen en de echte controle van de database (tests/qgis/conftest.py)",
+]
 
 [tool.ruff]
 target-version = "py39"
