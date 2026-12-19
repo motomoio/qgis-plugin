@@ -1,9 +1,13 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Het tabblad "Mijn projecten": de projecten van de organisatie met hun entiteiten, de stand van de vulling
-en het gebied. Alleen met een sessie; zonder toont het de uitleg en de knoppen om in te loggen."""
+en het gebied. Alleen met een sessie; zonder toont het de uitleg en de knoppen om in te loggen.
+
+Bij een gekozen entiteit staat "Loskoppelen…" (#4428): eerst de voorvertoning van wat de catalogus verlaat, dan een
+bevestiging met die lijst, dan het loskoppelen via `SchrijfActie` (schrijven.py), daarna ververst het tabblad."""
 
 from __future__ import annotations
 
+import html
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from typing import Callable
@@ -27,6 +31,7 @@ from qgis.PyQt.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QMessageBox,
     QPushButton,
     QTreeWidget,
     QTreeWidgetItem,
@@ -36,17 +41,19 @@ from qgis.PyQt.QtWidgets import (
 
 from .. import config
 from ..api import catalog
-from ..api.catalog import Delivery, Entity, Project
+from ..api.catalog import Delivery, Entity, Project, kan_entiteit_zijn
 from ..api.client import ApiClient
 from ..api.errors import ApiError, NotLoggedIn
 from ..api.raster import Cutout
-from ..core import layers
+from ..auth.schrijfrecht import Schrijfrecht
+from ..core import layers, loskoppelen
 from ..core.fill_state import fill_label, klare_tabellen
 from ..core.geometry import geojson_to_wkt
 from ..tasks.ahn import MAP_ONTBREEKT, AhnTask, UitsnedeFout, laagnaam
 from .ahn_dialog import KAARTBEELD_ONBEKEND, AhnDialog, AhnKeuze, ahn_foutmelding, standaard_map
 from .login_panel import open_url_in_browser
-from .taken import TaakBeheer
+from .schrijven import SchrijfActie, vraag_in_venster
+from .taken import TaakBeheer, afgeschermd
 
 UITLEG = "Log in om de projecten van je organisatie te zien, met wat er in elk project zit en hoe ver de vulling is."
 BEZIG = "Bezig met laden…"
@@ -124,6 +131,23 @@ def foutmelding(fout: BaseException) -> str:
     return ONVERWACHT
 
 
+def los_venster(parent: QWidget | None, tekst: loskoppelen.Bevestiging) -> tuple[QMessageBox, object]:
+    """Het bevestigingsvenster met wat de voorvertoning gaf; Annuleren is de standaard (ook Escape en sluiten). De
+    namen komen van de dienst: de vraag als platte tekst, de uitleg ontsnapt (die zet Qt anders zelf als HTML)."""
+    box = QMessageBox(parent)
+    box.setIcon(QMessageBox.Icon.Warning if tekst.verlaat else QMessageBox.Icon.Question)
+    box.setWindowTitle("motomo")
+    box.setTextFormat(Qt.TextFormat.PlainText)
+    box.setText(tekst.vraag)
+    # Altijd met <p>, zodat Qt het als HTML leest en de ontsnapte tekens niet letterlijk toont.
+    box.setInformativeText("<p>" + html.escape(tekst.uitleg, quote=False).replace("\n", "<br>") + "</p>")
+    los = box.addButton(BEVESTIG_LOS, QMessageBox.ButtonRole.DestructiveRole)
+    annuleren = box.addButton(ANNULEER_LOS, QMessageBox.ButtonRole.RejectRole)
+    box.setDefaultButton(annuleren)
+    box.setEscapeButton(annuleren)
+    return box, los
+
+
 def zet_op_foutmelding(fout: BaseException) -> str:
     if isinstance(fout, ApiError) and fout.code in ZET_OP_UITLEG:
         return ZET_OP_UITLEG[fout.code]
@@ -150,6 +174,11 @@ REDEN_ONGELDIG = "QGIS kon de laag niet laden (zie het logboek)"
 REDEN_LAADT_NIET = "de laag staat er nog maar laadt niet"
 AFGEBROKEN = "Zet op in QGIS is afgebroken; er is niets veranderd."
 HERSTELLEN = "Herstellen"
+LOSKOPPELEN = "Loskoppelen…"
+LOSKOPPELEN_TIP = "Haal {entiteit} uit {project}. Eerst zie je wat er uit de catalogus van je organisatie verdwijnt."
+NIET_WIJZIGEN_TIP = "Je mag dit project niet wijzigen."
+BEVESTIG_LOS = "Loskoppelen"
+ANNULEER_LOS = "Annuleren"
 HERSTEL_TIP = (
     "De laag staat al in je QGIS-project maar laadt niet. Herstellen verbindt hem opnieuw; stijl, filter en plek "
     "blijven zoals ze zijn."
@@ -366,6 +395,7 @@ class ProjectsTab(QWidget):
         succes: Callable[[str], None] | None = None,
         kaartbrug: Callable[[], object | None] = lambda: None,
         parent: QWidget | None = None,
+        schrijfrecht: Schrijfrecht | None = None,
     ):
         super().__init__(parent)
         self._kaartbrug = kaartbrug  # de QgsLayerTreeMapCanvasBridge van QGIS, of None
@@ -397,6 +427,14 @@ class ProjectsTab(QWidget):
         self.ahn_bezig = False
         self._ahn: tuple[Project, AhnDialog, AhnTask, AhnKeuze] | None = None  # de lopende uitsnede
         self._ahn_aangenomen = False  # de dienst heeft de aanvraag aangenomen; het venster is dan dicht
+        # Loskoppelen: de ene ingang voor de schrijfactie (toestemming en één herhaling); zonder schrijfrecht geen knop.
+        self._schrijven = (
+            SchrijfActie(self._beheer, schrijfrecht, vraag_in_venster(self)) if schrijfrecht is not None else None
+        )
+        self.los_stand = "rust"  # "rust", "voorvertoning", "bevestigen" of "schrijven"; hoogstens één tegelijk
+        self.los_venster: QMessageBox | None = None
+        self._ververs_bij_tonen = False  # een loskoppeling werd afgebroken: de uitkomst is niet bekend
+        self._beheer.bij_annuleren(self._sluit_los_venster)
 
         self.uitleg = QLabel(UITLEG, self)
         self.uitleg.setWordWrap(True)
@@ -422,6 +460,7 @@ class ProjectsTab(QWidget):
         self.nieuw = QLabel(self)
         self.toevoegen = QPushButton(TOEVOEGEN, self)
         self.terugzetten = QPushButton(self)
+        self.loskoppelen = QPushButton(LOSKOPPELEN, self)
         self.kies_regel = QLabel(KIES_REGEL, self)
         self.regel = QLabel(self)
         self.regel.setWordWrap(True)
@@ -447,6 +486,7 @@ class ProjectsTab(QWidget):
         opzetten.addWidget(self.nieuw)
         opzetten.addWidget(self.toevoegen)
         opzetten.addWidget(self.terugzetten)
+        opzetten.addWidget(self.loskoppelen)
         opzetten.addStretch(1)
         self._opzetten = QWidget(self)
         self._opzetten.setLayout(opzetten)
@@ -470,6 +510,7 @@ class ProjectsTab(QWidget):
         self.zet_op.clicked.connect(lambda: self._zet_op())
         self.toevoegen.clicked.connect(lambda: self._zet_op())
         self.terugzetten.clicked.connect(self._terugzetten)
+        self.loskoppelen.clicked.connect(self._loskoppelen)
         self.boom.itemSelectionChanged.connect(self._knoppen_bijwerken)
         self.boom.currentItemChanged.connect(lambda *_: self._knoppen_bijwerken())
         self.destroyed.connect(self._beheer.sluit)
@@ -491,6 +532,7 @@ class ProjectsTab(QWidget):
         if not self._geladen and self._ingelogd():
             self._geladen = True
             self.vernieuwen()
+        self.ververs_als_nodig()
 
     def sessie_bijgewerkt(self) -> None:
         """Aanroepen als de sessie kan zijn gewijzigd: laadt bij inloggen, ruimt op bij uitloggen. Een verversing
@@ -506,6 +548,7 @@ class ProjectsTab(QWidget):
         else:
             self.annuleer()
             self._geladen = False
+            self._ververs_bij_tonen = False  # uitgelogd: er is niets te verversen
             self._wissen()
             self._in_catalogus(frozenset())
         self._weergave_bijwerken()
@@ -513,6 +556,7 @@ class ProjectsTab(QWidget):
     def vernieuwen(self) -> None:
         if not self._ingelogd():
             return
+        self._ververs_bij_tonen = False
         self._volgnummer += 1
         volgnummer = self._volgnummer
         self.bezig = True
@@ -539,11 +583,19 @@ class ProjectsTab(QWidget):
         self.zet_op_bezig = False
         self.controle_bezig = False
         self._controle_nummer += 1
+        if self.los_stand == "schrijven":
+            self._ververs_bij_tonen = True  # misschien is ze al losgekoppeld: bij het volgende tonen verversen
+        self.los_stand = "rust"
         if not self._projecten:
             self._geladen = False
         self._zet_status("")
         self.vernieuwen_knop.setEnabled(True)
         self._knoppen_bijwerken()
+
+    def ververs_als_nodig(self) -> None:
+        """Een loskoppeling werd afgebroken (dock dicht): zodra het dock weer zichtbaar is de stand ophalen."""
+        if self._ververs_bij_tonen and self._ingelogd():
+            self.vernieuwen()
 
     def sluit(self) -> None:
         """Bij unload: annuleren en daarna nooit meer een terugroep uitvoeren."""
@@ -680,6 +732,7 @@ class ProjectsTab(QWidget):
         self.regel.setVisible(ingelogd and bool(regel))
         self.ahn.setEnabled(project is not None and not self.ahn_bezig)
         self.ahn.setToolTip(KIES_EERST if project is None else AHN_TIP)
+        self._losknop_bijwerken(project)
         self._entiteitknoppen_bijwerken(project)
         if project is None:
             self.toon_gebied.setEnabled(False)
@@ -797,6 +850,120 @@ class ProjectsTab(QWidget):
             project = self._projecten.get(item.data(0, PROJECT_ID))
             if project is not None:
                 item.setText(1, self._projectstand(project))
+
+    # -- loskoppelen ------------------------------------------------------------------------------------
+
+    def _gekozen_entiteit(self) -> str | None:
+        """De naam van de gekozen entiteit (ook als een aspect eronder gekozen is); None bij een project."""
+        items = self.boom.selectedItems() or ([self.boom.currentItem()] if self.boom.currentItem() else [])
+        item = items[0] if items else None
+        while item is not None and item.data(0, ENTITEIT) is None:
+            item = item.parent()
+        naam = item.data(0, ENTITEIT) if item is not None else None
+        return naam if isinstance(naam, str) else None
+
+    def _titels(self) -> dict[str, str]:
+        return {e.entity: e.title for e in self._entiteiten if e.title}
+
+    def _losknop_bijwerken(self, project: Project | None) -> None:
+        entiteit = self._gekozen_entiteit() if project is not None else None
+        zichtbaar = self._schrijven is not None and self._ingelogd() and entiteit is not None
+        self.loskoppelen.setVisible(zichtbaar)
+        if not zichtbaar:
+            return
+        # De dienst beslist; de plugin toont de knop alleen bruikbaar waar `level` wijzigen zegt.
+        mag = project.mag_wijzigen and kan_entiteit_zijn(entiteit)
+        self.loskoppelen.setEnabled(mag and self.los_stand == "rust")
+        naam = self._titels().get(entiteit) or entiteit
+        tip = LOSKOPPELEN_TIP.format(entiteit=naam, project=project.name)
+        self.loskoppelen.setToolTip(tip if mag else NIET_WIJZIGEN_TIP)
+
+    def _loskoppelen(self) -> None:
+        """Eerst de voorvertoning (een leesroute, buiten de hoofdthread); de bevestiging volgt op haar antwoord."""
+        project, entiteit = self._gekozen_project(), self._gekozen_entiteit()
+        if self._schrijven is None or self.los_stand != "rust" or project is None or entiteit is None:
+            return
+        if not project.mag_wijzigen or not self._ingelogd():
+            return
+        self.los_stand = "voorvertoning"
+        self._knoppen_bijwerken()
+        client, pid = self._client, project.id
+        self._beheer.start(
+            "motomo: nagaan wat de catalogus verlaat",
+            # In een tupel: QgsTask.fromFunction geeft een leeg (onwaar) resultaat niet door.
+            lambda _taak: (catalog.leaving(client, pid, entiteit),),
+            lambda fout, uitkomst: self._na_voorvertoning(project, entiteit, fout, uitkomst),
+        )
+
+    def _na_voorvertoning(self, project: Project, entiteit: str, fout: BaseException | None, uitkomst) -> None:
+        if self.los_stand != "voorvertoning":
+            return
+        verlaat = uitkomst[0] if isinstance(uitkomst, tuple) and len(uitkomst) == 1 else None
+        if fout is not None or not isinstance(verlaat, tuple):
+            # Zonder voorvertoning geen bevestiging, en dus geen loskoppeling.
+            self.los_stand = "rust"
+            self._knoppen_bijwerken()
+            zin = loskoppelen.voorvertoning_mislukt(fout) if fout is not None else loskoppelen.NIETS_LOSGEKOPPELD
+            self._melding(zin)
+            return
+        titels = self._titels()
+        tekst = loskoppelen.bevestiging(project, entiteit, verlaat, titels)
+        self.los_stand = "bevestigen"
+        box, los = los_venster(self, tekst)
+        self.los_venster = box
+
+        def gesloten(_code: int = 0) -> None:
+            if self.los_venster is not box:
+                return  # het tabblad sloot het venster (annuleren, uitloggen): niemand antwoordde
+            self.los_venster = None
+            gekozen = box.clickedButton() is los
+            box.deleteLater()
+            if not gekozen or self.los_stand != "bevestigen" or not self._ingelogd():
+                self.los_stand = "rust"
+                self._knoppen_bijwerken()
+                return
+            self._schrijf_los(project, entiteit, tekst.verlaat, titels)
+
+        box.finished.connect(gesloten)
+        box.open()
+
+    def _sluit_los_venster(self) -> None:
+        box, self.los_venster = self.los_venster, None
+        if box is not None:
+            box.close()
+            box.deleteLater()
+
+    def _schrijf_los(self, project: Project, entiteit: str, bevestigd: bool, titels: dict[str, str]) -> None:
+        if self._schrijven is None:
+            return
+        self.los_stand = "schrijven"
+        self._knoppen_bijwerken()
+        client, pid = self._client, project.id
+        # Met `confirmed` alleen als de bevestiging zei dat er iets de catalogus verlaat; anders weigert de dienst
+        # (409) als dat intussen anders is, in plaats van iets weg te halen dat de gebruiker niet zag.
+        aanroep = lambda: catalog.remove_entity(client, pid, entiteit, confirmed=bevestigd)  # noqa: E731
+        self._schrijven.start(
+            "motomo: entiteit loskoppelen",
+            aanroep,
+            lambda fout, _resultaat: self._losgekoppeld(project, entiteit, titels, fout),
+        )
+
+    def _losgekoppeld(
+        self, project: Project, entiteit: str, titels: dict[str, str], fout: BaseException | None
+    ) -> None:
+        if self.los_stand != "schrijven":
+            return
+        self.los_stand = "rust"
+        if not self._ingelogd():
+            self._knoppen_bijwerken()
+            return  # intussen uitgelogd: niets melden, niets verversen
+        if fout is None:
+            afgeschermd(self._succes, loskoppelen.gelukt_tekst(project, entiteit, titels))
+        else:
+            afgeschermd(self._melding, loskoppelen.weigering(fout).tekst)
+        if loskoppelen.bereikte_de_dienst(fout):
+            self.vernieuwen()  # de stand van de dienst, ook als de uitkomst niet bekend is
+        self._knoppen_bijwerken()
 
     # -- zet op in QGIS en bijhouden ---------------------------------------------------------------------
 
