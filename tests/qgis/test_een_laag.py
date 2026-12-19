@@ -415,7 +415,7 @@ def test_herstellen_bij_een_entiteit_meldt_het_herstel(monkeypatch):
     [oud] = motomo_lagen()
     kapot = {oud.id()}
     monkeypatch.setattr(layers, "is_valid", lambda laag: laag.id() not in kapot)
-    monkeypatch.setattr(layers, "_herstel", lambda lagen, *a: (kapot.clear() or ("meetpunt|geometrie|",), ()))
+    monkeypatch.setattr(layers, "_herstel", lambda lagen, *a: (kapot.clear() or ("meetpunt|geometrie|",), (), ()))
     o.tab._lagen_bijwerken()
     klik(o, "meetpunt")
     assert o.succes[-1] == "Meetpunt: 1 laag hersteld"
@@ -434,3 +434,43 @@ def test_een_geldige_laag_blijft_staan_als_een_andere_laag_ongeldig_is(monkeypat
     pomp(lambda: len(o.meldingen) + len(o.succes) > n and not o.tab.zet_op_bezig)
     na = {la.customProperty(layers.KEY_PROPERTY): la.id() for la in motomo_lagen()}
     assert {k: na[k] for k in voor} == voor  # elke laag die er stond staat er nog, met hetzelfde id
+
+
+def ongeldig(monkeypatch, *namen):
+    """De lagen van deze entiteiten gelden vanaf hier als ongeldig."""
+    kapot = {la.id() for la in motomo_lagen() if la.customProperty(layers.ENTITY_PROPERTY) in namen}
+    monkeypatch.setattr(layers, "is_valid", lambda laag: laag.id() not in kapot)
+    return kapot
+
+
+def test_herstellen_bij_een_onbereikbare_database_zegt_niet_hersteld(monkeypatch):
+    o = opzet()
+    klik(o, "meetpunt")
+    ongeldig(monkeypatch, "meetpunt")
+    monkeypatch.setattr(layers, "check_database", lambda qgz, authcfg: layers.DatabaseCheck(reachable=False))
+    o.tab._lagen_bijwerken()
+    klik(o, "meetpunt")
+    assert o.meldingen[-1] == f"Meetpunt: niet hersteld; {projects_tab.REDEN_ONBEREIKBAAR}."
+
+
+def test_herstellen_zonder_tabel_noemt_de_reden(monkeypatch):
+    o = opzet()
+    klik(o, "meetpunt")
+    ongeldig(monkeypatch, "meetpunt")
+    monkeypatch.setattr(
+        layers, "check_database", lambda qgz, authcfg: layers.DatabaseCheck(True, frozenset(), VERBINDING)
+    )
+    o.tab._lagen_bijwerken()
+    klik(o, "meetpunt")
+    assert o.meldingen[-1] == "Meetpunt: niet hersteld; de data staat nog niet in je database."
+
+
+def test_ontbrekend_en_ongeldig_samen_geeft_een_knop_die_zegt_wat_hij_doet(monkeypatch):
+    o = opzet()
+    klik(o, "pand")
+    [gebruik] = [la for la in motomo_lagen() if la.customProperty(layers.KEY_PROPERTY) == "pand_actueel__gebruik||"]
+    QgsProject.instance().removeMapLayer(gebruik.id())
+    ongeldig(monkeypatch, "pand")
+    o.tab._lagen_bijwerken()
+    assert knop(o, "pand").text() == projects_tab.TOEVOEGEN
+    assert knop(o, "pand").toolTip() == projects_tab.TOEVOEGEN_EN_HERSTEL_TIP

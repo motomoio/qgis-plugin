@@ -842,3 +842,31 @@ def test_lagen_buiten_de_gecontroleerde_database_krijgen_geen_tabelcontrole(proj
     uitkomst = zet_op(project, qgz, database=controle(()))
     assert {bronnen["Meetpunt"], bronnen["Wegdeel"], bronnen["eigendom"]} <= set(uitkomst.added)
     assert len(uitkomst.missing_table) == 6
+
+
+@pytest.mark.echte_lagen
+def test_een_bestaande_ongeldige_laag_zonder_tabel_wordt_niet_aangeraakt(project, monkeypatch):
+    zoals_013(project, monkeypatch)
+    bronnen = {la.id(): la.source() for la in project.mapLayers().values()}
+    monkeypatch.setattr(layers, "_zet_bron", lambda *a: pytest.fail("verbinding geprobeerd"))
+    uitkomst = zet_op(project, database=controle(()))
+    assert len(uitkomst.still_missing_table) == 9 and uitkomst.still_invalid == ()
+    assert {la.id(): la.source() for la in project.mapLayers().values()} == bronnen
+
+
+def zet_bron(laag, bron: str) -> None:
+    from qgis.core import QgsDataProvider
+
+    laag.setDataSource(bron, laag.name(), laag.providerType(), QgsDataProvider.ProviderOptions(), False)
+
+
+@pytest.mark.echte_lagen
+def test_een_laag_op_een_andere_host_wordt_niet_aangeraakt(project, monkeypatch):
+    zoals_013(project, monkeypatch)
+    laag = per_sleutel(project)["meetpunt|geometrie|"]
+    zet_bron(laag, laag.source().replace("host=db.example", "host=ander.example"))
+    bron = laag.source()
+    alle = {("motomo_data", s.table) for s in layers.read_layers(ZONDER_WHEN)}
+    uitkomst = zet_op(project, database=controle(alle))
+    assert per_sleutel(project)["meetpunt|geometrie|"].source() == bron
+    assert "meetpunt|geometrie|" in uitkomst.still_invalid

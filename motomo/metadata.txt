@@ -15,7 +15,7 @@ icon=icon.png
 experimental=True
 supportsQt6=True
 license=GPL-2.0-or-later
-changelog=0.1.4: Set up in QGIS and Add no longer add a layer that cannot be loaded; the message says what was skipped and why (data not yet in your database, or database unreachable), and it is tried again next time. A motomo layer already in your project that does not load is never replaced or removed: Set up in QGIS and Repair reconnect it in place, keeping its style, filter and position.
+changelog=0.1.4: Set up in QGIS and Add no longer add a layer that cannot be loaded; the message says what was skipped and why (data not yet in your database, or database unreachable), and it is tried again next time. A motomo layer already in your project that does not load is never replaced or removed: Set up in QGIS and Repair reconnect it in place, keeping its style, filter and position; a layer you pointed at another source is left alone.
   0.1.3: My projects has an Add button per filled entity that adds only that layer (with its aspects) to the open QGIS project.
   0.1.2: the Register shows details per item: licence, source holder, themes, freshness at motomo, history, coverage and related items (click to show them).
   0.1.1: first published experimental release with sign-in, the Register, My projects, one-click project setup in QGIS and the AHN clip.

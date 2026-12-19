@@ -11,6 +11,7 @@ wordt nooit vervangen of weggehaald, maar ter plekke hersteld (`setDataSource`, 
 """
 
 import os
+import re
 import socket
 import threading
 import time
@@ -18,6 +19,7 @@ import time
 import pytest
 from qgis.core import (
     QgsApplication,
+    QgsDataProvider,
     QgsPalLayerSettings,
     QgsProject,
     QgsSettings,
@@ -128,6 +130,11 @@ def zet_op(authcfg, qgz=None, controleren=True, **kw):
     return layers.import_layers(qgz, QgsProject.instance(), PID, "Drones", authcfg, database=controle, **kw)
 
 
+def zet_bron(laag, bron: str) -> None:
+    """Zoals "Gegevensbron wijzigen" in QGIS: zelfde laag, andere bron."""
+    laag.setDataSource(bron, laag.name(), laag.providerType(), QgsDataProvider.ProviderOptions(), False)
+
+
 def lagen():
     return {la.customProperty(layers.KEY_PROPERTY): la for la in QgsProject.instance().mapLayers().values()}
 
@@ -203,7 +210,7 @@ def test_een_ongeldige_laag_blijft_staan_zolang_de_tabel_er_niet_is(db, monkeypa
     authcfg = db()
     oud_id = oude_drones(authcfg, monkeypatch)
     uitkomst = zet_op(authcfg)
-    assert uitkomst.still_invalid == (DRONE,) and uitkomst.added == () and uitkomst.repaired == ()
+    assert uitkomst.still_missing_table == (DRONE,) and uitkomst.added == () and uitkomst.repaired == ()
     assert [la.id() for la in QgsProject.instance().mapLayers().values() if la.name() == "Drones"] == [oud_id]
 
 
@@ -347,3 +354,57 @@ def test_een_database_die_niet_antwoordt_houdt_de_hoofdthread_niet_vast(db, kort
     assert duur >= 2.5  # hij wachtte echt op de time-out
     assert len(tikken) >= duur / 0.05 * 0.5  # en de hoofdthread liep door
     assert max(b - a for a, b in zip(tikken, tikken[1:])) < 1
+
+
+# -- herstel alleen op de eigen bron (herstelronde 2) ---------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "andere_bron",
+    [
+        lambda bron: re.sub(r"service='[^']*'", "service='eigen-dienst'", bron),  # een eigen service
+        lambda bron: re.sub(r"service='[^']*'", "host=ander.example port=5432", bron),  # een andere host
+        lambda bron: re.sub(r"service='motomo-[^']*'", "service='motomo-andere-organisatie'", bron),
+    ],
+    ids=["eigen service", "andere host", "service van een andere database"],
+)
+def test_een_laag_op_een_andere_verbinding_wordt_niet_aangeraakt(db, monkeypatch, andere_bron):
+    # De gebruiker wees de laag naar een andere bron (Gegevensbron wijzigen neemt de motomo-eigenschappen mee). In de
+    # database van de plugin staat wel een tabel met dezelfde naam: een herstel zou de laag stil daarnaar wijzen.
+    authcfg = db()
+    oude_drones(authcfg, monkeypatch)
+    laag = lagen()[DRONE]
+    zet_bron(laag, andere_bron(laag.source()))
+    bron = laag.source()
+    maak_drones()
+    uitkomst = zet_op(authcfg)
+    assert lagen()[DRONE].source() == bron
+    assert not lagen()[DRONE].isValid()
+    assert uitkomst.still_invalid == (DRONE,) and uitkomst.repaired == ()
+
+
+def test_blijft_een_laag_met_een_nieuwe_bron_ongeldig_dan_komt_de_oude_bron_terug(db, monkeypatch):
+    # De laag staat op de ruwe bron uit het projectbestand (zonder service en authcfg). De controle zegt dat de tabel
+    # er is, maar hij is er niet: de nieuwe bron laadt niet, en de oude komt terug. Het project is niet gewijzigd.
+    authcfg = db()
+    qgz = met_drones(qgz_voor(HOST))
+    oude_drones(authcfg, monkeypatch)
+    [ruw] = [b.datasource for b in layers._lees(qgz) if b.source.key == DRONE]
+    laag = lagen()[DRONE]
+    zet_bron(laag, ruw)
+    bron = laag.source()
+    QgsProject.instance().setDirty(False)
+    controle = layers.DatabaseCheck(True, frozenset({("motomo_data", "drone")}), layers._verbinding(ruw))
+    uitkomst = layers.import_layers(qgz, QgsProject.instance(), PID, "Drones", authcfg, database=controle)
+    assert uitkomst.still_invalid == (DRONE,)
+    assert lagen()[DRONE].source() == bron
+    assert not QgsProject.instance().isDirty()
+
+
+def test_een_bestaande_laag_zonder_tabel_noemt_de_reden(db, monkeypatch):
+    authcfg = db()
+    oude_drones(authcfg, monkeypatch)
+    bron = lagen()[DRONE].source()
+    uitkomst = zet_op(authcfg)
+    assert uitkomst.still_missing_table == (DRONE,) and uitkomst.still_invalid == ()
+    assert lagen()[DRONE].source() == bron  # niet aangeraakt: geen verbinding geprobeerd

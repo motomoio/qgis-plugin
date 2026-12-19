@@ -154,6 +154,10 @@ HERSTEL_TIP = (
     "De laag staat al in je QGIS-project maar laadt niet. Herstellen verbindt hem opnieuw; stijl, filter en plek "
     "blijven zoals ze zijn."
 )
+TOEVOEGEN_EN_HERSTEL_TIP = (
+    "Zet de lagen van deze entiteit die nog ontbreken in het geopende QGIS-project, en verbindt de lagen die er al "
+    "staan maar niet laden opnieuw (stijl, filter en plek blijven)."
+)
 
 
 def namen_tekst(namen: list[str]) -> str:
@@ -170,7 +174,13 @@ def lagen_hersteld(n: int) -> str:
 
 def mislukt(uitkomst: layers.ImportResult) -> bool:
     """Of er iets niet lukte: dan een waarschuwing in plaats van een succesmelding."""
-    return bool(uitkomst.missing_table or uitkomst.not_valid or uitkomst.unreachable or uitkomst.still_invalid)
+    return bool(
+        uitkomst.missing_table
+        or uitkomst.not_valid
+        or uitkomst.unreachable
+        or uitkomst.still_invalid
+        or uitkomst.still_missing_table
+    )
 
 
 def overgeslagen_tekst(uitkomst: layers.ImportResult, namen: dict[str, str]) -> str:
@@ -193,6 +203,12 @@ def overgeslagen_tekst(uitkomst: layers.ImportResult, namen: dict[str, str]) -> 
         n = len(uitkomst.still_invalid)
         werkwoord = "staat er nog maar laadt niet" if n == 1 else "staan er nog maar laden niet"
         delen.append(f"{n} {werkwoord}: {lijst(uitkomst.still_invalid)}")
+    if uitkomst.still_missing_table:
+        n = len(uitkomst.still_missing_table)
+        werkwoord = "staat er nog maar laadt niet" if n == 1 else "staan er nog maar laden niet"
+        delen.append(
+            f"{n} {werkwoord} omdat de data nog niet in je database staat: {lijst(uitkomst.still_missing_table)}"
+        )
     return "; ".join(delen)
 
 
@@ -230,13 +246,15 @@ def entiteit_tekst(titel: str, uitkomst: layers.ImportResult, namen: dict[str, s
         r
         for r, ja in (
             (REDEN_ONBEREIKBAAR, uitkomst.unreachable),
-            (REDEN_GEEN_TABEL, uitkomst.missing_table),
+            (REDEN_GEEN_TABEL, uitkomst.missing_table or uitkomst.still_missing_table),
             (REDEN_ONGELDIG, uitkomst.not_valid),
             (REDEN_LAADT_NIET, uitkomst.still_invalid),
         )
         if ja
     ]
-    werkwoord = "niet hersteld" if uitkomst.still_invalid and not uitkomst.missing_table else "niet toegevoegd"
+    # Het werkwoord volgt wat de knop deed: ging het om een laag die er nog niet stond, dan "toevoegen".
+    nieuw = set(uitkomst.unreachable + uitkomst.missing_table + uitkomst.not_valid) - set(uitkomst.skipped_present)
+    werkwoord = "niet toegevoegd" if nieuw else "niet hersteld"
     return f"{titel}: {werkwoord}; {'; '.join(redenen)}."
 
 
@@ -707,7 +725,8 @@ class ProjectsTab(QWidget):
     def _entiteitsoort(
         self, project_id: str, entiteit: Entity | None, aanwezig: set[str], kapot: set[str] = frozenset()
     ) -> str | None:
-        """None (niet gevuld), "knop", "herstel", "erin" of "geen". `aanwezig`: sleutels met een geldige laag;
+        """None (niet gevuld), "knop", "herstel", "beide" (ontbrekende én ongeldige lagen), "erin" of "geen".
+        `aanwezig`: sleutels met een geldige laag;
         `kapot`: sleutels met alleen ongeldige lagen. Met een bekend .qgz: de sleutels van de lagen op de klare
         tabellen tegen die in het project, en "geen" als het .qgz er geen laag voor heeft. Zonder (nog nooit
         opgehaald): op tabel, en de knop zolang niet elke klare tabel een laag heeft. "herstel" als wat ontbreekt er
@@ -724,19 +743,23 @@ class ProjectsTab(QWidget):
             geldig, alle = op_tabel(aanwezig), op_tabel(aanwezig | set(kapot))
             if all(t in geldig for t in tabellen):
                 return "erin"
-            return "herstel" if all(t in alle for t in tabellen) else "knop"
+            if all(t in alle for t in tabellen):
+                return "herstel"
+            return "beide" if op_tabel(set(kapot)) & set(tabellen) else "knop"
         sleutels = {k for t in tabellen for k in bekend.get(t, ())}
         if not sleutels:
             return "geen"
         if sleutels <= aanwezig:
             return "erin"
-        return "herstel" if sleutels <= aanwezig | set(kapot) else "knop"
+        if sleutels <= aanwezig | set(kapot):
+            return "herstel"
+        return "beide" if sleutels & set(kapot) else "knop"
 
     def _zet_entiteitstand(
         self, item: QTreeWidgetItem, naam: str, entiteit: Entity | None, soort: str | None, bruikbaar: bool
     ) -> None:
         bestaand = self.boom.itemWidget(item, STAND_KOLOM)
-        if soort in ("knop", "herstel"):
+        if soort in ("knop", "herstel", "beide"):
             item.setText(STAND_KOLOM, "")  # de knop staat erop; de stand blijft in de tooltip
             if not isinstance(bestaand, QPushButton):
                 bestaand = QPushButton(TOEVOEGEN)
@@ -745,7 +768,7 @@ class ProjectsTab(QWidget):
                 self.boom.setItemWidget(item, STAND_KOLOM, bestaand)
             # Dezelfde knop; de tekst zegt wat hij doet.
             bestaand.setText(HERSTELLEN if soort == "herstel" else TOEVOEGEN)
-            bestaand.setToolTip(HERSTEL_TIP if soort == "herstel" else EEN_LAAG_TIP)
+            bestaand.setToolTip({"herstel": HERSTEL_TIP, "beide": TOEVOEGEN_EN_HERSTEL_TIP}.get(soort, EEN_LAAG_TIP))
             bestaand.setEnabled(bruikbaar)
             return
         if bestaand is not None:

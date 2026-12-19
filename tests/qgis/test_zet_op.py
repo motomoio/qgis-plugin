@@ -732,6 +732,6 @@ def test_de_melding_noemt_herstelde_lagen(monkeypatch):
     zet_op(o)
     ongeldig_maken(monkeypatch)
     controle(monkeypatch, met_tabellen(ALLE_TABELLEN))
-    monkeypatch.setattr(layers, "_herstel", lambda kapot, *a: (("meetpunt|geometrie|", "perceel|geometry|"), ()))
+    monkeypatch.setattr(layers, "_herstel", lambda kapot, *a: (("meetpunt|geometrie|", "perceel|geometry|"), (), ()))
     zet_op(o, aantal_meldingen=2)
     assert o.succes[-1] == "2 lagen hersteld"

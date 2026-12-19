@@ -359,6 +359,14 @@ van een verbinding is die van QGIS (Instellingen, `PostgreSQL/default_timeout`, 
 controle tegen een poort die niet antwoordt 3,0 s, in de werkthread, terwijl de hoofdthread elke 50 ms een timer
 afhandelde.
 
+Herstel raakt alleen een laag die nog op dezelfde tabel en verbinding staat als de bron in het projectbestand van
+motomo (schema, tabel, geometriekolom, database, host, poort, service, authcfg en gebruiker; filter en sleutelkolom
+mogen afwijken). Blijft de laag na de nieuwe bron ongeldig, dan krijgt hij de oude bron terug. Gemeten in beide images
+(`n2-4431/meet4.py`, een laag op een tabel die niet bestaat): `setDataSource` met dezelfde bron, met de ruwe bron
+uit het projectbestand en terug naar de service-bron kostte elk 0,000 tot 0,003 s, en zette `isDirty()` van het project
+in geen van de gevallen. Bij een database die niet antwoordt zou het terugzetten zo lang duren als de time-out; de
+plugin zet de bron daarom alleen opnieuw na een controle die de tabel zag.
+
 ## Open
 
 - **QGIS op Windows** (installer): niet gemeten. Te proberen zonder `PGSSLROOTCERT` in de omgeving: geeft "Zet op in

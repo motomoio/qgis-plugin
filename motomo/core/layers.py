@@ -101,6 +101,7 @@ class ImportResult:
     # Ongeldige lagen die er al stonden: weer geldig gemaakt, of ze staan er nog en laden niet. Nooit vervangen.
     repaired: tuple[str, ...] = ()
     still_invalid: tuple[str, ...] = ()
+    still_missing_table: tuple[str, ...] = ()  # staat er nog, laadt niet: de controle vond de tabel niet
 
 
 @dataclass(frozen=True)
@@ -389,7 +390,7 @@ def import_layers(
             (), overgeslagen, opnieuw, unreachable=tuple(b.source.key for b in nieuw) + kapotte_sleutels
         )
     per_sleutel = {b.source.key: b for b in bronlagen}
-    hersteld, blijft = _herstel(kapot, per_sleutel, database, authcfg)
+    hersteld, blijft, blijft_zonder_tabel = _herstel(kapot, per_sleutel, database, authcfg)
     zonder_tabel: tuple[str, ...] = ()
     if database is not None:
         zonder_tabel = tuple(
@@ -398,7 +399,13 @@ def import_layers(
         nieuw = [b for b in nieuw if b.source.key not in zonder_tabel]
     if not nieuw:
         return ImportResult(
-            (), overgeslagen, opnieuw, missing_table=zonder_tabel, repaired=hersteld, still_invalid=blijft
+            (),
+            overgeslagen,
+            opnieuw,
+            missing_table=zonder_tabel,
+            repaired=hersteld,
+            still_invalid=blijft,
+            still_missing_table=blijft_zonder_tabel,
         )
 
     leeg = not project.mapLayers() and not project.isDirty()
@@ -429,6 +436,7 @@ def import_layers(
                 not_valid=ongeldig,
                 repaired=hersteld,
                 still_invalid=blijft,
+                still_missing_table=blijft_zonder_tabel,
             )
         if leeg:
             project.setCrs(bron.crs())
@@ -469,38 +477,91 @@ def import_layers(
     zonder_service = service is None and any(_controleert_certificaat(la) for la in nieuwe_lagen)
     if zonder_service:
         QgsMessageLog.logMessage(ZONDER_SERVICE_LOG, "motomo", Qgis.MessageLevel.Warning)
-    return ImportResult(toegevoegd, overgeslagen, opnieuw, zonder_service, zonder_tabel, ongeldig, (), hersteld, blijft)
+    return ImportResult(
+        toegevoegd,
+        overgeslagen,
+        opnieuw,
+        zonder_service,
+        zonder_tabel,
+        ongeldig,
+        (),
+        hersteld,
+        blijft,
+        blijft_zonder_tabel,
+    )
 
 
 def _herstel(
     kapot: list[QgsMapLayer], per_sleutel: dict[str, _Bronlaag], database: DatabaseCheck | None, authcfg: str
-) -> tuple[tuple[str, ...], tuple[str, ...]]:
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
     """Zet de bron van elke ongeldige laag opnieuw, met dezelfde naam en provider (`setDataSource`, zonder de
     standaardstijl te laden): laag-id, plek in de boom, stijl, labels en filter blijven (gemeten in 3.44 en 4.4,
-    docs/METING.md). Alleen na een controle die "bereikbaar" zei, en niet als de tabel van de laag ontbreekt: dan
-    zou het alleen een verbinding op de hoofdthread kosten. Geeft (hersteld, blijft ongeldig) als sleutels."""
+    docs/METING.md). Alleen:
+    - na een controle die "bereikbaar" zei;
+    - als de laag nog op dezelfde tabel en verbinding staat als de bron in het projectbestand van motomo
+      (`_zelfde_bron`). Wees de gebruiker hem naar een andere host, service, login of database, dan blijft hij
+      onaangeroerd: anders zou hij zijn eigen verbinding kwijtraken, of stil naar een tabel met dezelfde naam in de
+      huidige database wijzen;
+    - niet als de controle zei dat de tabel ontbreekt (dat kost alleen een verbinding op de hoofdthread).
+    Blijft de laag ongeldig, dan krijgt hij zijn oude bron terug. Geeft (hersteld, blijft ongeldig, blijft ongeldig
+    omdat de tabel ontbreekt) als sleutels."""
     volgorde = {k: n for n, k in enumerate(per_sleutel)}
     if database is None or not kapot:
-        return (), _in_volgorde({la.customProperty(KEY_PROPERTY) for la in kapot}, volgorde)
+        return (), _in_volgorde({la.customProperty(KEY_PROPERTY) for la in kapot}, volgorde), ()
     service = tls.service_for(authcfg)
-    hersteld, blijft = set(), set()
+    hersteld, blijft, zonder_tabel = set(), set(), set()
     for la in kapot:
         sleutel = la.customProperty(KEY_PROPERTY)
         b = per_sleutel.get(sleutel)
-        if b is not None and _te_controleren(database, b) and not _heeft_tabel(database, b.source):
+        if (
+            b is None
+            or la.providerType() != "postgres"
+            or not _zelfde_bron(la.source(), b.datasource, authcfg, service)
+        ):
             blijft.add(sleutel)
             continue
-        if la.providerType() == "postgres" and "table=" in la.source():
-            la.setDataSource(
-                _met_authcfg(la.source(), authcfg, service),
-                la.name(),
-                la.providerType(),
-                QgsDataProvider.ProviderOptions(),
-                False,
-            )
-        (hersteld if is_valid(la) else blijft).add(sleutel)
-    blijft -= hersteld  # twee lagen op één sleutel: één die weer laadt telt als hersteld
-    return _in_volgorde(hersteld, volgorde), _in_volgorde(blijft, volgorde)
+        if _te_controleren(database, b) and not _heeft_tabel(database, b.source):
+            zonder_tabel.add(sleutel)
+            continue
+        oud = la.source()
+        nieuw = _met_authcfg(oud, authcfg, service)
+        _zet_bron(la, nieuw)
+        if is_valid(la):
+            hersteld.add(sleutel)
+            continue
+        if la.source() != oud:
+            _zet_bron(la, oud)  # niets veranderd achterlaten (gemeten: een paar ms, de verbinding faalt direct)
+        blijft.add(sleutel)
+    # twee lagen op één sleutel: één die weer laadt telt als hersteld
+    blijft -= hersteld
+    zonder_tabel -= hersteld | blijft
+    return _in_volgorde(hersteld, volgorde), _in_volgorde(blijft, volgorde), _in_volgorde(zonder_tabel, volgorde)
+
+
+def _zet_bron(laag: QgsMapLayer, bron: str) -> None:
+    laag.setDataSource(bron, laag.name(), laag.providerType(), QgsDataProvider.ProviderOptions(), False)
+
+
+def _zelfde_bron(laagbron: str, motomobron: str, authcfg: str, service: str | None) -> bool:
+    """Of de laag op dezelfde tabel en verbinding staat als de bron uit het projectbestand van motomo, ruw of zoals
+    `_met_authcfg` hem voor deze service en authcfg maakt. Vergeleken: schema, tabel, geometriekolom, database, host,
+    poort, service en authcfg. Het filter (`sql=`) en de sleutelkolom zijn van de gebruiker en mogen afwijken."""
+
+    def kern(tekst: str) -> tuple[str, ...]:
+        uri = QgsDataSourceUri(tekst)
+        return (
+            uri.schema(),
+            uri.table(),
+            uri.geometryColumn(),
+            uri.database(),
+            uri.host(),
+            uri.port(),
+            uri.service(),
+            uri.authConfigId(),
+            uri.username(),
+        )
+
+    return kern(laagbron) in {kern(motomobron), kern(_met_authcfg(motomobron, authcfg, service))}
 
 
 def _in_volgorde(sleutels: Iterable[str], volgorde: dict[str, int]) -> tuple[str, ...]:

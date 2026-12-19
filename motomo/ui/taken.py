@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Eén weg voor de taken van de tabbladen: elke aanroep loopt in een QgsTask, en een late terugroep raakt
-nooit een widget aan nadat het tabblad is afgesloten of de taak is geannuleerd."""
+nooit een widget aan nadat het tabblad is afgesloten of zijn taken heeft geannuleerd (`annuleer`)."""
 
 from __future__ import annotations
 
@@ -29,8 +29,9 @@ class TaakBeheer:
     def start(
         self, naam: str, werk: Callable[[QgsTask], Any], klaar: Callable[[BaseException | None, Any], None]
     ) -> QgsTask:
-        """`werk` draait in een werkthread; `klaar(fout, resultaat)` op de hoofdthread, tenzij de taak is
-        geannuleerd of het beheer is gesloten. `resultaat` is None bij een afgebroken taak."""
+        """`werk` draait in een werkthread; `klaar(fout, resultaat)` op de hoofdthread, tenzij `annuleer()` of
+        `sluit()` van dit beheer intussen liep. Wordt de taak zelf geannuleerd (bijvoorbeeld in de taakbeheerder van
+        QGIS), dan komt `klaar` wel, met een fout en `resultaat` None."""
         if self._gesloten:
             raise RuntimeError("TaakBeheer is gesloten")
         generatie = self._generatie
