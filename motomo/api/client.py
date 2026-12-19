@@ -9,7 +9,9 @@ import os
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Protocol
+from urllib.parse import urlsplit
 
+from .. import config
 from .errors import ApiError, NotLoggedIn, error_from, onverwacht_antwoord
 from .transport import GEEN_VERBINDING, TIJDSLIMIET_S, Response, SchrijfFout, Transport
 
@@ -36,6 +38,19 @@ class ApiClient:
     def post_json(self, url: str, body: dict, *, auth: bool = True) -> tuple[Response, Any]:
         headers = {"Accept": "application/json", "Content-Type": "application/json"}
         antwoord = self._send("POST", url, headers, json.dumps(body).encode("utf-8"), auth)
+        return antwoord, _parse(antwoord)
+
+    def put_json(self, url: str, body: dict | None = None) -> tuple[Response, Any]:
+        """Een PUT naar de dienst, met token. Alleen naar de geconfigureerde dienst (`config.API_URL`): een schrijfactie
+        gaat nooit met het token naar een andere host."""
+        if not _op_de_dienst(url):
+            raise ValueError("PUT alleen naar de dienst van motomo")
+        headers = {"Accept": "application/json"}
+        lichaam = None
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            lichaam = json.dumps(body).encode("utf-8")
+        antwoord = self._send("PUT", url, headers, lichaam, True)
         return antwoord, _parse(antwoord)
 
     def get_bytes(self, url: str, *, auth: bool = True, headers: dict[str, str] | None = None) -> Response:
@@ -110,6 +125,14 @@ class ApiClient:
         except Exception:
             # Bewust zonder de oorspronkelijke tekst: die kan een header met token bevatten.
             raise ApiError(0, None, GEEN_VERBINDING) from None
+
+
+def _op_de_dienst(url: str) -> bool:
+    try:
+        doel, dienst = urlsplit(url), urlsplit(config.API_URL)
+    except ValueError:
+        return False
+    return (doel.scheme, doel.netloc) == (dienst.scheme, dienst.netloc) and bool(dienst.netloc)
 
 
 def _parse(antwoord: Response) -> Any:

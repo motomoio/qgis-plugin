@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
+
+from .. import config
 
 LOKAAL = ("127.0.0.1", "localhost")  # alleen voor tests en een lokale ontwikkelomgeving
 
@@ -44,3 +46,19 @@ def aanklikbare_link(url: str) -> bool:
         return False
     # Geen gebruiker of wachtwoord: `https://motomo.nl@evil.example` gaat naar evil.example.
     return delen.scheme == "https" and bool(delen.hostname) and "@" not in delen.netloc
+
+
+def entiteit_url(naam: str) -> str:
+    """De entiteit in Mijn catalogus op motomo.nl, waar eigenaar of beheerder de aspecten kiest. Het oude adres stuurt
+    door naar de entiteit bij de actieve organisatie (`mijn-data/entiteiten/[naam]` in de web-app)."""
+    return f"{config.WEB_URL}/mijn-data/entiteiten/{quote(naam, safe='')}"
+
+
+def abonnement_url() -> str:
+    """De abonnementspagina; dezelfde die de dienst in zijn weigering noemt (`catalog-room-gate.ts:24`)."""
+    return f"{config.WEB_URL}/abonnement"
+
+
+def projecten_url() -> str:
+    """Mijn projecten op motomo.nl: daar maak je een project."""
+    return f"{config.WEB_URL}/mijn-data/projecten"

@@ -5,6 +5,7 @@ Importeert bewust niets uit qgis."""
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import quote
@@ -18,6 +19,11 @@ NO_QGIS_PROJECT = "NO_QGIS_PROJECT"
 DB_UNAVAILABLE = "DB_UNAVAILABLE"
 NO_DB_LOGIN = "NO_DB_LOGIN"
 SHAPE_NOT_FOUND = "shape_not_found"
+
+# Wat `:entity` in de schrijfroutes kan zijn (ENTITY_NAME, stack/apps/backend/src/org-catalog/entity-param.pipe.ts:3).
+ENTITEITNAAM = re.compile(r"[a-z_][a-z0-9_]{0,119}")
+WIJZIGEN = "wijzigen"
+NIVEAUS = ("zien", WIJZIGEN)  # CatalogProjectLevel, stack/lib/dataset/src/dto/org-catalog.ts:8
 
 UITLEG = {
     NO_DATABASE: "Je organisatie heeft nog geen gehoste database.",
@@ -69,6 +75,13 @@ class Project:
     entities: tuple[str, ...]
     work_area: bool
     description: str | None
+    # Het niveau van de aanroeper: `zien` of `wijzigen` (eigenaar en beheerder: `wijzigen` op elk project). None als de
+    # dienst het niet (herkenbaar) meegaf; dan mag de gebruiker er volgens de plugin niets mee.
+    level: str | None = None
+
+    @property
+    def mag_wijzigen(self) -> bool:
+        return self.level == WIJZIGEN
 
 
 @dataclass(frozen=True)
@@ -152,6 +165,21 @@ def db_login(client: ApiClient, database_id: str) -> DbLogin:
     )
 
 
+def kan_entiteit_zijn(naam: str) -> bool:
+    return ENTITEITNAAM.fullmatch(naam) is not None
+
+
+def add_entity(client: ApiClient, project_id: str, entity: str) -> Entity | None:
+    """Koppelt een entiteit aan een project (`PUT /org-catalog/projects/:id/entities/:entity`, scope `catalog:write`,
+    zonder lichaam). Idempotent: al gekoppeld geeft gewoon de entiteit terug. Een weigering komt als ApiError; het
+    antwoord is de entiteit, of None als het er niet als entiteit uitziet (de koppeling is dan wel gelukt)."""
+    if not kan_entiteit_zijn(entity):
+        raise ValueError("geen entiteitsnaam")
+    url = f"{config.API_URL}/org-catalog/projects/{quote(project_id, safe='')}/entities/{entity}"
+    _, data = client.put_json(url)
+    return _entity(data)
+
+
 def uitleg(fout: ApiError) -> str:
     """Een eigen uitleg voor elke weigering die de gebruiker kan oplossen; anders de tekst van de fout."""
     return UITLEG.get(fout.code or "", fout.message)
@@ -192,6 +220,7 @@ def _project(item: Any) -> Project | None:
         entities=_teksten(item.get("entities")),
         work_area=item.get("workArea") is True,
         description=_tekst(item.get("description")),
+        level=item["level"] if item.get("level") in NIVEAUS else None,
     )
 
 

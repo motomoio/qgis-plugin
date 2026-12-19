@@ -30,6 +30,16 @@ class Handler(BaseHTTPRequestHandler):
         lengte = int(self.headers.get("Content-Length", 0))
         self._antwoord(201, self.rfile.read(lengte) + b"|" + self.headers.get("Authorization", "").encode())
 
+    def do_PUT(self):
+        if self.path == "/omleiding":
+            self._antwoord(307, b"", Location="/elders")
+            return
+        if self.path == "/stil":
+            time.sleep(5)
+            return
+        lengte = int(self.headers.get("Content-Length", 0))
+        self._antwoord(200, b"PUT:" + self.rfile.read(lengte) + b"|" + self.headers.get("Authorization", "").encode())
+
     def _antwoord(self, status, body, **headers):
         self.send_response(status)
         for naam, waarde in headers.items():
@@ -93,3 +103,34 @@ def test_request_volgt_geen_omleiding(server):
     """Zoals met QgsBlockingNetworkRequest: geen omleiding volgen, dus het token gaat nooit mee naar een andere plek."""
     antwoord = QgisTransport().request("GET", server + "/omleiding", {"Authorization": "Bearer t"}, None)
     assert antwoord.status == 302
+
+
+def test_put_stuurt_lichaam_en_headers(server):
+    antwoord = QgisTransport().request("PUT", server + "/ding", {"Authorization": "Bearer t"}, b'{"a":1}')
+    assert antwoord.status == 200
+    assert antwoord.body == b'PUT:{"a":1}|Bearer t'
+
+
+def test_put_zonder_lichaam(server):
+    antwoord = QgisTransport().request("PUT", server + "/ding", {}, None)
+    assert antwoord.status == 200
+    assert antwoord.body == b"PUT:|"
+
+
+def test_put_volgt_geen_omleiding(server):
+    antwoord = QgisTransport().request("PUT", server + "/omleiding", {"Authorization": "Bearer t"}, None)
+    assert antwoord.status == 307
+
+
+def test_put_die_niet_antwoordt_geeft_apierror_binnen_de_tijdslimiet(server):
+    begin = time.monotonic()
+    with pytest.raises(ApiError) as fout:
+        QgisTransport().request("PUT", server + "/stil", {}, None, timeout_s=1)
+    assert time.monotonic() - begin < 4
+    assert fout.value.status == 0
+
+
+def test_andere_methoden_blijven_geweigerd(server):
+    for methode in ("DELETE", "PATCH"):
+        with pytest.raises(ValueError):
+            QgisTransport().request(methode, server + "/ding", {}, None)
