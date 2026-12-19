@@ -534,3 +534,90 @@ def test_een_uitkomst_na_het_leegmaken_van_de_lijst_maar_voor_het_opruimen_van_d
         QCoreApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
         time.sleep(0.01)
     assert o.wijzigingen == [1]
+
+
+# -- herstelronde 1 -------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "antwoord",
+    [Response(307, {"location": "https://elders.example/"}, b""), Response(200, {}, b"{}")],
+)
+def test_een_omleiding_of_een_leeg_antwoord_is_niet_gelukt_maar_onzeker(antwoord):
+    o = Opzet()
+    o.dienst.toevoeg_antwoord = antwoord
+    rij = o.rij()
+    paneel = o.kiezen(rij)
+    paneel.bevestig.click()
+    pomp(lambda: paneel.stand == "rust")
+    assert paneel.tekst.text() == toevoegen.ONZEKER
+    assert rij.in_catalogus.isHidden() and o.wijzigingen == [1]
+    assert paneel.aspecten.isHidden()
+
+
+def test_uitloggen_tijdens_het_toevoegen_laat_geen_in_je_catalogus_achter():
+    o = Opzet()
+    o.dienst.toevoeg_vertraging_s = 0.5
+    rij = o.rij()
+    paneel = o.kiezen(rij)
+    paneel.bevestig.click()
+    wacht(0.1)
+    o.ingelogd = False
+    o.tab.sessie_bijgewerkt()
+    assert o.tab.schrijf_bezig is False
+    wacht(1.0)
+    assert rij.in_catalogus.isHidden()
+    assert o.wijzigingen == []
+    assert "Toegevoegd" not in paneel.tekst.text()
+
+
+def test_een_schrijfactie_zonder_uitkomst_is_onzeker_en_ververst():
+    """SchrijfActie meldt NietUitgevoerd(ACTIE_AFGEBROKEN) als de taak zonder uitkomst stopte (schrijven.py)."""
+    from motomo.auth.schrijfrecht import ACTIE_AFGEBROKEN, NietUitgevoerd
+
+    o = Opzet()
+    o.tab._schrijven.start = lambda naam, aanroep, klaar: klaar(NietUitgevoerd(ACTIE_AFGEBROKEN), None)
+    rij = o.rij()
+    paneel = o.kiezen(rij)
+    paneel.bevestig.click()
+    assert paneel.tekst.text() == toevoegen.AFGEBROKEN
+    assert o.wijzigingen == [1] and rij.in_catalogus.isHidden()
+    assert o.tab.schrijf_bezig is False
+
+
+def test_het_dock_weer_openen_op_mijn_projecten_ververst_na_een_afgebroken_toevoeging(iface):
+    from motomo.ui.dock import MotomoDock
+
+    o = Opzet()
+    iface.mainWindow().show()
+    dock = MotomoDock(o.sessie, ApiClient(o.dienst, o.sessie), lambda tekst: None, parent=iface.mainWindow())
+    iface.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
+    try:
+        pomp(lambda: dock.projecten.boom.topLevelItemCount() == 4 and not dock.projecten.bezig)
+        dock.register._toevoegen(Record("pand", "Pand", "", (), None, None, (), None), "entiteiten")
+        rij = dock.register.lijst.itemWidget(dock.register.lijst.item(0))
+        rij.uitklap.setChecked(True)
+        paneel = rij.toevoeg
+        paneel.knop.click()
+        pomp(lambda: paneel.stand == "kiezen")
+        kies(paneel, "Alpha")
+        o.dienst.toevoeg_vertraging_s = 0.4
+        paneel.bevestig.click()
+        wacht(0.1)
+        dock.close()
+        wacht(0.8)  # de PUT is intussen bij de dienst aangekomen; het dock weet het niet
+        assert o.dienst.toevoegingen == [(A, "pand")]
+        dock.tabs.setCurrentWidget(dock.projecten)
+        dock.show()
+
+        def alpha():
+            for i in range(dock.projecten.boom.topLevelItemCount()):
+                item = dock.projecten.boom.topLevelItem(i)
+                if item.text(0) == "Alpha":
+                    return [item.child(j).text(0) for j in range(item.childCount())]
+            return []
+
+        pomp(lambda: alpha() == ["Pand"] and not dock.projecten.bezig)
+    finally:
+        dock.shutdown()
+        iface.mainWindow().hide()

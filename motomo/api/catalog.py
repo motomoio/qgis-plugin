@@ -12,7 +12,7 @@ from urllib.parse import quote
 
 from .. import config
 from .client import ApiClient
-from .errors import ApiError, onverwacht_antwoord
+from .errors import ApiError, OngeldigVerzoek, onverwacht_antwoord
 
 NO_DATABASE = "NO_DATABASE"
 NO_QGIS_PROJECT = "NO_QGIS_PROJECT"
@@ -22,6 +22,12 @@ SHAPE_NOT_FOUND = "shape_not_found"
 
 # Wat `:entity` in de schrijfroutes kan zijn (ENTITY_NAME, stack/apps/backend/src/org-catalog/entity-param.pipe.ts:3).
 ENTITEITNAAM = re.compile(r"[a-z_][a-z0-9_]{0,119}")
+# Een project-id is een UUID (UUID_PARAM, stack/apps/backend/src/common/uuid-param.pipe.ts); niets anders in het pad.
+UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+ONGELDIG_PROJECT = "Dit project kan de plugin niet herkennen. Er is niets gewijzigd."
+ONGELDIGE_ENTITEIT = "Deze naam kan geen entiteit zijn. Er is niets gewijzigd."
+# Een antwoord op de PUT dat geen bevestiging is (een omleiding, een leeg of ander lichaam): de uitkomst is onbekend.
+GEEN_BEVESTIGING = "GEEN_BEVESTIGING"
 WIJZIGEN = "wijzigen"
 NIVEAUS = ("zien", WIJZIGEN)  # CatalogProjectLevel, stack/lib/dataset/src/dto/org-catalog.ts:8
 
@@ -171,13 +177,21 @@ def kan_entiteit_zijn(naam: str) -> bool:
 
 def add_entity(client: ApiClient, project_id: str, entity: str) -> Entity | None:
     """Koppelt een entiteit aan een project (`PUT /org-catalog/projects/:id/entities/:entity`, scope `catalog:write`,
-    zonder lichaam). Idempotent: al gekoppeld geeft gewoon de entiteit terug. Een weigering komt als ApiError; het
-    antwoord is de entiteit, of None als het er niet als entiteit uitziet (de koppeling is dan wel gelukt)."""
+    zonder lichaam). Idempotent: al gekoppeld geeft gewoon de entiteit terug. Een weigering komt als ApiError.
+
+    Alleen een 2xx met precies deze entiteit is een bevestiging. Een omleiding (het transport volgt die niet), een leeg
+    of ander lichaam is een ApiError met code GEEN_BEVESTIGING: misschien is er niets geschreven, misschien wel.
+    Een id of naam die de route nooit aanneemt: OngeldigVerzoek, zonder aanroep."""
+    if UUID.fullmatch(project_id) is None:
+        raise OngeldigVerzoek(ONGELDIG_PROJECT)
     if not kan_entiteit_zijn(entity):
-        raise ValueError("geen entiteitsnaam")
-    url = f"{config.API_URL}/org-catalog/projects/{quote(project_id, safe='')}/entities/{entity}"
-    _, data = client.put_json(url)
-    return _entity(data)
+        raise OngeldigVerzoek(ONGELDIGE_ENTITEIT)
+    url = f"{config.API_URL}/org-catalog/projects/{project_id}/entities/{entity}"
+    antwoord, data = client.put_json(url)
+    gekoppeld = _entity(data) if 200 <= antwoord.status < 300 else None
+    if gekoppeld is None or gekoppeld.entity != entity:
+        raise ApiError(antwoord.status, GEEN_BEVESTIGING, onverwacht_antwoord(antwoord.status))
+    return gekoppeld
 
 
 def uitleg(fout: ApiError) -> str:

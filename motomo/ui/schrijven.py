@@ -15,7 +15,7 @@ from typing import Any, Callable
 from qgis.PyQt.QtWidgets import QMessageBox, QWidget
 
 from ..api.errors import NotLoggedIn
-from ..auth.schrijfrecht import NietUitgevoerd, Schrijfrecht, ToestemmingNodig
+from ..auth.schrijfrecht import ACTIE_AFGEBROKEN, NietUitgevoerd, Schrijfrecht, ToestemmingNodig
 from .taken import TaakBeheer, afgeschermd
 
 VRAAG = "motomo vraagt toestemming om je catalogus te wijzigen."
@@ -24,7 +24,7 @@ UITLEG = (
     "daar. Lezen blijft gewoon werken, ook als je annuleert."
 )
 GEANNULEERD = "Je koos Annuleren. Er is niets gewijzigd."
-AFGEBROKEN = "De schrijfactie is afgebroken."
+AFGEBROKEN = ACTIE_AFGEBROKEN
 
 Klaar = Callable[[BaseException | None, Any], None]
 

@@ -12,8 +12,10 @@ Het formaat volgt [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/); vers
   op motomo.nl.
 - De eerste keer vraagt de plugin toestemming om je catalogus te wijzigen (zie 0.1.5); daarna gaat het toevoegen door.
 - Weigert motomo het toevoegen, dan zie je de melding van motomo en is er niets gewijzigd. Laat je abonnement het niet
-  toe (je database is vol), dan staat er een knop "Naar je abonnement". Komt er geen antwoord, dan zegt de plugin dat
-  het niet zeker is en ververst hij Mijn projecten. Twee keer klikken voegt één keer toe.
+  toe (je database is vol), dan staat er een knop "Naar je abonnement". Komt er geen of geen duidelijk antwoord (ook
+  een omleiding), dan zegt de plugin dat het niet zeker is en ververst hij Mijn projecten; sluit je het dock terwijl
+  het loopt, dan ververst Mijn projecten zodra je het weer opent. Log je uit terwijl het loopt, dan stopt het en blijft
+  er niets staan. Twee keer klikken voegt één keer toe.
 - Aspecten kiezen gaat op motomo.nl: na het toevoegen staat er een link naar de entiteit. Een project aanmaken, een
   entiteit loskoppelen en het gebied wijzigen kan nog niet vanuit QGIS.
 

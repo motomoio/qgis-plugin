@@ -14,14 +14,18 @@ Het contract (motomoio/core, origin/main, 2026-12-19):
 
 from __future__ import annotations
 
+import json
+
 import pytest
 from fakes import FakeTokens, FakeTransport, json_response
+from nepdienst import NepDienst
 
 from motomo import config
 from motomo.api import catalog, links
 from motomo.api.catalog import Project
 from motomo.api.client import ApiClient
-from motomo.api.errors import ApiError, NotLoggedIn
+from motomo.api.errors import ApiError, NotLoggedIn, OngeldigVerzoek
+from motomo.api.transport import Response
 from motomo.auth.schrijfrecht import NietUitgevoerd
 from motomo.core import toevoegen
 
@@ -87,16 +91,40 @@ def test_add_entity_is_een_put_zonder_lichaam_op_de_route_van_de_dienst():
     assert entiteit is not None and entiteit.entity == "pand" and entiteit.project_ids == (PID,)
 
 
-def test_add_entity_codeert_het_project_id_in_het_pad():
-    c, t = client(json_response(200, {"entity": "pand", "aspects": [], "projectIds": []}))
-    catalog.add_entity(c, "a/b?c", "pand")
-    assert t.calls[0].url == "https://api.example/org-catalog/projects/a%2Fb%3Fc/entities/pand"
+def test_add_entity_weigert_een_project_id_dat_geen_uuid_is_zonder_netwerk():
+    c, t = client()
+    for id in ("..", ".", "a/b?c", "", PID + "/..", PID.upper()[:-1]):
+        with pytest.raises(OngeldigVerzoek) as fout:
+            catalog.add_entity(c, id, "pand")
+        assert "niets gewijzigd" in str(fout.value)
+    assert t.calls == []
+    uitkomst = toevoegen.weigering(OngeldigVerzoek(catalog.ONGELDIG_PROJECT))
+    assert (uitkomst.tekst, uitkomst.onzeker) == (catalog.ONGELDIG_PROJECT, False)
+
+
+@pytest.mark.parametrize(
+    "antwoord",
+    [
+        Response(307, {"location": "https://elders.example/x"}, b""),
+        Response(308, {"location": "https://elders.example/x"}, b""),
+        json_response(200, {}),
+        json_response(204, None),
+        json_response(200, {"entity": "perceel", "aspects": [], "projectIds": [PID]}),
+        json_response(200, [{"entity": "pand"}]),
+    ],
+)
+def test_add_entity_neemt_alleen_een_2xx_met_dezelfde_entiteit_aan(antwoord):
+    c, _ = client(antwoord)
+    with pytest.raises(ApiError) as fout:
+        catalog.add_entity(c, PID, "pand")
+    uitkomst = toevoegen.weigering(fout.value)
+    assert uitkomst.onzeker is True and "niet zeker" in uitkomst.tekst
 
 
 def test_add_entity_weigert_een_naam_die_geen_entiteit_kan_zijn_zonder_netwerk():
     c, t = client()
     for naam in ("", "Pand", "pand/../x", "1pand", "a" * 121, "pand?x=1"):
-        with pytest.raises(ValueError):
+        with pytest.raises(OngeldigVerzoek):
             catalog.add_entity(c, PID, naam)
     assert t.calls == []
 
@@ -178,12 +206,16 @@ def fout(status, code=None, message="x"):
 
 def test_402_toont_de_tekst_van_de_dienst_met_de_knop_naar_het_abonnement():
     tekst = "Dit past niet in je database. Kies meer opslag op de pagina Abonnement: https://motomo.example/abonnement."
-    for code in ("DATABASE_FULL", "DIRECT_NOT_BOUGHT", "DIRECT_BAND_CHANGES", None, "IETS_NIEUWS"):
+    for code in ("DATABASE_FULL", "DIRECT_NOT_BOUGHT", "DIRECT_BAND_CHANGES", "IETS_NIEUWS"):
         uitkomst = toevoegen.weigering(fout(402, code, tekst))
         assert uitkomst.abonnement is True, code
         assert uitkomst.onzeker is False
         assert uitkomst.tekst.startswith(tekst)
         assert "niets gewijzigd" in uitkomst.tekst
+    # Zonder code: de knop op de status, en een eigen zin (een tekst zonder code kan Engels zijn).
+    uitkomst = toevoegen.weigering(fout(402, None, "Payment needed"))
+    assert uitkomst.abonnement is True
+    assert uitkomst.tekst == toevoegen.EIGEN_ZIN[402] + " Er is niets gewijzigd."
 
 
 def test_de_code_gaat_voor_de_status():
@@ -196,10 +228,9 @@ def test_de_code_gaat_voor_de_status():
 @pytest.mark.parametrize(
     "status,code,tekst",
     [
-        (403, None, "Je mag dit project niet wijzigen."),
         (403, "PROJECT_NOT_EDITABLE", "Je mag dit project niet wijzigen."),
         (404, "PROJECT_NOT_FOUND", "Project niet gevonden."),
-        (404, None, "Entiteit niet gevonden."),
+        (404, "ENTITY_NOT_FOUND", "Entiteit niet gevonden."),
         (422, "ENTITY_NOT_A_TABLE", "Deze entiteit kan nog niet in een project: hij is niet als tabel te leveren."),
         (409, "IETS", "Iemand anders wijzigde dit net."),
         (403, "LIVE_ACCESS_REQUIRED", "Live data vraagt losse toegang."),
@@ -230,6 +261,52 @@ def test_een_engelse_standaardtekst_wordt_nooit_getoond(status, tekst):
     assert "{" not in uitkomst.tekst
 
 
+@pytest.mark.parametrize(
+    "status,tekst",
+    [
+        (403, "Not a member of the active organization"),  # org-context.guard.ts:61,81 op main
+        (403, "Forbidden resource"),
+        (404, "Entiteit niet gevonden."),
+        (409, "Iemand anders wijzigde dit net."),
+    ],
+)
+def test_zonder_code_een_eigen_zin_per_status_nooit_de_tekst_van_de_dienst(status, tekst):
+    uitkomst = toevoegen.weigering(fout(status, None, tekst))
+    assert uitkomst.tekst == toevoegen.EIGEN_ZIN[status] + " Er is niets gewijzigd."
+
+
+def test_te_veel_verzoeken_krijgt_een_eigen_zin():
+    for f in (fout(429, None, "ThrottlerException: Too Many Requests"), fout(429, "TOO_MANY", "Slow down")):
+        uitkomst = toevoegen.weigering(f)
+        assert uitkomst.tekst == toevoegen.TE_VEEL
+        assert "Throttler" not in uitkomst.tekst and uitkomst.onzeker is False
+
+
+def test_een_code_met_een_engelse_standaardtekst_geeft_toch_een_eigen_zin():
+    # ENTITY_PARAM op main: code ENTITY_NOT_FOUND met de tekst 'Not Found' (entity-param.pipe.ts).
+    uitkomst = toevoegen.weigering(fout(404, "ENTITY_NOT_FOUND", "Not Found"))
+    assert uitkomst.tekst == toevoegen.EIGEN_ZIN[404] + " Er is niets gewijzigd."
+
+
+def test_de_weigeringen_van_de_nepdienst_hebben_de_vorm_van_main():
+    dienst = NepDienst()
+    dienst.projecten = [{"id": PID, "name": "A", "entities": [], "level": "zien"}]
+    dienst.access_tokens["tok"] = {"catalog:write"}
+    kop = {"Authorization": "Bearer tok"}
+    niet = dienst.request("PUT", f"https://api.example/org-catalog/projects/{PID}/entities/pand", kop, None)
+    assert json.loads(niet.body) == {
+        "statusCode": 403,
+        "error": "Forbidden",
+        "code": "PROJECT_NOT_EDITABLE",
+        "message": "Je mag dit project niet wijzigen.",
+    }
+    naam = dienst.request("PUT", f"https://api.example/org-catalog/projects/{PID}/entities/Pand", kop, None)
+    assert json.loads(naam.body)["code"] == "ENTITY_NOT_FOUND"
+    dienst.zonder_codes = True  # een dienst van vóór #4423
+    oud = dienst.request("PUT", f"https://api.example/org-catalog/projects/{PID}/entities/pand", kop, None)
+    assert "code" not in json.loads(oud.body)
+
+
 def test_geen_antwoord_of_een_storing_is_onzeker():
     for f in (ApiError(0, None, "Geen verbinding met motomo."), fout(500, None, "Internal server error"), fout(503)):
         uitkomst = toevoegen.weigering(f)
@@ -237,6 +314,14 @@ def test_geen_antwoord_of_een_storing_is_onzeker():
         assert "niet zeker" in uitkomst.tekst
         assert "Internal" not in uitkomst.tekst
         assert "gelukt" not in uitkomst.tekst.replace("niet zeker", "")
+
+
+def test_een_afgebroken_schrijfactie_is_onzeker():
+    from motomo.auth.schrijfrecht import ACTIE_AFGEBROKEN
+
+    uitkomst = toevoegen.weigering(NietUitgevoerd(ACTIE_AFGEBROKEN))
+    assert uitkomst.onzeker is True
+    assert uitkomst.tekst == toevoegen.AFGEBROKEN
 
 
 def test_niet_uitgevoerd_en_niet_ingelogd_geven_hun_eigen_zin():

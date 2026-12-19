@@ -14,10 +14,12 @@ Gedraagt zich zoals de code van motomo (core, origin/main, december 2026) en bet
   `{"statusCode":403,"message":"insufficient_scope: catalog:write","error":"Forbidden"}` en geen `WWW-Authenticate`
   (`stack/apps/backend/src/auth/auth.guard.ts:51-52`).
 - De catalogus (#4425): `GET /org-catalog/projects` en `/entities` (`data:read`) en `/delivery`, en
-  `PUT /org-catalog/projects/:id/entities/:entity` (`catalog:write`, `org-catalog.controller.ts:138-142`). Zonder
-  niveau `wijzigen` 403 "Je mag dit project niet wijzigen." (ook voor een project dat er niet is,
-  `catalog-project-actions.ts:18,110-116,203-205`); een naam die geen entiteit kan zijn 404 zonder eigen tekst
-  (`entity-param.pipe.ts:3-10`); al gekoppeld is geen weigering (`datacatalog/src/samenstellen/catalogus.ts:58`).
+  `PUT /org-catalog/projects/:id/entities/:entity` (`catalog:write`, `org-catalog.controller.ts`). Zonder niveau
+  `wijzigen` 403 `PROJECT_NOT_EDITABLE` "Je mag dit project niet wijzigen." (ook voor een project dat er niet is;
+  `catalog-refusal.ts`, `projectNotEditable`); een naam die geen entiteit kan zijn 404 `ENTITY_NOT_FOUND` met de tekst
+  'Not Found' (`entity-param.pipe.ts`); de vorm is die van `refusalBody`: statusCode, error, code, message. Al
+  gekoppeld is geen weigering (`datacatalog/src/samenstellen/catalogus.ts:58`). `zonder_codes`: de vormen van vóór
+  #4423 (alleen statusCode, message, error).
   `toevoeg_antwoord` vervangt het antwoord van de PUT (een 402 van het abonnement, een 409).
 
 Alleen hostnamen onder `.example`; de browser roept de loopback-redirect op 127.0.0.1 echt aan.
@@ -109,6 +111,7 @@ class NepDienst:
         self.toevoegingen: list[tuple[str, str]] = []  # (project, entiteit) per geslaagde PUT
         self.toevoeg_antwoord: Response | None = None
         self.toevoeg_vertraging_s = 0.0
+        self.zonder_codes = False
         self._teller = itertools.count(1)
         self._lock = threading.Lock()
 
@@ -269,15 +272,20 @@ class NepDienst:
         self.schrijfaanroepen += 1
         return _json(201, {"id": "project-1"})
 
+    def _weigering(self, status: int, error: str, code: str, message: str) -> Response:
+        if self.zonder_codes:
+            return _json(status, {"statusCode": status, "message": message, "error": error})
+        return _json(status, {"statusCode": status, "error": error, "code": code, "message": message})
+
     def _voeg_toe(self, headers, project_id: str, entiteit: str) -> Response:
         fout = self._bearer(headers, "catalog:write")
         if fout is not None:
             return fout
         if not ENTITEITNAAM.fullmatch(entiteit):
-            return _json(404, {"message": "Not Found", "statusCode": 404})
+            return self._weigering(404, "Not Found", "ENTITY_NOT_FOUND", "Not Found")
         project = next((p for p in self.projecten if p["id"] == project_id), None)
         if project is None or project.get("level") != "wijzigen":
-            return _json(403, {"message": "Je mag dit project niet wijzigen.", "error": "Forbidden", "statusCode": 403})
+            return self._weigering(403, "Forbidden", "PROJECT_NOT_EDITABLE", "Je mag dit project niet wijzigen.")
         if self.toevoeg_antwoord is not None:
             return self.toevoeg_antwoord
         self.toevoegingen.append((project_id, entiteit))

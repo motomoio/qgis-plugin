@@ -51,6 +51,8 @@ class ApiClient:
             headers["Content-Type"] = "application/json"
             lichaam = json.dumps(body).encode("utf-8")
         antwoord = self._send("PUT", url, headers, lichaam, True)
+        if not 200 <= antwoord.status < 300:
+            return antwoord, None  # een omleiding: het lichaam is niet van de dienst; de aanroeper beslist
         return antwoord, _parse(antwoord)
 
     def get_bytes(self, url: str, *, auth: bool = True, headers: dict[str, str] | None = None) -> Response:

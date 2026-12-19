@@ -13,8 +13,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 
 from ..api.catalog import Project
-from ..api.errors import ApiError, NotLoggedIn
-from ..auth.schrijfrecht import NietUitgevoerd
+from ..api.errors import ApiError, NotLoggedIn, OngeldigVerzoek
+from ..auth.schrijfrecht import ACTIE_AFGEBROKEN, NietUitgevoerd
 
 GEEN_PROJECT = (
     "Je mag in geen enkel project van je organisatie wijzigen. Een project maak je op motomo.nl; het recht om een "
@@ -26,6 +26,8 @@ ONZEKER = (
     "Het is niet zeker of de entiteit is toegevoegd: motomo gaf geen bruikbaar antwoord. Mijn projecten wordt "
     "ververst; kijk daar of hij erbij staat."
 )
+AFGEBROKEN = "Afgebroken. Of de entiteit is toegevoegd, zie je in Mijn projecten."
+TE_VEEL = "motomo krijgt nu te veel verzoeken. Wacht even en probeer het opnieuw. Er is niets gewijzigd."
 GELUKT = "Toegevoegd aan {project}. De data komt nog binnen; hoe ver de vulling is, zie je in Mijn projecten."
 WERKGEBIED = "{naam} (werkgebied)"
 
@@ -54,8 +56,8 @@ ANDERE_CODES = frozenset(
     }
 )
 
-# Wat NestJS zelf als `message` zet als een fout geen eigen tekst heeft (de naam van de status), en het begin van zijn
-# 404 voor een route die niet bestaat. Engels en niet voor de gebruiker: dan een eigen zin.
+# Wat NestJS zelf als `message` zet als een fout geen eigen tekst heeft (de naam van de status). Ook mét code kan de
+# dienst die geven (ENTITY_NOT_FOUND met 'Not Found', entity-param.pipe.ts): dan toch een eigen zin.
 NEST_STANDAARD = frozenset(
     {
         "Bad Request",
@@ -72,6 +74,7 @@ NEST_STANDAARD = frozenset(
     }
 )
 EIGEN_ZIN = {
+    401: "motomo herkende je aanmelding niet.",
     402: "Je abonnement laat deze wijziging niet toe.",
     403: "Je mag dit project niet wijzigen.",
     404: "Dit project of deze entiteit bestaat niet (meer).",
@@ -116,11 +119,15 @@ def gelukt_tekst(project: Project) -> str:
 
 
 def weigering(fout: BaseException) -> Weigering:
-    """De zin na een mislukte (of onbekende) toevoeging. Nooit ruwe JSON, nooit een Engelse standaardtekst, nooit de
-    tekst van een onverwachte uitzondering (die kan een token bevatten)."""
+    """De zin na een mislukte (of onbekende) toevoeging. De tekst van de dienst alleen als hij een vaste `code`
+    meegeeft (die teksten zijn voor de gebruiker geschreven); zonder code een eigen zin per status, want dan kan het
+    een Engelse tekst van een guard of NestJS zijn. Nooit ruwe JSON, nooit de tekst van een onverwachte uitzondering
+    (die kan een token bevatten)."""
     if isinstance(fout, NietUitgevoerd):
+        if fout.message == ACTIE_AFGEBROKEN:
+            return Weigering(AFGEBROKEN, onzeker=True)  # de taak stopte; of de aanroep al weg was, is niet bekend
         return Weigering(fout.message)
-    if isinstance(fout, NotLoggedIn):
+    if isinstance(fout, (NotLoggedIn, OngeldigVerzoek)):
         return Weigering(fout.message)
     if not isinstance(fout, ApiError):
         return Weigering(ONZEKER, onzeker=True)
@@ -128,6 +135,8 @@ def weigering(fout: BaseException) -> Weigering:
         # Geen antwoord (ook een tijdslimiet nadat het verzoek weg was), een storing, of een antwoord dat er niet als
         # entiteit uitzag: misschien is hij wel gekoppeld.
         return Weigering(ONZEKER, onzeker=True)
+    if fout.status == 429:
+        return Weigering(TE_VEEL)
     if fout.code in ABONNEMENT_CODES:
         abonnement = True
     elif fout.code in ANDERE_CODES:
@@ -139,14 +148,13 @@ def weigering(fout: BaseException) -> Weigering:
 
 def _dienst_tekst(fout: ApiError) -> str:
     tekst = fout.message.strip()
-    if tekst.startswith("bearer niet toegestaan"):
+    if fout.code is None and tekst.startswith("bearer niet toegestaan"):
         return VANUIT_QGIS
     technisch = (
-        not tekst
+        fout.code is None
+        or not tekst
         or tekst in NEST_STANDAARD
         or tekst.startswith(("Cannot ", "insufficient_scope", "{", "["))
-        # Een 400 zonder code komt van de validatie van de route zelf (Engels), niet van een regel van de catalogus.
-        or (fout.status == 400 and fout.code is None)
     )
     if technisch:
         return EIGEN_ZIN.get(fout.status, GEWEIGERD.format(status=fout.status))

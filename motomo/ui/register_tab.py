@@ -40,12 +40,11 @@ from ..api.client import ApiClient
 from ..api.errors import ApiError
 from ..api.links import aanklikbare_link
 from ..api.records import Bbox, Record, RecordPage, Verwant, search
-from ..auth.schrijfrecht import NietUitgevoerd, Schrijfrecht
+from ..auth.schrijfrecht import Schrijfrecht
 from ..core import toevoegen
 from ..core.register_details import als_html, regels, tekst_html
 from ..core.verversing import verversing_label
 from .login_panel import open_url_in_browser
-from .schrijven import AFGEBROKEN as SCHRIJFACTIE_AFGEBROKEN
 from .schrijven import SchrijfActie, vraag_in_venster
 from .taken import TaakBeheer, afgeschermd
 from .toevoeg_paneel import Terug, ToevoegPaneel
@@ -414,9 +413,7 @@ class RegisterTab(QWidget):
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
-        if self._ververs_bij_tonen:
-            self._ververs_bij_tonen = False
-            afgeschermd(self._na_wijziging)
+        self.ververs_als_nodig()
         if not self._geladen:
             # De eerste keer dat het tabblad zichtbaar wordt: het hele register, zodat het niet leeg begint.
             self._geladen = True
@@ -440,10 +437,25 @@ class RegisterTab(QWidget):
         return self._schrijven is not None and self._ingelogd()
 
     def sessie_bijgewerkt(self) -> None:
-        """Aanroepen als de sessie kan zijn gewijzigd: de knop "Voeg toe aan project…" volgt het inloggen."""
+        """Aanroepen als de sessie kan zijn gewijzigd: de knop "Voeg toe aan project…" volgt het inloggen. Uitgelogd
+        vervalt een lopende toevoeging (en een open toestemmingsvenster), zoals bij `annuleer()`: een late uitkomst
+        zet dan niets meer."""
+        if not self.kan_schrijven() and (self.schrijf_bezig or self._schrijven_loopt()):
+            self.annuleer()
+            self._ververs_bij_tonen = False  # uitgelogd: er is niets te verversen
         for rij in self._rijen():
             if rij is not None:
                 rij.sessie_bijgewerkt()
+
+    def _schrijven_loopt(self) -> bool:
+        return any(rij is not None and rij.toevoeg is not None and rij.toevoeg.stand != "rust" for rij in self._rijen())
+
+    def ververs_als_nodig(self) -> None:
+        """Een toevoeging werd afgebroken (dock dicht): zodra het dock weer zichtbaar is, ververst Mijn projecten,
+        welk tabblad er ook voor staat."""
+        if self._ververs_bij_tonen:
+            self._ververs_bij_tonen = False
+            afgeschermd(self._na_wijziging)
 
     def _maak_paneel(self, entiteit: str, ouder: QWidget) -> ToevoegPaneel:
         return ToevoegPaneel(entiteit, self, ouder)
@@ -477,13 +489,14 @@ class RegisterTab(QWidget):
     def _toegevoegd(self, entiteit: str, fout: BaseException | None) -> None:
         """Op de hoofdthread, ook als de regel intussen weg is (een nieuwe zoekopdracht)."""
         self.schrijf_bezig = False
+        if not self.kan_schrijven():
+            return  # intussen uitgelogd: niets markeren, niets verversen
         if fout is None:
             # Meteen "in je catalogus", zonder te verversen; Mijn projecten haalt de stand van de vulling op.
             self.markeer_in_catalogus(self._in_catalogus | {entiteit})
             afgeschermd(self._na_wijziging)
             return
-        afgebroken = isinstance(fout, NietUitgevoerd) and fout.message == SCHRIJFACTIE_AFGEBROKEN
-        if afgebroken or toevoegen.weigering(fout).onzeker:
+        if toevoegen.weigering(fout).onzeker:
             afgeschermd(self._na_wijziging)  # de uitkomst is niet bekend: laat de dienst zeggen hoe het staat
 
     @staticmethod

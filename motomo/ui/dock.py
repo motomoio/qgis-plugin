@@ -61,6 +61,11 @@ class MotomoDock(QgsDockWidget):
         kolom.addWidget(self.login)  # de statusregel onderin
         self.setWidget(inhoud)
 
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        # Werd een toevoeging afgebroken toen het dock dichtging, dan nu de stand ophalen, ook op Mijn projecten.
+        self.register.ververs_als_nodig()
+
     def closeEvent(self, event) -> None:
         # Een gesloten dock heeft geen lopende aanvragen meer; het tabblad laadt opnieuw bij het volgende tonen.
         self.register.annuleer()

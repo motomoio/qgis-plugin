@@ -34,6 +34,18 @@ class ApiError(Exception):
         return f"ApiError(status={self.status!r}, code={self.code!r}, message={self.message!r})"
 
 
+class OngeldigVerzoek(ValueError):
+    """De plugin stuurt dit verzoek niet: een id of naam die de dienst nooit aanneemt. Er is niets verzonden; de tekst
+    is voor de gebruiker."""
+
+    def __init__(self, message: str):
+        super().__init__(message)
+        self.message = message
+
+    def __str__(self) -> str:
+        return self.message
+
+
 class NotLoggedIn(Exception):
     """Er is geen (bruikbare) sessie: de gebruiker moet opnieuw inloggen."""
 
