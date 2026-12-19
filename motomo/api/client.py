@@ -55,6 +55,14 @@ class ApiClient:
             return antwoord, None  # een omleiding: het lichaam is niet van de dienst; de aanroeper beslist
         return antwoord, _parse(antwoord)
 
+    def delete(self, url: str) -> Response:
+        """Een DELETE naar de dienst, met token en zonder lichaam; alleen naar de geconfigureerde dienst, zoals PUT. Een
+        status vanaf 400 is een ApiError; elk ander antwoord (ook een omleiding, die het transport niet volgt) komt
+        terug en de aanroeper beslist of het een bevestiging is."""
+        if not _op_de_dienst(url):
+            raise ValueError("DELETE alleen naar de dienst van motomo")
+        return self._send("DELETE", url, {"Accept": "application/json"}, None, True)
+
     def get_bytes(self, url: str, *, auth: bool = True, headers: dict[str, str] | None = None) -> Response:
         return self._send("GET", url, dict(headers or {}), None, auth)
 

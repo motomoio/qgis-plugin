@@ -47,6 +47,7 @@ class MotomoDock(QgsDockWidget):
             succes=succes,
             kaartbrug=kaartbrug,
             parent=self,
+            schrijfrecht=Schrijfrecht(session),
         )
         self.tabs.addTab(self.projecten, "Mijn projecten")
         self.login.sessie_gewijzigd.connect(self.projecten.sessie_bijgewerkt)
@@ -63,8 +64,10 @@ class MotomoDock(QgsDockWidget):
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
-        # Werd een toevoeging afgebroken toen het dock dichtging, dan nu de stand ophalen, ook op Mijn projecten.
+        # Werd een toevoeging of loskoppeling afgebroken toen het dock dichtging, dan nu de stand ophalen, ook op
+        # Mijn projecten.
         self.register.ververs_als_nodig()
+        self.projecten.ververs_als_nodig()
 
     def closeEvent(self, event) -> None:
         # Een gesloten dock heeft geen lopende aanvragen meer; het tabblad laadt opnieuw bij het volgende tonen.

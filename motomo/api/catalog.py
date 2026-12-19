@@ -5,6 +5,7 @@ Importeert bewust niets uit qgis."""
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -26,7 +27,8 @@ ENTITEITNAAM = re.compile(r"[a-z_][a-z0-9_]{0,119}")
 UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 ONGELDIG_PROJECT = "Dit project kan de plugin niet herkennen. Er is niets gewijzigd."
 ONGELDIGE_ENTITEIT = "Deze naam kan geen entiteit zijn. Er is niets gewijzigd."
-# Een antwoord op de PUT dat geen bevestiging is (een omleiding, een leeg of ander lichaam): de uitkomst is onbekend.
+# Een antwoord op een schrijfroute dat geen bevestiging is (een omleiding, een leeg of ander lichaam): de uitkomst is
+# onbekend. Ook een antwoord op de voorvertoning dat niet de verwachte vorm heeft.
 GEEN_BEVESTIGING = "GEEN_BEVESTIGING"
 WIJZIGEN = "wijzigen"
 NIVEAUS = ("zien", WIJZIGEN)  # CatalogProjectLevel, stack/lib/dataset/src/dto/org-catalog.ts:8
@@ -175,6 +177,16 @@ def kan_entiteit_zijn(naam: str) -> bool:
     return ENTITEITNAAM.fullmatch(naam) is not None
 
 
+def _entiteit_pad(project_id: str, entity: str) -> str:
+    """`/org-catalog/projects/:id/entities/:entity`, na controle: alleen een UUID en een naam die de route aanneemt
+    komen in het pad. Anders OngeldigVerzoek, zonder aanroep."""
+    if UUID.fullmatch(project_id) is None:
+        raise OngeldigVerzoek(ONGELDIG_PROJECT)
+    if not kan_entiteit_zijn(entity):
+        raise OngeldigVerzoek(ONGELDIGE_ENTITEIT)
+    return f"{config.API_URL}/org-catalog/projects/{project_id}/entities/{entity}"
+
+
 def add_entity(client: ApiClient, project_id: str, entity: str) -> Entity | None:
     """Koppelt een entiteit aan een project (`PUT /org-catalog/projects/:id/entities/:entity`, scope `catalog:write`,
     zonder lichaam). Idempotent: al gekoppeld geeft gewoon de entiteit terug. Een weigering komt als ApiError.
@@ -182,16 +194,47 @@ def add_entity(client: ApiClient, project_id: str, entity: str) -> Entity | None
     Alleen een 2xx met precies deze entiteit is een bevestiging. Een omleiding (het transport volgt die niet), een leeg
     of ander lichaam is een ApiError met code GEEN_BEVESTIGING: misschien is er niets geschreven, misschien wel.
     Een id of naam die de route nooit aanneemt: OngeldigVerzoek, zonder aanroep."""
-    if UUID.fullmatch(project_id) is None:
-        raise OngeldigVerzoek(ONGELDIG_PROJECT)
-    if not kan_entiteit_zijn(entity):
-        raise OngeldigVerzoek(ONGELDIGE_ENTITEIT)
-    url = f"{config.API_URL}/org-catalog/projects/{project_id}/entities/{entity}"
+    url = _entiteit_pad(project_id, entity)
     antwoord, data = client.put_json(url)
     gekoppeld = _entity(data) if 200 <= antwoord.status < 300 else None
     if gekoppeld is None or gekoppeld.entity != entity:
         raise ApiError(antwoord.status, GEEN_BEVESTIGING, onverwacht_antwoord(antwoord.status))
     return gekoppeld
+
+
+def leaving(client: ApiClient, project_id: str, entity: str) -> tuple[str, ...]:
+    """Wat de catalogus van de organisatie zou verlaten als deze entiteit uit dit project gaat
+    (`GET /org-catalog/projects/:id/entities/:entity/leaving`, scope `data:read`, niveau wijzigen; schrijft niets).
+    Leeg: een ander project houdt haar. Alleen een 200 met `{"entities": [namen]}` telt; elk ander antwoord is een
+    ApiError met code GEEN_BEVESTIGING, en dan koppelt de plugin niet los."""
+    url = _entiteit_pad(project_id, entity) + "/leaving"
+    antwoord = client.get_bytes(url, headers={"Accept": "application/json"})
+    namen = _namen(antwoord) if antwoord.status == 200 else None
+    if namen is None:
+        raise ApiError(antwoord.status, GEEN_BEVESTIGING, onverwacht_antwoord(antwoord.status))
+    return namen
+
+
+def remove_entity(client: ApiClient, project_id: str, entity: str, *, confirmed: bool) -> None:
+    """Koppelt een entiteit los van een project (`DELETE /org-catalog/projects/:id/entities/:entity`, scope
+    `catalog:write`). Met `confirmed` mag ze daarbij de catalogus verlaten (`?confirmed=true`); zonder geeft de dienst
+    dan 409 `ENTITY_LEAVES_CATALOG` en verandert er niets. Alleen een 204 zonder lichaam is een bevestiging; elk ander
+    antwoord onder de 400 is een ApiError met code GEEN_BEVESTIGING (de uitkomst is onbekend)."""
+    url = _entiteit_pad(project_id, entity) + ("?confirmed=true" if confirmed else "")
+    antwoord = client.delete(url)
+    if antwoord.status != 204 or antwoord.body.strip():
+        raise ApiError(antwoord.status, GEEN_BEVESTIGING, onverwacht_antwoord(antwoord.status))
+
+
+def _namen(antwoord) -> tuple[str, ...] | None:
+    try:
+        data = json.loads(antwoord.body.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    lijst = data.get("entities") if isinstance(data, dict) else None
+    if not isinstance(lijst, list) or not all(isinstance(n, str) and kan_entiteit_zijn(n) for n in lijst):
+        return None
+    return tuple(lijst)
 
 
 def uitleg(fout: ApiError) -> str:

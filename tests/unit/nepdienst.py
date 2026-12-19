@@ -21,6 +21,14 @@ Gedraagt zich zoals de code van motomo (core, origin/main, december 2026) en bet
   gekoppeld is geen weigering (`datacatalog/src/samenstellen/catalogus.ts:58`). `zonder_codes`: de vormen van vóór
   #4423 (alleen statusCode, message, error).
   `toevoeg_antwoord` vervangt het antwoord van de PUT (een 402 van het abonnement, een 409).
+- Loskoppelen (#4428): `GET /org-catalog/projects/:id/entities/:entity/leaving` (`data:read`, wel niveau `wijzigen`;
+  `org-catalog.controller.ts:161-165`) geeft `{"entities": [...]}`: de entiteit als dit project haar laatste is, anders
+  leeg (ook als ze niet aan het project hangt; `datacatalog/src/samenstellen/losmaken.ts:10-20`).
+  `DELETE /org-catalog/projects/:id/entities/:entity[?confirmed=true]` (`catalog:write`, 204 zonder lichaam;
+  `org-catalog.controller.ts:144-154`); zonder `confirmed=true` en met een entiteit die de catalogus verlaat 409
+  `{"code":"ENTITY_LEAVES_CATALOG","entities":[...],"message":...}` zonder statusCode (`catalog-error-http.ts:29-31`).
+  Een entiteit zonder project verdwijnt uit `/entities` (`losmaken.ts:31`). `voorvertoning_antwoord` en
+  `los_antwoord` vervangen het antwoord van die routes.
 
 Alleen hostnamen onder `.example`; de browser roept de loopback-redirect op 127.0.0.1 echt aan.
 """
@@ -54,6 +62,8 @@ ZONDER_SCOPES_URL = f"{API}/geen-scopes"
 ANDERE_SCOPE_URL = f"{API}/external-databases"
 CATALOGUS = f"{API}/org-catalog"
 TOEVOEG_PAD = re.compile(re.escape(CATALOGUS) + r"/projects/([^/?]+)/entities/([^/?]+)")
+LOS_PAD = re.compile(re.escape(CATALOGUS) + r"/projects/([^/?]+)/entities/([^/?]+)(\?confirmed=[^&]*)?")
+VERLAAT_PAD = re.compile(re.escape(CATALOGUS) + r"/projects/([^/?]+)/entities/([^/?]+)/leaving")
 ENTITEITNAAM = re.compile(r"[a-z_][a-z0-9_]{0,119}")
 
 DCR_SCOPES = {"catalog:read", "catalog:write", "data:read", "databases:credentials", "offline_access"}
@@ -111,6 +121,11 @@ class NepDienst:
         self.toevoegingen: list[tuple[str, str]] = []  # (project, entiteit) per geslaagde PUT
         self.toevoeg_antwoord: Response | None = None
         self.toevoeg_vertraging_s = 0.0
+        self.losgekoppeld: list[tuple[str, str, bool]] = []  # (project, entiteit, bevestigd) per geslaagde DELETE
+        self.voorvertoning_antwoord: Response | None = None
+        self.los_antwoord: Response | None = None
+        self.los_vertraging_s = 0.0
+        self.bij_los = None  # haak: loopt vlak voor de DELETE wordt afgehandeld (iemand anders wijzigt intussen)
         self.zonder_codes = False
         self._teller = itertools.count(1)
         self._lock = threading.Lock()
@@ -143,6 +158,11 @@ class NepDienst:
     def request(self, method, url, headers, body, timeout_s=30) -> Response:
         if method == "PUT" and self.toevoeg_vertraging_s:
             time.sleep(self.toevoeg_vertraging_s)
+        if method == "DELETE" and self.los_vertraging_s:
+            time.sleep(self.los_vertraging_s)
+        if method == "DELETE" and self.bij_los is not None:
+            haak, self.bij_los = self.bij_los, None
+            haak()
         if method == "POST" and url == TOKEN and self.bij_code is not None:
             velden = {k: v[0] for k, v in parse_qs(body.decode()).items()}
             if velden.get("grant_type") == "authorization_code":
@@ -183,6 +203,11 @@ class NepDienst:
             return self._bearer(headers, "data:read") or _json(200, {"state": "delivering", "databaseId": "db1"})
         if method == "PUT" and (gevonden := TOEVOEG_PAD.fullmatch(url)):
             return self._voeg_toe(headers, *gevonden.groups())
+        if method == "GET" and (gevonden := VERLAAT_PAD.fullmatch(url)):
+            return self._verlaat(headers, *gevonden.groups())
+        if method == "DELETE" and (gevonden := LOS_PAD.fullmatch(url)):
+            project_id, entiteit, query = gevonden.groups()
+            return self._koppel_los(headers, project_id, entiteit, query == "?confirmed=true")
         if url == SCHRIJF_URL:
             return self._schrijf(headers)
         if url == LEES_URL:
@@ -315,6 +340,51 @@ class NepDienst:
             rij["projectIds"].append(project_id)
         # Het antwoord is de kale weergave (`viewOf` in catalogus.ts:29-34), zonder stand.
         return _json(200, {k: rij[k] for k in ("entity", "known", "refresh", "aspects", "projectIds")})
+
+    def _mag_wijzigen(self, project_id: str, entiteit: str) -> tuple[dict | None, Response | None]:
+        if not ENTITEITNAAM.fullmatch(entiteit):
+            return None, self._weigering(404, "Not Found", "ENTITY_NOT_FOUND", "Not Found")
+        project = next((p for p in self.projecten if p["id"] == project_id), None)
+        if project is None or project.get("level") != "wijzigen":
+            return None, self._weigering(403, "Forbidden", "PROJECT_NOT_EDITABLE", "Je mag dit project niet wijzigen.")
+        return project, None
+
+    def _verlaat_lijst(self, project_id: str, entiteit: str) -> list[str]:
+        houders = [p["id"] for p in self.projecten if entiteit in p["entities"]]
+        return [entiteit] if houders == [project_id] else []
+
+    def _verlaat(self, headers, project_id: str, entiteit: str) -> Response:
+        fout = self._bearer(headers, "data:read")
+        if fout is not None:
+            return fout
+        _, fout = self._mag_wijzigen(project_id, entiteit)
+        if fout is not None:
+            return fout
+        if self.voorvertoning_antwoord is not None:
+            return self.voorvertoning_antwoord
+        return _json(200, {"entities": self._verlaat_lijst(project_id, entiteit)})
+
+    def _koppel_los(self, headers, project_id: str, entiteit: str, bevestigd: bool) -> Response:
+        fout = self._bearer(headers, "catalog:write")
+        if fout is not None:
+            return fout
+        project, fout = self._mag_wijzigen(project_id, entiteit)
+        if fout is not None:
+            return fout
+        if self.los_antwoord is not None:
+            return self.los_antwoord
+        verlaat = self._verlaat_lijst(project_id, entiteit)
+        if verlaat and not bevestigd:
+            tekst = "Deze entiteit verdwijnt uit je catalogus, met zijn tabel. Bevestig om door te gaan."
+            return _json(409, {"code": "ENTITY_LEAVES_CATALOG", "entities": verlaat, "message": tekst})
+        if entiteit in project["entities"]:
+            project["entities"].remove(entiteit)
+        for rij in self.entiteiten:
+            if rij["entity"] == entiteit and project_id in rij.get("projectIds", []):
+                rij["projectIds"].remove(project_id)
+        self.entiteiten = [r for r in self.entiteiten if r["entity"] != entiteit or r.get("projectIds")]
+        self.losgekoppeld.append((project_id, entiteit, bevestigd))
+        return Response(204, {}, b"")
 
     # -- browser ----------------------------------------------------------------------------------------------
 
