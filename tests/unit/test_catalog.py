@@ -77,6 +77,7 @@ def test_projects_leest_de_velden_uit_de_dto():
         entities=("pand", "perceel"),
         work_area=True,
         description="Het werkgebied",
+        level="wijzigen",
     )
     assert (tweede.area_kind, tweede.has_shape, tweede.work_area) == ("none", False, False)
 

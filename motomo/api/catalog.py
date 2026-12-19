@@ -5,19 +5,31 @@ Importeert bewust niets uit qgis."""
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import quote
 
 from .. import config
 from .client import ApiClient
-from .errors import ApiError, onverwacht_antwoord
+from .errors import ApiError, OngeldigVerzoek, onverwacht_antwoord
 
 NO_DATABASE = "NO_DATABASE"
 NO_QGIS_PROJECT = "NO_QGIS_PROJECT"
 DB_UNAVAILABLE = "DB_UNAVAILABLE"
 NO_DB_LOGIN = "NO_DB_LOGIN"
 SHAPE_NOT_FOUND = "shape_not_found"
+
+# Wat `:entity` in de schrijfroutes kan zijn (ENTITY_NAME, stack/apps/backend/src/org-catalog/entity-param.pipe.ts:3).
+ENTITEITNAAM = re.compile(r"[a-z_][a-z0-9_]{0,119}")
+# Een project-id is een UUID (UUID_PARAM, stack/apps/backend/src/common/uuid-param.pipe.ts); niets anders in het pad.
+UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+ONGELDIG_PROJECT = "Dit project kan de plugin niet herkennen. Er is niets gewijzigd."
+ONGELDIGE_ENTITEIT = "Deze naam kan geen entiteit zijn. Er is niets gewijzigd."
+# Een antwoord op de PUT dat geen bevestiging is (een omleiding, een leeg of ander lichaam): de uitkomst is onbekend.
+GEEN_BEVESTIGING = "GEEN_BEVESTIGING"
+WIJZIGEN = "wijzigen"
+NIVEAUS = ("zien", WIJZIGEN)  # CatalogProjectLevel, stack/lib/dataset/src/dto/org-catalog.ts:8
 
 UITLEG = {
     NO_DATABASE: "Je organisatie heeft nog geen gehoste database.",
@@ -69,6 +81,13 @@ class Project:
     entities: tuple[str, ...]
     work_area: bool
     description: str | None
+    # Het niveau van de aanroeper: `zien` of `wijzigen` (eigenaar en beheerder: `wijzigen` op elk project). None als de
+    # dienst het niet (herkenbaar) meegaf; dan mag de gebruiker er volgens de plugin niets mee.
+    level: str | None = None
+
+    @property
+    def mag_wijzigen(self) -> bool:
+        return self.level == WIJZIGEN
 
 
 @dataclass(frozen=True)
@@ -152,6 +171,29 @@ def db_login(client: ApiClient, database_id: str) -> DbLogin:
     )
 
 
+def kan_entiteit_zijn(naam: str) -> bool:
+    return ENTITEITNAAM.fullmatch(naam) is not None
+
+
+def add_entity(client: ApiClient, project_id: str, entity: str) -> Entity | None:
+    """Koppelt een entiteit aan een project (`PUT /org-catalog/projects/:id/entities/:entity`, scope `catalog:write`,
+    zonder lichaam). Idempotent: al gekoppeld geeft gewoon de entiteit terug. Een weigering komt als ApiError.
+
+    Alleen een 2xx met precies deze entiteit is een bevestiging. Een omleiding (het transport volgt die niet), een leeg
+    of ander lichaam is een ApiError met code GEEN_BEVESTIGING: misschien is er niets geschreven, misschien wel.
+    Een id of naam die de route nooit aanneemt: OngeldigVerzoek, zonder aanroep."""
+    if UUID.fullmatch(project_id) is None:
+        raise OngeldigVerzoek(ONGELDIG_PROJECT)
+    if not kan_entiteit_zijn(entity):
+        raise OngeldigVerzoek(ONGELDIGE_ENTITEIT)
+    url = f"{config.API_URL}/org-catalog/projects/{project_id}/entities/{entity}"
+    antwoord, data = client.put_json(url)
+    gekoppeld = _entity(data) if 200 <= antwoord.status < 300 else None
+    if gekoppeld is None or gekoppeld.entity != entity:
+        raise ApiError(antwoord.status, GEEN_BEVESTIGING, onverwacht_antwoord(antwoord.status))
+    return gekoppeld
+
+
 def uitleg(fout: ApiError) -> str:
     """Een eigen uitleg voor elke weigering die de gebruiker kan oplossen; anders de tekst van de fout."""
     return UITLEG.get(fout.code or "", fout.message)
@@ -192,6 +234,7 @@ def _project(item: Any) -> Project | None:
         entities=_teksten(item.get("entities")),
         work_area=item.get("workArea") is True,
         description=_tekst(item.get("description")),
+        level=item["level"] if item.get("level") in NIVEAUS else None,
     )
 
 
