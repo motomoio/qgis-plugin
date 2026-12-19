@@ -360,8 +360,12 @@ controle tegen een poort die niet antwoordt 3,0 s, in de werkthread, terwijl de 
 afhandelde.
 
 Herstel raakt alleen een laag die nog op dezelfde tabel en verbinding staat als de bron in het projectbestand van
-motomo (schema, tabel, geometriekolom, database, host, poort, service, authcfg en gebruiker; filter en sleutelkolom
-mogen afwijken). Blijft de laag na de nieuwe bron ongeldig, dan krijgt hij de oude bron terug. Gemeten in beide images
+motomo: schema, tabel, geometriekolom en database altijd gelijk (filter en sleutelkolom mogen afwijken), en als
+verbinding de ruwe bron of die met de huidige service en het huidige authcfg, de service van de plugin met een ander
+id (`motomo-<id>` met authcfg `<id>`, zonder host, poort of gebruiker; kent dit profiel die service, dan alleen als
+host en poort gelijk zijn aan die van de huidige login), of de oude hostvorm met host en poort van de ruwe bron,
+zonder gebruiker (herstelronde 3). Een eigen service, een andere host, een service met een authcfg dat er niet bij
+hoort of een bekende motomo-service van een andere database blijven onaangeroerd. Blijft de laag na de nieuwe bron ongeldig, dan krijgt hij de oude bron terug. Gemeten in beide images
 (`n2-4431/meet4.py`, een laag op een tabel die niet bestaat): `setDataSource` met dezelfde bron, met de ruwe bron
 uit het projectbestand en terug naar de service-bron kostte elk 0,000 tot 0,003 s, en zette `isDirty()` van het project
 in geen van de gevallen. Bij een database die niet antwoordt zou het terugzetten zo lang duren als de time-out; de

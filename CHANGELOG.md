@@ -13,8 +13,10 @@ Het formaat volgt [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/); vers
 - Een laag van motomo die al in je project staat maar niet laadt (bijvoorbeeld omdat je het project zonder netwerk
   opende, of omdat hij uit 0.1.3 komt) wordt nooit vervangen of weggehaald. "Zet op in QGIS" en "Herstellen" (op de
   plek van "Toevoegen") verbinden hem opnieuw; stijl, labels, filter, groep en plek blijven zoals ze waren. Laadt hij
-  dan nog niet, dan blijft hij staan met zijn oude bron en zegt de melding dat. Een laag die je zelf naar een andere
-  bron wees (een andere database, host, service of login) wordt nooit aangeraakt. Mijn projecten toont zulke lagen als
+  dan nog niet, dan blijft hij staan met zijn oude bron en zegt de melding dat. Dat geldt ook voor een laag uit een
+  projectbestand van een ander QGIS-profiel of van een collega (een motomo-login die dit profiel niet kent) en voor een
+  laag met de oude verbinding op host en poort: die krijgt je huidige login. Een laag die je zelf naar een andere
+  bron wees (een andere database, tabel, host, eigen service of login) wordt nooit aangeraakt. Mijn projecten toont zulke lagen als
   "niet geladen", niet als nieuw.
 
 ## 0.1.3

@@ -870,3 +870,71 @@ def test_een_laag_op_een_andere_host_wordt_niet_aangeraakt(project, monkeypatch)
     uitkomst = zet_op(project, database=controle(alle))
     assert per_sleutel(project)["meetpunt|geometrie|"].source() == bron
     assert "meetpunt|geometrie|" in uitkomst.still_invalid
+
+
+# -- welke bron mag herstel aanraken (herstelronde 3) ---------------------------------------------------
+
+MOTOMO = (
+    "dbname='klant' host=data.example port=5432 sslmode=verify-full key='id' table=\"motomo_data\".\"drone\" (geometry)"
+)
+NU = "nu0001"  # het authcfg van de huidige login; zijn service heet motomo-nu0001
+
+
+def bron(verbinding: str, tabel: str = '"motomo_data"."drone" (geometry)', db: str = "klant") -> str:
+    return f"dbname='{db}' {verbinding} key='id' table={tabel}"
+
+
+@pytest.fixture
+def profielservices(monkeypatch):
+    """De eigen services van dit profiel: die van de huidige login en die van een andere organisatie."""
+    bekend = {
+        "motomo-nu0001": {"host": "data.example", "port": "5432", "sslmode": "verify-full"},
+        "motomo-ander01": {"host": "ander.example", "port": "5432", "sslmode": "verify-full"},
+        "motomo-oud0001": {"host": "data.example", "port": "5432", "sslmode": "verify-full"},
+    }
+    monkeypatch.setattr(layers.tls, "_eigen_services", lambda: dict(bekend))
+
+
+@pytest.mark.parametrize(
+    "laagbron",
+    [
+        bron("service='motomo-nu0001' authcfg=nu0001"),  # (i) zoals de plugin hem nu zou zetten
+        bron("host=data.example port=5432 sslmode=verify-full"),  # (i) ruw
+        bron("service='motomo-wees999' authcfg=wees999"),  # (ii) een id dat dit profiel niet kent
+        bron("service='motomo-oud0001' authcfg=oud0001"),  # (ii) bekend, zelfde host en poort
+        bron("host=data.example port=5432 sslmode=verify-full authcfg=ander9"),  # (iii) oude hostvorm
+        bron("service='motomo-wees999' authcfg=wees999", '"motomo_data"."drone" (geometry) sql=soort = 1'),  # filter
+    ],
+    ids=["huidig", "ruw", "verweesd", "bekend-zelfde-host", "hostvorm", "eigen-filter"],
+)
+def test_herstel_mag_aan_deze_bronnen_komen(profielservices, laagbron):
+    assert layers._zelfde_bron(laagbron, MOTOMO, NU, "motomo-nu0001")
+
+
+@pytest.mark.parametrize(
+    "laagbron",
+    [
+        bron("service='mijn-eigen-dienst' authcfg=nu0001"),  # een eigen service van de gebruiker
+        bron("host=ander.example port=5432 sslmode=verify-full authcfg=nu0001"),  # andere host in de hostvorm
+        bron("host=data.example port=6543 sslmode=verify-full authcfg=nu0001"),  # andere poort in de hostvorm
+        bron("service='motomo-aaa111' authcfg=bbb222"),  # service en authcfg horen niet bij elkaar
+        bron("service='motomo-ander01' authcfg=ander01"),  # bekende service van een andere organisatie
+        bron("service='motomo-wees999' authcfg=wees999", db="andere_db"),  # andere database
+        bron("service='motomo-wees999' authcfg=wees999", '"motomo_data"."perceel" (geometry)'),  # andere tabel
+        bron("service='motomo-wees999' host=data.example authcfg=wees999"),  # servicevorm met host
+        bron("host=data.example port=5432 user='mila' sslmode=verify-full"),  # eigen gebruiker
+    ],
+    ids=[
+        "eigen-service",
+        "andere-host",
+        "andere-poort",
+        "service-en-id-los",
+        "andere-organisatie",
+        "andere-database",
+        "andere-tabel",
+        "service-met-host",
+        "eigen-gebruiker",
+    ],
+)
+def test_herstel_blijft_van_deze_bronnen_af(profielservices, laagbron):
+    assert not layers._zelfde_bron(laagbron, MOTOMO, NU, "motomo-nu0001")

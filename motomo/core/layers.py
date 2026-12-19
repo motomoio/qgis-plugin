@@ -543,25 +543,49 @@ def _zet_bron(laag: QgsMapLayer, bron: str) -> None:
 
 
 def _zelfde_bron(laagbron: str, motomobron: str, authcfg: str, service: str | None) -> bool:
-    """Of de laag op dezelfde tabel en verbinding staat als de bron uit het projectbestand van motomo, ruw of zoals
-    `_met_authcfg` hem voor deze service en authcfg maakt. Vergeleken: schema, tabel, geometriekolom, database, host,
-    poort, service en authcfg. Het filter (`sql=`) en de sleutelkolom zijn van de gebruiker en mogen afwijken."""
+    """Of herstel deze laag mag aanraken: hij staat op dezelfde tabel en database als de bron uit het projectbestand
+    van motomo, via een verbinding die van motomo is. Schema, tabel, geometriekolom en database moeten altijd gelijk
+    zijn; het filter (`sql=`) en de sleutelkolom zijn van de gebruiker en mogen afwijken. Als verbinding mag:
 
-    def kern(tekst: str) -> tuple[str, ...]:
-        uri = QgsDataSourceUri(tekst)
-        return (
-            uri.schema(),
-            uri.table(),
-            uri.geometryColumn(),
-            uri.database(),
-            uri.host(),
-            uri.port(),
-            uri.service(),
-            uri.authConfigId(),
-            uri.username(),
-        )
+    (i) de ruwe bron uit het projectbestand, of die met de huidige service en het huidige authcfg (`_met_authcfg`);
+    (ii) de service van de plugin met een ander id: `service == tls.service_name(authcfg)` van de laag zelf, zonder
+         host, poort of gebruiker. Kent dit profiel die service, dan alleen als host en poort gelijk zijn aan die van
+         de service van de huidige login (anders hoort hij bij een andere organisatie); een id dat dit profiel niet
+         kent (een projectbestand uit een ander profiel of van een collega) mag;
+    (iii) de oude hostvorm zonder service: host en poort van de ruwe bron, zonder gebruiker, met elk authcfg.
 
-    return kern(laagbron) in {kern(motomobron), kern(_met_authcfg(motomobron, authcfg, service))}
+    Al het andere (een eigen service of login, een andere host) blijft onaangeroerd."""
+    eigen, motomo = QgsDataSourceUri(laagbron), QgsDataSourceUri(motomobron)
+
+    def plek(uri: QgsDataSourceUri) -> tuple[str, ...]:
+        return (uri.schema(), uri.table(), uri.geometryColumn(), uri.database())
+
+    def verbinding(uri: QgsDataSourceUri) -> tuple[str, ...]:
+        return (uri.host(), uri.port(), uri.service(), uri.authConfigId(), uri.username())
+
+    if plek(eigen) != plek(motomo):
+        return False
+    if verbinding(eigen) in {
+        verbinding(motomo),
+        verbinding(QgsDataSourceUri(_met_authcfg(motomobron, authcfg, service))),
+    }:
+        return True  # (i)
+    if eigen.username():
+        return False
+    laag_service, laag_id = eigen.service(), eigen.authConfigId()
+    if not laag_service:  # (iii)
+        return (eigen.host(), eigen.port()) == (motomo.host(), motomo.port())
+    if eigen.host() or eigen.port() or not laag_id or laag_service != tls.service_name(laag_id):
+        return False
+    services = tls._eigen_services()
+    if services is None:
+        return False  # het servicebestand is onleesbaar: niet na te gaan bij welke database de service hoort
+    bekend = services.get(laag_service)
+    if bekend is None:
+        return True  # (ii) verweesd: dit profiel kent het id niet
+    huidig = services.get(service) if service else None
+    doel = (huidig.get("host"), huidig.get("port")) if huidig else (motomo.host(), motomo.port())
+    return (bekend.get("host"), bekend.get("port")) == doel  # (ii) bekend
 
 
 def _in_volgorde(sleutels: Iterable[str], volgorde: dict[str, int]) -> tuple[str, ...]:

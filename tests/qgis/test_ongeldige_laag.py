@@ -408,3 +408,41 @@ def test_een_bestaande_laag_zonder_tabel_noemt_de_reden(db, monkeypatch):
     uitkomst = zet_op(authcfg)
     assert uitkomst.still_missing_table == (DRONE,) and uitkomst.still_invalid == ()
     assert lagen()[DRONE].source() == bron  # niet aangeraakt: geen verbinding geprobeerd
+
+
+# -- een projectbestand uit een ander profiel of van een collega (herstelronde 3) ------------------------
+
+
+@pytest.mark.parametrize(
+    "vreemd",
+    [
+        lambda b: re.sub(r"authcfg=\S+", "authcfg=wees999", re.sub(r"service='[^']*'", "service='motomo-wees999'", b)),
+        lambda b: re.sub(
+            r"authcfg=\S+",
+            "authcfg=wees999",
+            re.sub(r"service='[^']*'", f"host={HOST} port=5432 sslmode=verify-full", b),
+        ),
+    ],
+    ids=["verweesd motomo-id", "oude hostvorm"],
+)
+def test_een_laag_uit_een_ander_profiel_wordt_hersteld_met_de_huidige_login(db, vreemd):
+    authcfg = db()
+    project = QgsProject.instance()
+    zet_op(authcfg, qgz_voor(HOST))
+    perceel = lagen()[PERCEEL]
+    perceel.renderer().symbol().setColor(QColor("#ff0000"))
+    perceel.setSubsetString("gemeente = 'Utrecht'")
+    knoop = project.layerTreeRoot().findLayer(perceel.id())
+    eigen = project.layerTreeRoot().addGroup("Eigen groep")
+    eigen.insertChildNode(0, knoop.clone())
+    knoop.parent().removeChildNode(knoop)
+    voor = {k: v for k, v in beeld(perceel).items() if k != "geldig"}
+    zet_bron(perceel, vreemd(perceel.source()))  # zoals de lagen van de maker van het bestand
+    assert not perceel.isValid()
+    assert f"authcfg={authcfg}" not in perceel.source()
+    uitkomst = zet_op(authcfg, qgz_voor(HOST))
+    assert PERCEEL in uitkomst.repaired
+    na = beeld(lagen()[PERCEEL])
+    assert na.pop("geldig") and na == voor
+    assert f"authcfg={authcfg}" in lagen()[PERCEEL].source()
+    assert f"service='{tls.service_name(authcfg)}'" in lagen()[PERCEEL].source()
