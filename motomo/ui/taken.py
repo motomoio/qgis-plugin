@@ -26,6 +26,11 @@ class TaakBeheer:
     def gesloten(self) -> bool:
         return self._gesloten
 
+    @property
+    def generatie(self) -> int:
+        """Telt `annuleer()`; wie zelf een terugroep bewaart (een open venster), vergelijkt hiermee."""
+        return self._generatie
+
     def start(
         self, naam: str, werk: Callable[[QgsTask], Any], klaar: Callable[[BaseException | None, Any], None]
     ) -> QgsTask:

@@ -27,7 +27,12 @@ _AFGEWEZEN = "Dit verzoek hoort niet bij een lopende login."
 
 
 class LoginCancelled(Exception):
-    """De gebruiker koos Annuleren of weigerde toegang in de browser."""
+    """De gebruiker koos Annuleren of weigerde toegang in de browser. `fout` is de OAuth-foutcode uit de callback
+    (`access_denied`, `invalid_scope`), of None als de gebruiker in QGIS annuleerde."""
+
+    def __init__(self, fout: str | None = None):
+        super().__init__(fout or "geannuleerd")
+        self.fout = fout
 
 
 class LoginTimedOut(Exception):
@@ -126,7 +131,9 @@ class LoopbackServer:
                     soort, waarde = uitkomst
                     if soort == "code":
                         return waarde
-                    raise LoginCancelled()
+                    # Alleen een gewone foutcode doorgeven; de callback komt van buiten de plugin.
+                    gewoon = waarde.isascii() and waarde.replace("_", "").isalpha() and len(waarde) <= 64
+                    raise LoginCancelled(waarde if gewoon else None)
                 if cancelled():
                     raise LoginCancelled()
                 if time.monotonic() >= einde:

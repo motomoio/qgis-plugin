@@ -8,11 +8,13 @@ import json
 
 from qgis.core import QgsApplication
 
+from .oauth import OpslagFout
+
 SLEUTEL = "motomo/sessie"
 OPSLAAN_MISLUKT = "De motomo-sessie kon niet veilig worden bewaard. Is het hoofdwachtwoord van QGIS ingesteld?"
 
 
-class SessionStoreError(Exception):
+class SessionStoreError(OpslagFout):
     """De sessie kon niet in QgsAuthManager worden bewaard; de tekst is voor de gebruiker."""
 
 

@@ -55,6 +55,17 @@ def _retry_after(headers: dict[str, str]) -> int | None:
     return int(waarde) if waarde.isdigit() else None
 
 
+def _www_authenticate_fout(headers: dict[str, str]) -> str | None:
+    """De `error` uit `WWW-Authenticate: Bearer error="..."` (RFC 6750 §3), als die er staat."""
+    kop = headers.get("www-authenticate", "")
+    teken = 'error="'
+    begin = kop.find(teken)
+    if begin < 0:
+        return None
+    einde = kop.find('"', begin + len(teken))
+    return kop[begin + len(teken) : einde] if einde > begin else None
+
+
 def _json_object(body: bytes) -> dict[str, Any] | None:
     try:
         data = json.loads(body.decode("utf-8"))
@@ -74,7 +85,8 @@ def error_from(response: Response) -> ApiError:
     retry = _retry_after(response.headers)
     data = _json_object(response.body)
     if data is None:
-        return ApiError(status, None, onverwacht_antwoord(status), retry)
+        kopcode = "insufficient_scope" if _www_authenticate_fout(response.headers) == "insufficient_scope" else None
+        return ApiError(status, kopcode, onverwacht_antwoord(status), retry)
 
     fout = data.get("error")
     if isinstance(fout, dict):
@@ -93,6 +105,8 @@ def error_from(response: Response) -> ApiError:
 
     if not isinstance(code, str):
         code = None
+    if code is None and _www_authenticate_fout(response.headers) == "insufficient_scope":
+        code = "insufficient_scope"
     if not isinstance(bericht, str) or not bericht:
         bericht = onverwacht_antwoord(status)
     return ApiError(status, code, bericht, retry, details)

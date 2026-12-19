@@ -1,0 +1,238 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Een nagebootste motomo-dienst voor de toestemmingstests: transport én browser in één.
+
+Gedraagt zich zoals de code van motomo (core, origin/main, december 2026) en better-auth 1.7.29 dat doen:
+
+- Registratie (DCR): de client krijgt precies de scopes die hij bij registratie opgeeft, mits binnen DCR_SCOPES
+  (`stack/apps/backend/src/auth/oauth-config.ts:29`; better-auth `persistOAuthClientRegistration`,
+  `checkOAuthClient`).
+- Autoriseren met een scope buiten de registratie: een redirect naar de client met `error=invalid_scope`
+  (better-auth `authorize`, "The following scopes are invalid").
+- Het token heeft de gevraagde scopes en het antwoord noemt ze in `scope`; verversen geeft nooit meer dan het
+  oorspronkelijke token (better-auth `handleRefreshTokenGrant`).
+- Een route met `@Scopes('catalog:write')` geeft een token zonder die scope 403 met de NestJS-vorm
+  `{"statusCode":403,"message":"insufficient_scope: catalog:write","error":"Forbidden"}` en geen `WWW-Authenticate`
+  (`stack/apps/backend/src/auth/auth.guard.ts:51-52`).
+
+Alleen hostnamen onder `.example`; de browser roept de loopback-redirect op 127.0.0.1 echt aan.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import itertools
+import json
+import socket
+import threading
+import time
+import urllib.request
+from urllib.parse import parse_qs, urlencode, urlsplit
+
+from motomo.api.transport import Response
+
+API = "https://api.example"
+PRM_URL = f"{API}/.well-known/oauth-protected-resource"
+AS = f"{API}/api/auth"
+META_URL = f"{API}/.well-known/oauth-authorization-server/api/auth"
+AUTHORIZE = f"{AS}/oauth2/authorize"
+TOKEN = f"{AS}/oauth2/token"
+REGISTER = f"{AS}/oauth2/register"
+SCHRIJF_URL = f"{API}/org-catalog/projects"
+LEES_URL = f"{API}/org-catalog/projects?lezen"
+ZONDER_SCOPES_URL = f"{API}/geen-scopes"
+
+DCR_SCOPES = {"catalog:read", "catalog:write", "data:read", "databases:credentials", "offline_access"}
+LEESSCOPES = "catalog:read data:read databases:credentials offline_access"
+
+
+def _json(status: int, data) -> Response:
+    return Response(status, {"content-type": "application/json"}, json.dumps(data).encode())
+
+
+def jwt(**claims) -> str:
+    def deel(data):
+        return base64.urlsafe_b64encode(json.dumps(data).encode()).decode().rstrip("=")
+
+    return f"{deel({'alg': 'RS256'})}.{deel(claims)}.handtekening"
+
+
+def claims(token: str) -> dict:
+    deel = token.split(".")[1]
+    return json.loads(base64.urlsafe_b64decode(deel + "=" * (-len(deel) % 4)))
+
+
+class NepDienst:
+    """Transport (`request`) en browser (`__call__`) van een nagebootste motomo."""
+
+    def __init__(self, org: str = "org-1"):
+        self.org = org  # de organisatie die de gebruiker in de browser kiest
+        self.clients: dict[str, dict] = {}
+        self.poorten: dict[str, int] = {}
+        self.codes: dict[str, dict] = {}
+        self.refresh_tokens: dict[str, dict] = {}
+        self.access_tokens: dict[str, set[str]] = {}
+        self.browser_urls: list[str] = []
+        self.registraties = 0
+        self.schrijfaanroepen = 0
+        # Wat de gebruiker in de browser doet: "toestaan", "weigeren", "niets" (sluit het tabblad), of een lijst
+        # scopes die hij toestaat (minder dan gevraagd).
+        self.keuze: str | list[str] = "toestaan"
+        self.browser_vertraging_s = 0.0
+        self.weiger_schrijven = False  # de route weigert ook een token mét catalog:write (de rechten veranderden)
+        self._teller = itertools.count(1)
+        self._lock = threading.Lock()
+
+    # -- hulp voor tests --------------------------------------------------------------------------------------
+
+    def registreer_bestaand(self, scopes: str = LEESSCOPES, port: int = 0) -> str:
+        """Een client van vóór deze versie: geregistreerd met alleen de leesscopes."""
+        if not port:
+            with socket.socket() as s:
+                s.bind(("127.0.0.1", 0))
+                port = s.getsockname()[1]
+        cid = f"cid-{next(self._teller)}"
+        self.clients[cid] = {"scopes": set(scopes.split()), "redirect": f"http://127.0.0.1:{port}/callback"}
+        self.poorten[cid] = port
+        return cid
+
+    def geef_refresh_token(self, client_id: str, scopes: str = LEESSCOPES) -> str:
+        rt = f"rt-{next(self._teller)}"
+        self.refresh_tokens[rt] = {"client_id": client_id, "scopes": scopes.split(), "org": self.org}
+        return rt
+
+    # -- transport --------------------------------------------------------------------------------------------
+
+    def request(self, method, url, headers, body, timeout_s=30) -> Response:
+        with self._lock:
+            return self._request(method, url, headers, body)
+
+    def _request(self, method, url, headers, body) -> Response:
+        if (method, url) == ("GET", PRM_URL):
+            return _json(200, {"resource": "https://api.motomo.nl/", "authorization_servers": [AS]})
+        if (method, url) == ("GET", META_URL):
+            return _json(
+                200,
+                {
+                    "issuer": AS,
+                    "authorization_endpoint": AUTHORIZE,
+                    "token_endpoint": TOKEN,
+                    "registration_endpoint": REGISTER,
+                },
+            )
+        if (method, url) == ("POST", REGISTER):
+            return self._registreer(json.loads(body))
+        if (method, url) == ("POST", TOKEN):
+            return self._token({k: v[0] for k, v in parse_qs(body.decode()).items()})
+        if url == SCHRIJF_URL:
+            return self._schrijf(headers)
+        if url == LEES_URL:
+            return self._bearer(headers, "catalog:read") or _json(200, [])
+        if url == ZONDER_SCOPES_URL:
+            # Een route zonder @Scopes: elke bearer wordt geweigerd, met of zonder catalog:write.
+            return _json(
+                403, {"statusCode": 403, "message": "bearer niet toegestaan op deze route", "error": "Forbidden"}
+            )
+        raise AssertionError(f"onverwachte aanroep {method} {url}")
+
+    def _registreer(self, data) -> Response:
+        gevraagd = set((data.get("scope") or " ".join(sorted(DCR_SCOPES))).split())
+        if not gevraagd <= DCR_SCOPES:
+            return _json(400, {"error": "invalid_scope", "error_description": "cannot request scope"})
+        self.registraties += 1
+        cid = f"cid-{next(self._teller)}"
+        self.clients[cid] = {"scopes": gevraagd, "redirect": data["redirect_uris"][0]}
+        return _json(
+            201, {"client_id": cid, "scope": " ".join(sorted(gevraagd)), "redirect_uris": data["redirect_uris"]}
+        )
+
+    def _token(self, f) -> Response:
+        if f.get("client_id") not in self.clients:
+            return _json(401, {"error": "invalid_client", "error_description": "client not found"})
+        if f["grant_type"] == "authorization_code":
+            code = self.codes.pop(f.get("code", ""), None)
+            if code is None or code["client_id"] != f["client_id"] or code["redirect"] != f.get("redirect_uri"):
+                return _json(400, {"error": "invalid_grant"})
+            verwacht = base64.urlsafe_b64encode(hashlib.sha256(f["code_verifier"].encode()).digest()).rstrip(b"=")
+            if verwacht.decode() != code["challenge"]:
+                return _json(400, {"error": "invalid_grant", "error_description": "pkce"})
+            return self._uitgifte(f["client_id"], code["scopes"], code["org"])
+        if f["grant_type"] == "refresh_token":
+            rt = self.refresh_tokens.pop(f.get("refresh_token", ""), None)
+            if rt is None or rt["client_id"] != f["client_id"]:
+                return _json(400, {"error": "invalid_grant"})
+            return self._uitgifte(f["client_id"], rt["scopes"], rt["org"])
+        return _json(400, {"error": "unsupported_grant_type"})
+
+    def _uitgifte(self, client_id: str, scopes: list[str], org: str) -> Response:
+        n = next(self._teller)
+        access = jwt(org=org, org_name=f"Organisatie {org}", user_name="Mila", n=n)
+        self.access_tokens[access] = set(scopes)
+        rt = f"rt-{n}"
+        self.refresh_tokens[rt] = {"client_id": client_id, "scopes": list(scopes), "org": org}
+        return _json(
+            200,
+            {
+                "access_token": access,
+                "token_type": "Bearer",
+                "expires_in": 3600,
+                "refresh_token": rt,
+                "scope": " ".join(scopes),
+            },
+        )
+
+    def _bearer(self, headers, scope) -> Response | None:
+        token = headers.get("Authorization", "").removeprefix("Bearer ")
+        if token not in self.access_tokens:
+            return _json(401, {"statusCode": 401, "message": "invalid access token"})
+        if scope not in self.access_tokens[token]:
+            return _json(403, {"statusCode": 403, "message": f"insufficient_scope: {scope}", "error": "Forbidden"})
+        return None
+
+    def _schrijf(self, headers) -> Response:
+        fout = self._bearer(headers, "catalog:write")
+        if fout is None and self.weiger_schrijven:
+            fout = _json(403, {"statusCode": 403, "message": "insufficient_scope: catalog:write", "error": "Forbidden"})
+        if fout is not None:
+            return fout
+        self.schrijfaanroepen += 1
+        return _json(201, {"id": "project-1"})
+
+    # -- browser ----------------------------------------------------------------------------------------------
+
+    def __call__(self, url: str) -> None:
+        """Speelt de browser na `open_browser`: in een eigen draad, zoals QDesktopServices niet blokkeert."""
+        self.browser_urls.append(url)
+        threading.Thread(target=self._browser, args=(url,), daemon=True).start()
+
+    def _browser(self, url: str) -> None:
+        if self.browser_vertraging_s:
+            time.sleep(self.browser_vertraging_s)
+        q = {k: v[0] for k, v in parse_qs(urlsplit(url).query).items()}
+        client = self.clients.get(q["client_id"])
+        terug = q["redirect_uri"]
+        if client is None or client["redirect"] != terug:
+            return  # better-auth toont dan een foutpagina bij zichzelf; de plugin hoort niets
+        gevraagd = q.get("scope", "").split()
+        if not set(gevraagd) <= client["scopes"]:
+            self._terug(terug, {"error": "invalid_scope", "state": q["state"], "iss": AS})
+            return
+        if self.keuze == "niets":
+            return
+        if self.keuze == "weigeren":
+            self._terug(terug, {"error": "access_denied", "state": q["state"], "iss": AS})
+            return
+        toegestaan = gevraagd if self.keuze == "toestaan" else [s for s in gevraagd if s in self.keuze]
+        code = f"code-{next(self._teller)}"
+        self.codes[code] = {
+            "client_id": q["client_id"],
+            "redirect": terug,
+            "scopes": toegestaan,
+            "challenge": q["code_challenge"],
+            "org": self.org,
+        }
+        self._terug(terug, {"code": code, "state": q["state"], "iss": AS})
+
+    @staticmethod
+    def _terug(redirect: str, params: dict) -> None:
+        urllib.request.urlopen(f"{redirect}?{urlencode(params)}", timeout=5).read()  # noqa: S310 - alleen 127.0.0.1
