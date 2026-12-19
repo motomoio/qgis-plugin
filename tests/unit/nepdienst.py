@@ -13,6 +13,12 @@ Gedraagt zich zoals de code van motomo (core, origin/main, december 2026) en bet
 - Een route met `@Scopes('catalog:write')` geeft een token zonder die scope 403 met de NestJS-vorm
   `{"statusCode":403,"message":"insufficient_scope: catalog:write","error":"Forbidden"}` en geen `WWW-Authenticate`
   (`stack/apps/backend/src/auth/auth.guard.ts:51-52`).
+- De catalogus (#4425): `GET /org-catalog/projects` en `/entities` (`data:read`) en `/delivery`, en
+  `PUT /org-catalog/projects/:id/entities/:entity` (`catalog:write`, `org-catalog.controller.ts:138-142`). Zonder
+  niveau `wijzigen` 403 "Je mag dit project niet wijzigen." (ook voor een project dat er niet is,
+  `catalog-project-actions.ts:18,110-116,203-205`); een naam die geen entiteit kan zijn 404 zonder eigen tekst
+  (`entity-param.pipe.ts:3-10`); al gekoppeld is geen weigering (`datacatalog/src/samenstellen/catalogus.ts:58`).
+  `toevoeg_antwoord` vervangt het antwoord van de PUT (een 402 van het abonnement, een 409).
 
 Alleen hostnamen onder `.example`; de browser roept de loopback-redirect op 127.0.0.1 echt aan.
 """
@@ -23,6 +29,7 @@ import base64
 import hashlib
 import itertools
 import json
+import re
 import socket
 import threading
 import time
@@ -43,6 +50,9 @@ SCHRIJF_URL = f"{API}/org-catalog/projects"
 LEES_URL = f"{API}/org-catalog/projects?lezen"
 ZONDER_SCOPES_URL = f"{API}/geen-scopes"
 ANDERE_SCOPE_URL = f"{API}/external-databases"
+CATALOGUS = f"{API}/org-catalog"
+TOEVOEG_PAD = re.compile(re.escape(CATALOGUS) + r"/projects/([^/?]+)/entities/([^/?]+)")
+ENTITEITNAAM = re.compile(r"[a-z_][a-z0-9_]{0,119}")
 
 DCR_SCOPES = {"catalog:read", "catalog:write", "data:read", "databases:credentials", "offline_access"}
 LEESSCOPES = "catalog:read data:read databases:credentials offline_access"
@@ -93,6 +103,12 @@ class NepDienst:
         self.tijdens_browser = None
         self.bij_code = None
         self.zonder_refresh = False  # het tokenantwoord heeft geen refresh_token (geen offline_access)
+        # De catalogus: projecten als dicts zoals CatalogProjectDto, entiteiten zoals CatalogEntityDto.
+        self.projecten: list[dict] = []
+        self.entiteiten: list[dict] = []
+        self.toevoegingen: list[tuple[str, str]] = []  # (project, entiteit) per geslaagde PUT
+        self.toevoeg_antwoord: Response | None = None
+        self.toevoeg_vertraging_s = 0.0
         self._teller = itertools.count(1)
         self._lock = threading.Lock()
 
@@ -122,6 +138,8 @@ class NepDienst:
     # -- transport --------------------------------------------------------------------------------------------
 
     def request(self, method, url, headers, body, timeout_s=30) -> Response:
+        if method == "PUT" and self.toevoeg_vertraging_s:
+            time.sleep(self.toevoeg_vertraging_s)
         if method == "POST" and url == TOKEN and self.bij_code is not None:
             velden = {k: v[0] for k, v in parse_qs(body.decode()).items()}
             if velden.get("grant_type") == "authorization_code":
@@ -154,6 +172,14 @@ class NepDienst:
             return self._registreer(json.loads(body))
         if (method, url) == ("POST", TOKEN):
             return self._token({k: v[0] for k, v in parse_qs(body.decode()).items()})
+        if method == "GET" and url == f"{CATALOGUS}/projects":
+            return self._bearer(headers, "data:read") or _json(200, self.projecten)
+        if method == "GET" and url == f"{CATALOGUS}/entities":
+            return self._bearer(headers, "data:read") or _json(200, self.entiteiten)
+        if method == "GET" and url == f"{CATALOGUS}/delivery":
+            return self._bearer(headers, "data:read") or _json(200, {"state": "delivering", "databaseId": "db1"})
+        if method == "PUT" and (gevonden := TOEVOEG_PAD.fullmatch(url)):
+            return self._voeg_toe(headers, *gevonden.groups())
         if url == SCHRIJF_URL:
             return self._schrijf(headers)
         if url == LEES_URL:
@@ -242,6 +268,45 @@ class NepDienst:
             return fout
         self.schrijfaanroepen += 1
         return _json(201, {"id": "project-1"})
+
+    def _voeg_toe(self, headers, project_id: str, entiteit: str) -> Response:
+        fout = self._bearer(headers, "catalog:write")
+        if fout is not None:
+            return fout
+        if not ENTITEITNAAM.fullmatch(entiteit):
+            return _json(404, {"message": "Not Found", "statusCode": 404})
+        project = next((p for p in self.projecten if p["id"] == project_id), None)
+        if project is None or project.get("level") != "wijzigen":
+            return _json(403, {"message": "Je mag dit project niet wijzigen.", "error": "Forbidden", "statusCode": 403})
+        if self.toevoeg_antwoord is not None:
+            return self.toevoeg_antwoord
+        self.toevoegingen.append((project_id, entiteit))
+        if entiteit not in project["entities"]:
+            project["entities"].append(entiteit)
+        rij = next((e for e in self.entiteiten if e["entity"] == entiteit), None)
+        if rij is None:
+            rij = {"entity": entiteit, "known": True, "refresh": "auto", "aspects": [], "projectIds": []}
+            # Zoals de verrijking van GET /entities het geeft: een tabel die nog op de eerste vulling wacht.
+            self.entiteiten.append(
+                {
+                    **rij,
+                    "title": entiteit.capitalize(),
+                    "table": entiteit,
+                    "state": {
+                        "filled": False,
+                        "updatedAt": None,
+                        "rows": None,
+                        "bytes": None,
+                        "failed": False,
+                        "update": {"kind": "pending"},
+                    },
+                }
+            )
+            rij = self.entiteiten[-1]
+        if project_id not in rij["projectIds"]:
+            rij["projectIds"].append(project_id)
+        # Het antwoord is de kale weergave (`viewOf` in catalogus.ts:29-34), zonder stand.
+        return _json(200, {k: rij[k] for k in ("entity", "known", "refresh", "aspects", "projectIds")})
 
     # -- browser ----------------------------------------------------------------------------------------------
 

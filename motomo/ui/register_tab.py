@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Het tabblad "Register": zoeken in het openbare register van bronnen en entiteiten, met of zonder inloggen."""
+"""Het tabblad "Register": zoeken in het openbare register van bronnen en entiteiten, met of zonder inloggen.
+Ingelogd staat bij een entiteit in het detailgedeelte "Voeg toe aan project…" (toevoeg_paneel.py): de eerste
+schrijfactie van de plugin, via `SchrijfActie` (schrijven.py)."""
 
 from __future__ import annotations
 
@@ -32,14 +34,21 @@ from qgis.PyQt.QtWidgets import (
     QWidget,
 )
 
+from ..api import catalog
+from ..api.catalog import Project, kan_entiteit_zijn
 from ..api.client import ApiClient
 from ..api.errors import ApiError
 from ..api.links import aanklikbare_link
 from ..api.records import Bbox, Record, RecordPage, Verwant, search
+from ..auth.schrijfrecht import NietUitgevoerd, Schrijfrecht
+from ..core import toevoegen
 from ..core.register_details import als_html, regels, tekst_html
 from ..core.verversing import verversing_label
 from .login_panel import open_url_in_browser
-from .taken import TaakBeheer
+from .schrijven import AFGEBROKEN as SCHRIJFACTIE_AFGEBROKEN
+from .schrijven import SchrijfActie, vraag_in_venster
+from .taken import TaakBeheer, afgeschermd
+from .toevoeg_paneel import Terug, ToevoegPaneel
 
 ONVERWACHT = "Het register doorzoeken is mislukt."
 BEZIG = "Bezig met zoeken…"
@@ -53,6 +62,7 @@ VERBERG_DETAILS = "Verberg details"
 VERWANT = "verwant:"  # eigen linkdoel voor een verwant item; tekst uit de dienst wordt nooit zo'n link
 MAX_VERWANT = 100  # zoveel verwante items als link; de rest als aantal
 MAX_TOOLTIP = 2_000
+ENTITEITEN = "entiteiten"  # alleen een entiteit kan in een project
 
 
 def verversing_tekst(iso: str | None) -> str:
@@ -114,6 +124,7 @@ class RecordRow(QWidget):
     opgebouwd."""
 
     uitgeklapt = pyqtSignal(bool)
+    hoogte_gewijzigd = pyqtSignal()  # het detail kreeg andere inhoud (het toevoegpaneel)
 
     def __init__(
         self,
@@ -121,22 +132,30 @@ class RecordRow(QWidget):
         open_url: Callable[[str], None],
         parent: QWidget | None = None,
         toon_verwant: Callable[[Verwant], None] = lambda verwant: None,
+        collection: str | None = None,
+        maak_paneel: Callable[[str, QWidget], ToevoegPaneel] | None = None,
+        kan_schrijven: Callable[[], bool] = lambda: False,
     ):
         super().__init__(parent)
         self.record = record
         self._open_url = open_url
         self._toon_verwant = toon_verwant
         self._regels = regels(record)
+        self._maak_paneel = maak_paneel
+        self._kan_schrijven = kan_schrijven
+        # Alleen een entiteit met een naam die de schrijfroute aanneemt; of ze als tabel te leveren is, zegt de dienst.
+        self.toevoegbaar = maak_paneel is not None and collection == ENTITEITEN and kan_entiteit_zijn(record.id)
         self.detail: QWidget | None = None
         self.detail_labels: list[QLabel] = []
         self.verwant_label: QLabel | None = None
+        self.toevoeg: ToevoegPaneel | None = None
         self.uitklap = QToolButton(self)
         self.uitklap.setAutoRaise(True)
         self.uitklap.setCheckable(True)
         self.uitklap.setArrowType(Qt.ArrowType.RightArrow)
         self.uitklap.setToolTip(TOON_DETAILS)
         self.uitklap.setAccessibleName(TOON_DETAILS)
-        self.uitklap.setHidden(not (self._regels or record.related))
+        self.uitklap.setHidden(not self._heeft_detail())
         self.uitklap.toggled.connect(self._klap)
         self.titel = QLabel(self)
         self.titel.setTextFormat(Qt.TextFormat.PlainText)  # tekst uit de dienst: nooit als HTML
@@ -179,6 +198,30 @@ class RecordRow(QWidget):
 
     def set_in_catalogus(self, ja: bool) -> None:
         self.in_catalogus.setVisible(ja)
+
+    def _heeft_detail(self) -> bool:
+        return bool(self._regels or self.record.related or (self.toevoegbaar and self._kan_schrijven()))
+
+    def sessie_bijgewerkt(self) -> None:
+        """Ingelogd of uit: het toevoegpaneel verschijnt of gaat weg (met wat erin stond), en het pijltje mee."""
+        ingelogd = self._kan_schrijven()
+        if self.toevoeg is not None:
+            if not ingelogd:
+                self.toevoeg.zet_terug()
+            self.toevoeg.setVisible(ingelogd)
+        elif ingelogd and self.toevoegbaar and self.detail is not None:
+            self._voeg_paneel_toe(self.detail)
+        self.uitklap.setHidden(not self._heeft_detail())
+        if self.uitklap.isHidden() and self.uitklap.isChecked():
+            self.uitklap.setChecked(False)
+        self.hoogte_gewijzigd.emit()
+
+    def _voeg_paneel_toe(self, detail: QWidget) -> None:
+        if self._maak_paneel is None:
+            return
+        self.toevoeg = self._maak_paneel(self.record.id, detail)
+        self.toevoeg.gewijzigd.connect(self.hoogte_gewijzigd.emit)
+        detail.layout().addWidget(self.toevoeg)
 
     def _klap(self, open: bool) -> None:
         if open and self.detail is None:
@@ -227,6 +270,8 @@ class RecordRow(QWidget):
             )
             self.verwant_label.linkActivated.connect(self._open_verwant)
             kolom.addWidget(self.verwant_label)
+        if self.toevoegbaar and self._kan_schrijven():
+            self._voeg_paneel_toe(detail)
         return detail
 
     def _open_link(self, url: str) -> None:
@@ -256,9 +301,14 @@ class RegisterTab(QWidget):
         open_url: Callable[[str], None] = open_url_in_browser,
         vertraging_ms: int = 400,
         parent: QWidget | None = None,
+        ingelogd: Callable[[], bool] = lambda: False,
+        schrijfrecht: Schrijfrecht | None = None,
+        na_wijziging: Callable[[], None] = lambda: None,
     ):
         super().__init__(parent)
         self._client = client
+        self._ingelogd = ingelogd
+        self._na_wijziging = na_wijziging
         self._melding = melding
         self._kaartbeeld = kaartbeeld
         self._open_url = open_url
@@ -269,6 +319,12 @@ class RegisterTab(QWidget):
         self._volgende: int | None = None
         self._in_catalogus: frozenset[str] = frozenset()
         self.bezig = False
+        # De ene ingang voor de schrijfactie (toestemming en één herhaling); zonder schrijfrecht geen knop.
+        self._schrijven = (
+            SchrijfActie(self._beheer, schrijfrecht, vraag_in_venster(self)) if schrijfrecht is not None else None
+        )
+        self.schrijf_bezig = False  # hoogstens één toevoeging tegelijk, uit welke regel ook
+        self._ververs_bij_tonen = False  # een toevoeging werd afgebroken: de uitkomst is niet bekend
 
         self.zoek = QLineEdit(self)
         self.zoek.setPlaceholderText("Zoek in het register…")
@@ -358,6 +414,9 @@ class RegisterTab(QWidget):
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
+        if self._ververs_bij_tonen:
+            self._ververs_bij_tonen = False
+            afgeschermd(self._na_wijziging)
         if not self._geladen:
             # De eerste keer dat het tabblad zichtbaar wordt: het hele register, zodat het niet leeg begint.
             self._geladen = True
@@ -371,6 +430,67 @@ class RegisterTab(QWidget):
 
     def _markeer(self, rij: RecordRow) -> None:
         rij.set_in_catalogus(rij.record.id in self._in_catalogus)
+
+    def _rijen(self) -> list[RecordRow]:
+        return [self.lijst.itemWidget(self.lijst.item(i)) for i in range(self.lijst.count())]
+
+    # -- toevoegen aan een project ---------------------------------------------------------------------------
+
+    def kan_schrijven(self) -> bool:
+        return self._schrijven is not None and self._ingelogd()
+
+    def sessie_bijgewerkt(self) -> None:
+        """Aanroepen als de sessie kan zijn gewijzigd: de knop "Voeg toe aan project…" volgt het inloggen."""
+        for rij in self._rijen():
+            if rij is not None:
+                rij.sessie_bijgewerkt()
+
+    def _maak_paneel(self, entiteit: str, ouder: QWidget) -> ToevoegPaneel:
+        return ToevoegPaneel(entiteit, self, ouder)
+
+    def open_url(self, url: str) -> None:
+        self._open_url(url)
+
+    def laad_projecten(self, paneel: ToevoegPaneel, terug: Terug) -> None:
+        """De projecten zoals de dienst ze nu geeft, met het niveau van de gebruiker; nooit een oude lijst."""
+        client = self._client
+        self._beheer.start(
+            "motomo: projecten laden",
+            lambda _taak: catalog.projects(client),
+            lambda fout, projecten: self._naar_paneel(paneel, terug, fout, projecten),
+        )
+
+    def voeg_toe(self, paneel: ToevoegPaneel, project: Project, terug: Terug) -> bool:
+        if self._schrijven is None or self.schrijf_bezig:
+            return False
+        self.schrijf_bezig = True
+        client, entiteit = self._client, paneel.entiteit
+
+        def klaar(fout: BaseException | None, resultaat) -> None:
+            self._toegevoegd(entiteit, fout)
+            self._naar_paneel(paneel, terug, fout, resultaat)
+
+        aanroep = lambda: catalog.add_entity(client, project.id, entiteit)  # noqa: E731 - draait in de taak
+        self._schrijven.start("motomo: entiteit toevoegen", aanroep, klaar)
+        return True
+
+    def _toegevoegd(self, entiteit: str, fout: BaseException | None) -> None:
+        """Op de hoofdthread, ook als de regel intussen weg is (een nieuwe zoekopdracht)."""
+        self.schrijf_bezig = False
+        if fout is None:
+            # Meteen "in je catalogus", zonder te verversen; Mijn projecten haalt de stand van de vulling op.
+            self.markeer_in_catalogus(self._in_catalogus | {entiteit})
+            afgeschermd(self._na_wijziging)
+            return
+        afgebroken = isinstance(fout, NietUitgevoerd) and fout.message == SCHRIJFACTIE_AFGEBROKEN
+        if afgebroken or toevoegen.weigering(fout).onzeker:
+            afgeschermd(self._na_wijziging)  # de uitkomst is niet bekend: laat de dienst zeggen hoe het staat
+
+    @staticmethod
+    def _naar_paneel(paneel: ToevoegPaneel, terug: Terug, fout, resultaat) -> None:
+        if sip.isdeleted(paneel):
+            return  # de regel is weg (nieuwe zoekopdracht of het tabblad sluit)
+        afgeschermd(terug, fout, resultaat)
 
     def _zoeken(self, offset: int, parameters: dict | None = None) -> None:
         self.tijdklok.stop()
@@ -408,6 +528,12 @@ class RegisterTab(QWidget):
         self._beheer.annuleer()
         self._volgnummer += 1
         self.bezig = False
+        if self.schrijf_bezig:
+            self.schrijf_bezig = False
+            self._ververs_bij_tonen = True
+        for rij in self._rijen():
+            if rij is not None and rij.toevoeg is not None:
+                rij.toevoeg.afgebroken()
         if self._weergegeven is None:
             self._geladen = False  # er staat niets in de lijst: bij het volgende tonen opnieuw laden
         self._status_bijwerken()
@@ -435,20 +561,39 @@ class RegisterTab(QWidget):
         if offset == 0:
             self.lijst.clear()
         for record in pagina.items:
-            self._toevoegen(record)
+            self._toevoegen(record, parameters.get("collection"))
         self._weergegeven = parameters
         self._volgende = pagina.next_offset
         self._matched = pagina.matched
         self._status_bijwerken()
 
-    def _toevoegen(self, record: Record) -> None:
-        rij = RecordRow(record, self._open_url, toon_verwant=self.toon_verwant)
+    def _toevoegen(self, record: Record, collection: str | None = None) -> None:
+        rij = RecordRow(
+            record,
+            self._open_url,
+            toon_verwant=self.toon_verwant,
+            collection=collection,
+            maak_paneel=self._maak_paneel if self._schrijven is not None else None,
+            kan_schrijven=self.kan_schrijven,
+        )
         self._markeer(rij)
         item = QListWidgetItem(self.lijst)
         item.setSizeHint(rij.sizeHint())
         item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsSelectable)
         self.lijst.setItemWidget(item, rij)
         rij.uitgeklapt.connect(lambda _: self._pas_hoogte_aan(item, rij))
+        rij.hoogte_gewijzigd.connect(lambda: self._hoogte_na_wijziging(item, rij))
+
+    def _hoogte_na_wijziging(self, item: QListWidgetItem, rij: RecordRow) -> None:
+        """Als `_pas_hoogte_aan`, voor een terugroep die kan komen als de lijst al leeg is gemaakt (een nieuwe
+        zoekopdracht) maar de regel nog niet weg is. Een fout mag het slot niet uit: in PyQt6 breekt dat het
+        proces af."""
+        try:
+            if sip.isdeleted(rij) or self.lijst.row(item) < 0:
+                return
+            self._pas_hoogte_aan(item, rij)
+        except RuntimeError:
+            return  # het item is intussen opgeruimd
 
     def _status_bijwerken(self) -> None:
         if self._weergegeven is None:

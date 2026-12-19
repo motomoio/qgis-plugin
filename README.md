@@ -1,6 +1,6 @@
 # motomo voor QGIS
 
-QGIS-plugin voor het Register van motomo: bladeren door het Register, inloggen met je motomo-account, je projecten als lagen in QGIS zetten en een AHN-uitsnede ophalen.
+QGIS-plugin voor het Register van motomo: bladeren door het Register, inloggen met je motomo-account, een entiteit uit het Register aan een van je projecten toevoegen, je projecten als lagen in QGIS zetten en een AHN-uitsnede ophalen.
 
 Experimenteel. Gemeten op macOS met QGIS 3.44 en 4.4; Windows is nog niet gemeten. Licentie: GPL-2.0-or-later. Wat de plugin doet en welke meldingen je kunt zien staat in de [handleiding](https://github.com/motomoio/core/blob/main/docs/guides/qgis-plugin.md) bij motomo.
 

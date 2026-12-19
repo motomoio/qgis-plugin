@@ -2,6 +2,7 @@
 from qgis.gui import QgsDockWidget
 from qgis.PyQt.QtWidgets import QTabWidget, QVBoxLayout, QWidget
 
+from ..auth.schrijfrecht import Schrijfrecht
 from .login_panel import LoginPanel
 from .projects_tab import ProjectsTab
 from .register_tab import RegisterTab
@@ -22,13 +23,23 @@ class MotomoDock(QgsDockWidget):
         super().__init__("motomo", parent)
         self.setObjectName("MotomoDock")
         self.tabs = QTabWidget(self)
-        self.register = RegisterTab(client, melding, kaartbeeld, parent=self)
+        ingelogd = lambda: session.session() is not None  # noqa: E731
+        self.register = RegisterTab(
+            client,
+            melding,
+            kaartbeeld,
+            parent=self,
+            ingelogd=ingelogd,
+            schrijfrecht=Schrijfrecht(session),
+            # Na een toevoeging (of als de uitkomst niet bekend is): Mijn projecten haalt de stand opnieuw op.
+            na_wijziging=lambda: self.projecten.vernieuwen(),
+        )
         self.tabs.addTab(self.register, "Register")
         self.login = LoginPanel(session, self)
         self.projecten = ProjectsTab(
             client,
             melding,
-            ingelogd=lambda: session.session() is not None,
+            ingelogd=ingelogd,
             inloggen=self.login.inloggen.click,
             in_catalogus=self.register.markeer_in_catalogus,
             toon_op_kaart=toon_op_kaart,
@@ -40,6 +51,8 @@ class MotomoDock(QgsDockWidget):
         self.tabs.addTab(self.projecten, "Mijn projecten")
         self.login.sessie_gewijzigd.connect(self.projecten.sessie_bijgewerkt)
         self.login.sessie_verlopen.connect(lambda _: self.projecten.sessie_bijgewerkt())
+        self.login.sessie_gewijzigd.connect(self.register.sessie_bijgewerkt)
+        self.login.sessie_verlopen.connect(lambda _: self.register.sessie_bijgewerkt())
         self.projecten.sessie_bijgewerkt()
         inhoud = QWidget(self)
         kolom = QVBoxLayout(inhoud)
