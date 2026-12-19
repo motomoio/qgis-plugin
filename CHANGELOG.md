@@ -4,14 +4,17 @@ Het formaat volgt [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/); vers
 
 ## 0.1.4
 
-- "Zet op in QGIS" en "Toevoegen" zetten geen laag meer in je project die QGIS niet kan laden. De melding zegt wat er is
-  overgeslagen en waarom, bijvoorbeeld "2 lagen toegevoegd; 1 overgeslagen omdat de data nog niet in je database staat:
-  Drones". Een overgeslagen laag wordt de volgende keer gewoon opnieuw geprobeerd, ook met "Toevoegen".
+- "Zet op in QGIS" en "Toevoegen" zetten geen nieuwe laag meer in je project die QGIS niet kan laden. De melding zegt wat
+  er is overgeslagen en waarom, bijvoorbeeld "2 lagen toegevoegd; 1 overgeslagen omdat de data nog niet in je database
+  staat: Drones". Een overgeslagen laag wordt de volgende keer gewoon opnieuw geprobeerd, ook met "Toevoegen".
 - Is de database niet bereikbaar (of weigert hij de login), dan zet de plugin niets op en zegt dat. Dat wordt eerst op
-  de achtergrond nagegaan: QGIS bevriest niet meer een halve minuut per laag.
-- Staat er uit een eerdere versie al een ongeldige laag van motomo in je project, dan telt die niet meer als "staat al in
-  het project": "Zet op in QGIS" en "Toevoegen" vervangen hem door een werkende laag zodra die laadt. Een laag die wel
-  werkt blijft altijd zoals hij is.
+  de achtergrond nagegaan: QGIS bevriest niet meer een halve minuut per laag. Lagen die niet op die database staan
+  (een GeoPackage, een WMS, een subquery, een andere database) worden zoals voorheen geladen.
+- Een laag van motomo die al in je project staat maar niet laadt (bijvoorbeeld omdat je het project zonder netwerk
+  opende, of omdat hij uit 0.1.3 komt) wordt nooit vervangen of weggehaald. "Zet op in QGIS" en "Herstellen" (op de
+  plek van "Toevoegen") verbinden hem opnieuw; stijl, labels, filter, groep en plek blijven zoals ze waren. Laadt hij
+  dan nog niet, dan blijft hij staan en zegt de melding dat. Mijn projecten toont zulke lagen als "niet geladen", niet
+  als nieuw.
 
 ## 0.1.3
 
