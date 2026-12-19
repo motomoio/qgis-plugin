@@ -185,6 +185,9 @@ class OAuthSession:
                 self._vergeet_alles()
             self._changed()
             raise ApiError(fout.status, fout.code, SESSIE_VERLOPEN) from None
+        # Kenmerk van deze aanmelding, geen geheim: zo ziet een toestemming in een ander QGIS-proces op dezelfde
+        # opslag dat hier intussen opnieuw is ingelogd, ook met dezelfde client_id.
+        nieuw["aanmelding"] = secrets.token_urlsafe(16)
         sessie = _session_from(antwoord)
         with self._lock:
             self._store.save(nieuw)
@@ -283,6 +286,7 @@ class OAuthSession:
                     self._vergeet_alles()
                 else:
                     self._session = None
+                    self._sessie_stand += 1
                     self._forget_refresh_token()
                 if self.on_logged_out is not None:
                     self.on_logged_out(SESSIE_VERLOPEN)
@@ -413,9 +417,15 @@ class OAuthSession:
                 and self._sessie_stand == stand
                 and self._session is not None
                 and actueel.get("client_id") == data.get("client_id")
-                and bool(actueel.get("refresh_token"))
+                # een ander QGIS-proces op dezelfde opslag logde intussen opnieuw in (ontbreekt aan beide kanten in
+                # een opslag van vóór deze versie: dan gelijk)
+                and actueel.get("aanmelding") == data.get("aanmelding")
+                # zonder offline_access is er nooit een refresh token; dat is geen wijziging
+                and bool(actueel.get("refresh_token")) == bool(data.get("refresh_token"))
             )
             if ongewijzigd:
+                if "aanmelding" in data:
+                    nieuw["aanmelding"] = data["aanmelding"]
                 self._store.save(nieuw)  # eerst bewaren: lukt dat niet, dan blijft de oude sessie staan
                 self._session = sessie
                 self._sessie_stand += 1

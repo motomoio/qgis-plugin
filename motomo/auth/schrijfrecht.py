@@ -53,6 +53,7 @@ REGISTRATIE_GEWEIGERD = "motomo staat de plugin niet toe om te vragen of hij je 
 GEWEIGERD = "motomo weigerde het verzoek (status {status})."
 MISLUKT = "Toestemming vragen is mislukt: {reden} Er is niets gewijzigd."
 ONBEKEND = "Toestemming vragen is mislukt. Er is niets gewijzigd."
+AFGEBROKEN = "De schrijfactie is afgebroken. Er is niets gewijzigd."
 
 
 class ToestemmingNodig(Exception):
@@ -157,6 +158,8 @@ class Schrijfrecht:
             raise NietUitgevoerd(MISLUKT.format(reden=_zin(str(fout)))) from None
         except Exception:
             raise NietUitgevoerd(ONBEKEND) from None
+        if cancelled():
+            raise NietUitgevoerd(AFGEBROKEN)  # de toestemming is er, maar de gebruiker wilde de actie niet meer
         if self.scope not in sessie.scopes:
             raise NietUitgevoerd(NIET_TOEGEKEND)
         return self.na_toestemming(aanroep)

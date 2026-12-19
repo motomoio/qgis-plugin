@@ -92,6 +92,7 @@ class NepDienst:
         # Haken voor tests die iets laten gebeuren terwijl de gebruiker in de browser is of de code wordt ingewisseld.
         self.tijdens_browser = None
         self.bij_code = None
+        self.zonder_refresh = False  # het tokenantwoord heeft geen refresh_token (geen offline_access)
         self._teller = itertools.count(1)
         self._lock = threading.Lock()
 
@@ -213,16 +214,17 @@ class NepDienst:
         self.access_tokens[access] = set(scopes)
         rt = f"rt-{n}"
         self.refresh_tokens[rt] = {"client_id": client_id, "scopes": list(scopes), "org": org, "user": user}
-        return _json(
-            200,
-            {
-                "access_token": access,
-                "token_type": "Bearer",
-                "expires_in": 3600,
-                "refresh_token": rt,
-                "scope": " ".join(scopes),
-            },
-        )
+        antwoord = {
+            "access_token": access,
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "refresh_token": rt,
+            "scope": " ".join(scopes),
+        }
+        if self.zonder_refresh:
+            del antwoord["refresh_token"]
+            del self.refresh_tokens[rt]
+        return _json(200, antwoord)
 
     def _bearer(self, headers, scope) -> Response | None:
         token = headers.get("Authorization", "").removeprefix("Bearer ")

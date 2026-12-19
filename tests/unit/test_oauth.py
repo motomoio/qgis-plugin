@@ -131,6 +131,8 @@ def test_eerste_login_doet_discovery_dcr_en_tokenuitwisseling():
     assert velden["resource"] == "https://api.motomo.nl/"
     assert len(velden["code_verifier"]) >= 43
 
+    aanmelding = store.data.pop("aanmelding")
+    assert isinstance(aanmelding, str) and len(aanmelding) >= 16  # elk inloggen een nieuw kenmerk
     assert store.data == {"client_id": "cid-1", "port": poort, "refresh_token": "refresh-1"}
     assert sessie.user_name == "Mila"
     assert sessie.org_name == "Gemeente Utrecht"
@@ -147,6 +149,8 @@ def test_tweede_login_hergebruikt_registratie_en_poort():
     OAuthSession(tweede, store, Browser()).login()
     assert [c.method for c in tweede.calls] == ["GET", "GET", "POST"]
     assert all("register" not in c.url for c in tweede.calls)
+    aanmelding = store.data.pop("aanmelding")
+    assert isinstance(aanmelding, str) and len(aanmelding) >= 16  # elk inloggen een nieuw kenmerk
     assert store.data == {"client_id": "cid-1", "port": poort, "refresh_token": "refresh-2"}
 
 

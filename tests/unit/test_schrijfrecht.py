@@ -637,3 +637,73 @@ def test_tokenfout_tijdens_de_toestemming_geeft_een_nederlandse_zin():
         volledig(recht, schrijf(client))
     assert "invalid" not in str(fout.value)
     assert "niets gewijzigd" in str(fout.value)
+
+
+# -- herstelronde 2 -------------------------------------------------------------------------------------------
+
+
+def test_ander_qgis_proces_logt_in_als_een_ander_en_de_toestemming_overschrijft_dat_niet():
+    dienst, store, sessie, client, recht = nieuwe_installatie()
+    assert store.data.get("aanmelding")  # gezet door het inloggen
+    proces2 = OAuthSession(dienst, store, dienst)  # een tweede QGIS met hetzelfde profiel
+    ander = []
+
+    def wissel():
+        proces2.logout()
+        dienst.gebruiker = "user-2"
+        ander.append(proces2.login())  # hergebruikt dezelfde client_id en poort
+        dienst.gebruiker = "user-1"
+
+    dienst.bij_code = wissel
+    with pytest.raises(NietUitgevoerd):
+        volledig(recht, schrijf(client))
+    assert ander and ander[0].user_id == "user-2"
+    na = OAuthSession(dienst, store, dienst)
+    na.refresh()
+    assert na.session().user_id == "user-2"  # de wissel van proces 2 bleef staan
+    assert SCHRIJF not in store.data.get("scopes", [])
+    assert dienst.schrijfaanroepen == 0
+
+
+def test_verversen_behoudt_de_aanmelding():
+    dienst, store, sessie, client, recht = nieuwe_installatie()
+    aanmelding = store.data["aanmelding"]
+    sessie._session = None
+    assert sessie.refresh() is True
+    assert store.data["aanmelding"] == aanmelding
+    volledig(recht, schrijf(client))
+    assert store.data["aanmelding"] == aanmelding
+
+
+def test_opslag_van_voor_deze_versie_zonder_aanmelding_telt_als_gelijk():
+    dienst, store, sessie, client, recht = opzet()
+    assert "aanmelding" not in store.data
+    assert volledig(recht, schrijf(client)) == {"id": "project-1"}
+
+
+def test_sessie_zonder_refresh_token_krijgt_toch_toestemming():
+    dienst = NepDienst()
+    dienst.zonder_refresh = True  # geen offline_access: de sessie leeft alleen in het geheugen
+    dienst, store, sessie, client, recht = nieuwe_installatie(dienst)
+    assert "refresh_token" not in store.data
+    assert volledig(recht, schrijf(client)) == {"id": "project-1"}
+    assert sessie.heeft_scope(SCHRIJF) is True
+
+
+def test_geannuleerd_na_de_toestemming_schrijft_niet():
+    dienst, store, sessie, client, recht = opzet()
+    afgebroken = []
+    dienst.bij_code = lambda: afgebroken.append(True)  # de gebruiker annuleert terwijl de code wordt ingewisseld
+    with pytest.raises(NietUitgevoerd) as fout:
+        volledig(recht, schrijf(client), cancelled=lambda: bool(afgebroken))
+    assert "afgebroken" in str(fout.value)
+    assert dienst.schrijfaanroepen == 0
+
+
+def test_invalid_grant_bij_verversen_telt_als_andere_sessie():
+    # Gedrag is al gedekt doordat de sessie dan weg is; dit bewaakt de teller zelf (_sessie_stand).
+    dienst, store, sessie, client, recht = opzet()
+    stand = sessie._sessie_stand
+    dienst.refresh_tokens.clear()  # het refresh token is bij de dienst verlopen
+    assert sessie.refresh() is False
+    assert sessie._sessie_stand > stand
