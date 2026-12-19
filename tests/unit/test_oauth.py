@@ -105,7 +105,9 @@ def test_eerste_login_doet_discovery_dcr_en_tokenuitwisseling():
         "token_endpoint_auth_method": "none",
         "grant_types": ["authorization_code", "refresh_token"],
         "response_types": ["code"],
-        "scope": config.SCOPES,
+        # De registratie mag ook schrijven, zodat een latere toestemming niet opnieuw hoeft te registreren; het
+        # inloggen zelf vraagt alleen de leesscopes.
+        "scope": "catalog:read data:read databases:credentials offline_access catalog:write",
     }
 
     [url] = browser.urls
@@ -129,6 +131,8 @@ def test_eerste_login_doet_discovery_dcr_en_tokenuitwisseling():
     assert velden["resource"] == "https://api.motomo.nl/"
     assert len(velden["code_verifier"]) >= 43
 
+    aanmelding = store.data.pop("aanmelding")
+    assert isinstance(aanmelding, str) and len(aanmelding) >= 16  # elk inloggen een nieuw kenmerk
     assert store.data == {"client_id": "cid-1", "port": poort, "refresh_token": "refresh-1"}
     assert sessie.user_name == "Mila"
     assert sessie.org_name == "Gemeente Utrecht"
@@ -145,6 +149,8 @@ def test_tweede_login_hergebruikt_registratie_en_poort():
     OAuthSession(tweede, store, Browser()).login()
     assert [c.method for c in tweede.calls] == ["GET", "GET", "POST"]
     assert all("register" not in c.url for c in tweede.calls)
+    aanmelding = store.data.pop("aanmelding")
+    assert isinstance(aanmelding, str) and len(aanmelding) >= 16  # elk inloggen een nieuw kenmerk
     assert store.data == {"client_id": "cid-1", "port": poort, "refresh_token": "refresh-2"}
 
 
@@ -353,3 +359,26 @@ def test_on_session_changed_niet_bij_een_netwerkfout():
     sessie.on_session_changed = lambda: meldingen.append(1)
     assert sessie.refresh() is False
     assert meldingen == []
+
+
+def test_dienst_zonder_schrijfscope_bij_registratie_valt_bij_inloggen_terug_op_alleen_lezen():
+    weigering = json_response(
+        400, {"error": "invalid_scope", "error_description": "cannot request scope catalog:write"}
+    )
+    transport = FakeTransport(*discovery(), weigering, json_response(201, {"client_id": "cid-1"}), token_antwoord())
+    store = MemoryStore()
+    OAuthSession(transport, store, Browser()).login()
+    eerste, tweede = (json.loads(c.body)["scope"] for c in transport.calls[2:4])
+    assert "catalog:write" in eerste.split()
+    assert tweede == config.SCOPES
+    assert store.data["client_id"] == "cid-1"
+
+
+def test_login_bewaart_de_toegekende_scopes_en_die_van_de_registratie():
+    dcr = json_response(201, {"client_id": "cid-1", "scope": "catalog:read catalog:write data:read"})
+    transport = FakeTransport(*discovery(), dcr, token_antwoord(scope="catalog:read data:read"))
+    store = MemoryStore()
+    sessie = OAuthSession(transport, store, Browser()).login()
+    assert store.data["scopes"] == ["catalog:read", "data:read"]
+    assert store.data["client_scopes"] == ["catalog:read", "catalog:write", "data:read"]
+    assert sessie.scopes == frozenset({"catalog:read", "data:read"})

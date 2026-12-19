@@ -21,10 +21,16 @@ class TaakBeheer:
         self._blijvend: set[QgsTask] = set()
         self._generatie = 0
         self._gesloten = False
+        self._bij_annuleren: list[Callable[[], None]] = []
 
     @property
     def gesloten(self) -> bool:
         return self._gesloten
+
+    @property
+    def generatie(self) -> int:
+        """Telt `annuleer()`; wie zelf een terugroep bewaart (een open venster), vergelijkt hiermee."""
+        return self._generatie
 
     def start(
         self, naam: str, werk: Callable[[QgsTask], Any], klaar: Callable[[BaseException | None, Any], None]
@@ -71,14 +77,30 @@ class TaakBeheer:
         QgsApplication.taskManager().addTask(taak)
         return taak
 
+    def bij_annuleren(self, terug: Callable[[], None]) -> None:
+        """`terug()` loopt bij elke `annuleer()` en `sluit()`, bijvoorbeeld om een open venster te sluiten."""
+        self._bij_annuleren.append(terug)
+
     def annuleer(self) -> None:
         self._generatie += 1
         for taak in list(self.taken):
             if taak not in self._blijvend:
                 taak.cancel()
+        for terug in list(self._bij_annuleren):
+            afgeschermd(terug)
 
     def sluit(self) -> None:
         self._gesloten = True
         self.annuleer()
         for taak in list(self._blijvend):
             taak.cancel()
+
+
+def afgeschermd(terug: Callable[..., Any], *args: Any) -> None:
+    """Roept `terug` aan; een fout erin stopt de rest niet. Gelogd als typenaam: de tekst kan een token bevatten."""
+    try:
+        terug(*args)
+    except Exception as fout:
+        from qgis.core import Qgis, QgsMessageLog
+
+        QgsMessageLog.logMessage(f"terugroep mislukt: {type(fout).__name__}", "motomo", Qgis.MessageLevel.Warning)
