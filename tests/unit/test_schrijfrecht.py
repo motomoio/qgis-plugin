@@ -261,6 +261,8 @@ def test_andere_organisatie_gekozen_schrijft_niet_en_houdt_de_oude_sessie():
     assert dienst.schrijfaanroepen == 0
     assert store.data == voor
     assert sessie.session().org_id == org_voor
+    assert len(dienst.ingetrokken) == 1  # het verworpen nieuwe token
+    assert dienst.ingetrokken[0][1] != voor["refresh_token"]
 
 
 def test_403_insufficient_scope_ondanks_bewaarde_scope_geeft_een_vraag_en_geen_lus():
@@ -417,5 +419,221 @@ def test_dienst_die_de_schrijfscope_bij_registratie_weigert_geeft_niet_uitgevoer
     with pytest.raises(NietUitgevoerd) as fout:
         volledig(recht, schrijf(client))
     assert "mislukt" in str(fout.value)
+    assert "cannot" not in str(fout.value) and "scope" not in str(fout.value)  # geen ruwe servertekst
     assert store.data == voor
     assert dienst.browser_urls == []
+
+
+# -- herstelronde 1 -------------------------------------------------------------------------------------------
+
+
+def nieuwe_installatie(dienst=None):
+    dienst = dienst or NepDienst()
+    store = MemoryStore()
+    sessie = OAuthSession(dienst, store, dienst)
+    sessie.login()
+    return dienst, store, sessie, ApiClient(dienst, sessie), Schrijfrecht(sessie)
+
+
+def test_uitloggen_tijdens_de_toestemming_breekt_hem_af_en_logt_niet_weer_in():
+    dienst, store, sessie, client, recht = opzet()
+    sessie.refresh()
+    dienst.keuze = "niets"  # de gebruiker staat nog bij het toestemmingsscherm
+    threading.Timer(0.3, sessie.logout).start()
+    gestart = time.monotonic()
+    with pytest.raises(NietUitgevoerd) as fout:
+        volledig(recht, schrijf(client))
+    assert time.monotonic() - gestart < 5  # de poort ging dicht: niet tot de time-out van vijf minuten
+    assert "uit" in str(fout.value) and "niets gewijzigd" in str(fout.value)
+    assert sessie.session() is None
+    assert "refresh_token" not in (store.data or {})
+    assert sessie.heeft_scope(SCHRIJF) is False
+    assert dienst.schrijfaanroepen == 0
+
+
+def test_uitloggen_terwijl_de_browser_al_toestemming_gaf_logt_niet_weer_in():
+    dienst, store, sessie, client, recht = opzet()
+    sessie.refresh()
+    dienst.bij_code = sessie.logout  # uitloggen vlak voordat de code wordt ingewisseld
+    with pytest.raises(NietUitgevoerd):
+        volledig(recht, schrijf(client))
+    assert sessie.session() is None
+    assert "refresh_token" not in (store.data or {})
+    assert dienst.schrijfaanroepen == 0
+    assert len(dienst.ingetrokken) == 1  # het zojuist gekregen token
+
+
+def test_inloggen_tijdens_de_toestemming_wint_en_de_toestemming_schrijft_niet():
+    dienst, store, sessie, client, recht = opzet()
+    sessie.refresh()
+    ingelogd = []
+    dienst.tijdens_browser = lambda url: ingelogd.append(sessie.login())  # "Wisselen": opnieuw inloggen
+    with pytest.raises(NietUitgevoerd):
+        volledig(recht, schrijf(client))
+    einde = time.monotonic() + 10
+    while not ingelogd and time.monotonic() < einde:
+        time.sleep(0.05)
+    assert ingelogd and sessie.session() is ingelogd[0]
+    assert sessie.heeft_scope(SCHRIJF) is False
+    assert dienst.schrijfaanroepen == 0
+    assert client.get_json(LEES_URL) == []
+
+
+def test_een_andere_opslag_bij_het_inwisselen_wordt_niet_overschreven():
+    dienst, store, sessie, client, recht = opzet()
+    sessie.refresh()
+    anders = {"client_id": "cid-ander", "port": 1, "refresh_token": "rt-ander"}
+    dienst.bij_code = lambda: store.save(anders)  # een andere login bewaarde intussen
+    with pytest.raises(NietUitgevoerd):
+        volledig(recht, schrijf(client))
+    assert store.data == anders
+    assert dienst.schrijfaanroepen == 0
+    assert len(dienst.ingetrokken) == 1
+
+
+def test_andere_gebruiker_in_dezelfde_organisatie_schrijft_niet_en_houdt_de_sessie():
+    dienst, store, sessie, client, recht = opzet()
+    sessie.refresh()
+    voor = dict(store.data)
+    assert sessie.session().user_id == "user-1"
+    dienst.gebruiker = "user-2"  # in de browser is iemand anders ingelogd
+    with pytest.raises(NietUitgevoerd) as fout:
+        volledig(recht, schrijf(client))
+    assert "iemand anders" in str(fout.value)
+    assert store.data == voor
+    assert sessie.session().user_id == "user-1"
+    assert dienst.schrijfaanroepen == 0
+    assert len(dienst.ingetrokken) == 1
+
+
+@pytest.mark.parametrize("claim", ["sub", "org"])
+def test_huidige_sessie_zonder_gebruiker_of_organisatie_vraagt_geen_toestemming(claim):
+    dienst, store, sessie, client, recht = opzet()
+    dienst.weglaten = {claim}
+    sessie.refresh()
+    with pytest.raises(NietUitgevoerd) as fout:
+        volledig(recht, schrijf(client))
+    assert "opnieuw in" in str(fout.value)
+    assert dienst.browser_urls == []
+    assert client.get_json(LEES_URL) == []
+
+
+@pytest.mark.parametrize("claim", ["sub", "org"])
+def test_nieuw_token_zonder_gebruiker_of_organisatie_wordt_niet_gebruikt(claim):
+    dienst, store, sessie, client, recht = opzet()
+    sessie.refresh()
+    voor = dict(store.data)
+    dienst.tijdens_browser = lambda url: dienst.weglaten.add(claim)
+    with pytest.raises(NietUitgevoerd):
+        volledig(recht, schrijf(client))
+    assert store.data == voor
+    assert dienst.schrijfaanroepen == 0
+    assert len(dienst.ingetrokken) == 1
+
+
+def test_na_een_wissel_wordt_het_oude_refresh_token_ingetrokken():
+    dienst, store, sessie, client, recht = opzet()
+    sessie.refresh()
+    oud = (store.data["client_id"], store.data["refresh_token"])
+    assert volledig(recht, schrijf(client)) == {"id": "project-1"}
+    assert dienst.ingetrokken == [oud]
+    assert store.data["client_id"] != oud[0]
+
+
+def test_bij_dezelfde_registratie_blijft_het_oude_refresh_token_staan():
+    # Intrekken van een token dat de dienst al als ingetrokken ziet, wist bij better-auth alle tokens van die
+    # gebruiker bij die client (invalidateRefreshFamily); met dezelfde client dus ook de nieuwe sessie.
+    dienst, store, sessie, client, recht = nieuwe_installatie()
+    assert volledig(recht, schrijf(client)) == {"id": "project-1"}
+    assert dienst.ingetrokken == []
+
+
+@pytest.mark.parametrize("faalt", ["500", "verbinding"])
+def test_mislukt_intrekken_breekt_niets(faalt):
+    dienst, store, sessie, client, recht = opzet()
+    dienst.intrekken_faalt = faalt
+    assert volledig(recht, schrijf(client)) == {"id": "project-1"}
+    assert sessie.heeft_scope(SCHRIJF) is True
+
+
+def test_zonder_revocation_endpoint_wordt_niets_ingetrokken():
+    dienst = NepDienst()
+    dienst.revocation_endpoint = None
+    dienst, store, sessie, client, recht = opzet(dienst)
+    assert volledig(recht, schrijf(client)) == {"id": "project-1"}
+    assert not [u for _, u in dienst.aanroepen if "revoke" in u]
+
+
+def test_revocation_endpoint_op_een_andere_host_wordt_niet_gebruikt():
+    dienst = NepDienst()
+    dienst.revocation_endpoint = "https://elders.example/revoke"
+    dienst, store, sessie, client, recht = opzet(dienst)
+    assert volledig(recht, schrijf(client)) == {"id": "project-1"}
+    assert not [u for _, u in dienst.aanroepen if "elders" in u]
+
+
+def test_een_foutcallback_zonder_state_verandert_niets():
+    import urllib.request
+    from urllib.parse import parse_qs, urlsplit
+
+    dienst, store, sessie, client, recht = nieuwe_installatie()
+
+    def aanval(url):
+        terug = parse_qs(urlsplit(url).query)["redirect_uri"][0]
+        for staart in ("?error=invalid_scope", "?error=invalid_scope&state=verkeerd"):
+            try:
+                urllib.request.urlopen(terug + staart, timeout=5).read()  # noqa: S310 - 127.0.0.1
+            except OSError:
+                pass
+
+    dienst.tijdens_browser = aanval
+    assert volledig(recht, schrijf(client)) == {"id": "project-1"}
+    assert SCHRIJF in store.data["client_scopes"]
+
+
+def test_uitloggen_vergeet_ook_de_scopes():
+    dienst, store, sessie, client, recht = nieuwe_installatie()
+    volledig(recht, schrijf(client))
+    sessie.logout()
+    assert sessie.heeft_scope(SCHRIJF) is False
+    assert "scopes" not in store.data
+
+
+def test_403_voor_een_andere_scope_vraagt_geen_toestemming():
+    from nepdienst import ANDERE_SCOPE_URL
+
+    dienst, store, sessie, client, recht = nieuwe_installatie()
+    volledig(recht, schrijf(client))
+    urls = len(dienst.browser_urls)
+    with pytest.raises(NietUitgevoerd) as fout:
+        volledig(recht, lambda: client.get_json(ANDERE_SCOPE_URL))
+    assert "niets gewijzigd" in str(fout.value)
+    assert len(dienst.browser_urls) == urls
+
+
+def test_mist_scope_leest_welke_scope_ontbreekt():
+    from motomo.auth.schrijfrecht import ontbrekende_scopes
+
+    assert ontbrekende_scopes(ApiError(403, None, "insufficient_scope: catalog:write")) == {"catalog:write"}
+    assert ontbrekende_scopes(ApiError(403, None, "insufficient_scope: catalog:write data:read")) == {
+        "catalog:write",
+        "data:read",
+    }
+    assert ontbrekende_scopes(ApiError(403, "insufficient_scope", "x", details={"scope": "databases:write"})) == {
+        "databases:write"
+    }
+    assert ontbrekende_scopes(ApiError(403, "insufficient_scope", "Forbidden")) is None  # onbekend
+
+
+def test_tokenfout_tijdens_de_toestemming_geeft_een_nederlandse_zin():
+    dienst, store, sessie, client, recht = opzet()
+    sessie.refresh()
+
+    def kapot():
+        dienst.codes.clear()  # de code is ongeldig geworden: invalid_grant
+
+    dienst.bij_code = kapot
+    with pytest.raises(NietUitgevoerd) as fout:
+        volledig(recht, schrijf(client))
+    assert "invalid" not in str(fout.value)
+    assert "niets gewijzigd" in str(fout.value)

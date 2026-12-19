@@ -104,6 +104,7 @@ def test_www_authenticate_insufficient_scope_geeft_de_code():
     )
     fout = error_from(antwoord)
     assert (fout.status, fout.code) == (403, "insufficient_scope")
+    assert fout.details["scope"] == "catalog:write"
 
 
 def test_www_authenticate_zonder_insufficient_scope_verandert_niets():

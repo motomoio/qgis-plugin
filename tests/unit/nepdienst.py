@@ -38,9 +38,11 @@ META_URL = f"{API}/.well-known/oauth-authorization-server/api/auth"
 AUTHORIZE = f"{AS}/oauth2/authorize"
 TOKEN = f"{AS}/oauth2/token"
 REGISTER = f"{AS}/oauth2/register"
+REVOKE = f"{AS}/oauth2/revoke"
 SCHRIJF_URL = f"{API}/org-catalog/projects"
 LEES_URL = f"{API}/org-catalog/projects?lezen"
 ZONDER_SCOPES_URL = f"{API}/geen-scopes"
+ANDERE_SCOPE_URL = f"{API}/external-databases"
 
 DCR_SCOPES = {"catalog:read", "catalog:write", "data:read", "databases:credentials", "offline_access"}
 LEESSCOPES = "catalog:read data:read databases:credentials offline_access"
@@ -80,6 +82,16 @@ class NepDienst:
         self.keuze: str | list[str] = "toestaan"
         self.browser_vertraging_s = 0.0
         self.weiger_schrijven = False  # de route weigert ook een token mét catalog:write (de rechten veranderden)
+        self.gebruiker = "user-1"  # wie er in de browser is ingelogd (claim `sub`, better-auth: user.id)
+        self.weglaten: set[str] = set()  # claims die nieuwe access tokens missen
+        # Intrekken (better-auth /oauth2/revoke): een publieke client stuurt alleen client_id mee.
+        self.revocation_endpoint: str | None = REVOKE
+        self.intrekken_faalt: str | None = None  # "500" of "verbinding"
+        self.ingetrokken: list[tuple[str, str]] = []  # (client_id, refresh token)
+        self.aanroepen: list[tuple[str, str]] = []
+        # Haken voor tests die iets laten gebeuren terwijl de gebruiker in de browser is of de code wordt ingewisseld.
+        self.tijdens_browser = None
+        self.bij_code = None
         self._teller = itertools.count(1)
         self._lock = threading.Lock()
 
@@ -98,28 +110,45 @@ class NepDienst:
 
     def geef_refresh_token(self, client_id: str, scopes: str = LEESSCOPES) -> str:
         rt = f"rt-{next(self._teller)}"
-        self.refresh_tokens[rt] = {"client_id": client_id, "scopes": scopes.split(), "org": self.org}
+        self.refresh_tokens[rt] = {
+            "client_id": client_id,
+            "scopes": scopes.split(),
+            "org": self.org,
+            "user": self.gebruiker,
+        }
         return rt
 
     # -- transport --------------------------------------------------------------------------------------------
 
     def request(self, method, url, headers, body, timeout_s=30) -> Response:
+        if method == "POST" and url == TOKEN and self.bij_code is not None:
+            velden = {k: v[0] for k, v in parse_qs(body.decode()).items()}
+            if velden.get("grant_type") == "authorization_code":
+                haak, self.bij_code = self.bij_code, None
+                haak()
         with self._lock:
+            self.aanroepen.append((method, url))
+            if url == REVOKE and self.intrekken_faalt == "verbinding":
+                from motomo.api.errors import ApiError
+
+                raise ApiError(0, None, "Geen verbinding met motomo.")
             return self._request(method, url, headers, body)
 
     def _request(self, method, url, headers, body) -> Response:
         if (method, url) == ("GET", PRM_URL):
             return _json(200, {"resource": "https://api.motomo.nl/", "authorization_servers": [AS]})
         if (method, url) == ("GET", META_URL):
-            return _json(
-                200,
-                {
-                    "issuer": AS,
-                    "authorization_endpoint": AUTHORIZE,
-                    "token_endpoint": TOKEN,
-                    "registration_endpoint": REGISTER,
-                },
-            )
+            meta = {
+                "issuer": AS,
+                "authorization_endpoint": AUTHORIZE,
+                "token_endpoint": TOKEN,
+                "registration_endpoint": REGISTER,
+            }
+            if self.revocation_endpoint is not None:
+                meta["revocation_endpoint"] = self.revocation_endpoint
+            return _json(200, meta)
+        if (method, url) == ("POST", REVOKE):
+            return self._trek_in({k: v[0] for k, v in parse_qs(body.decode()).items()})
         if (method, url) == ("POST", REGISTER):
             return self._registreer(json.loads(body))
         if (method, url) == ("POST", TOKEN):
@@ -128,6 +157,8 @@ class NepDienst:
             return self._schrijf(headers)
         if url == LEES_URL:
             return self._bearer(headers, "catalog:read") or _json(200, [])
+        if url == ANDERE_SCOPE_URL:
+            return self._bearer(headers, "databases:write") or _json(200, [])
         if url == ZONDER_SCOPES_URL:
             # Een route zonder @Scopes: elke bearer wordt geweigerd, met of zonder catalog:write.
             return _json(
@@ -146,6 +177,17 @@ class NepDienst:
             201, {"client_id": cid, "scope": " ".join(sorted(gevraagd)), "redirect_uris": data["redirect_uris"]}
         )
 
+    def _trek_in(self, f) -> Response:
+        if self.intrekken_faalt == "500":
+            return _json(500, {"error": "server_error"})
+        if f.get("client_id") not in self.clients:
+            return _json(401, {"error": "invalid_client"})
+        rt = self.refresh_tokens.get(f.get("token", ""))
+        if rt is not None and rt["client_id"] == f["client_id"]:
+            del self.refresh_tokens[f["token"]]
+            self.ingetrokken.append((f["client_id"], f["token"]))
+        return Response(200, {}, b"")
+
     def _token(self, f) -> Response:
         if f.get("client_id") not in self.clients:
             return _json(401, {"error": "invalid_client", "error_description": "client not found"})
@@ -156,20 +198,21 @@ class NepDienst:
             verwacht = base64.urlsafe_b64encode(hashlib.sha256(f["code_verifier"].encode()).digest()).rstrip(b"=")
             if verwacht.decode() != code["challenge"]:
                 return _json(400, {"error": "invalid_grant", "error_description": "pkce"})
-            return self._uitgifte(f["client_id"], code["scopes"], code["org"])
+            return self._uitgifte(f["client_id"], code["scopes"], code["org"], code["user"])
         if f["grant_type"] == "refresh_token":
             rt = self.refresh_tokens.pop(f.get("refresh_token", ""), None)
             if rt is None or rt["client_id"] != f["client_id"]:
                 return _json(400, {"error": "invalid_grant"})
-            return self._uitgifte(f["client_id"], rt["scopes"], rt["org"])
+            return self._uitgifte(f["client_id"], rt["scopes"], rt["org"], rt["user"])
         return _json(400, {"error": "unsupported_grant_type"})
 
-    def _uitgifte(self, client_id: str, scopes: list[str], org: str) -> Response:
+    def _uitgifte(self, client_id: str, scopes: list[str], org: str, user: str) -> Response:
         n = next(self._teller)
-        access = jwt(org=org, org_name=f"Organisatie {org}", user_name="Mila", n=n)
+        alle = {"sub": user, "org": org, "org_name": f"Organisatie {org}", "user_name": "Mila", "n": n}
+        access = jwt(**{k: v for k, v in alle.items() if k not in self.weglaten})
         self.access_tokens[access] = set(scopes)
         rt = f"rt-{n}"
-        self.refresh_tokens[rt] = {"client_id": client_id, "scopes": list(scopes), "org": org}
+        self.refresh_tokens[rt] = {"client_id": client_id, "scopes": list(scopes), "org": org, "user": user}
         return _json(
             200,
             {
@@ -208,6 +251,9 @@ class NepDienst:
     def _browser(self, url: str) -> None:
         if self.browser_vertraging_s:
             time.sleep(self.browser_vertraging_s)
+        if self.tijdens_browser is not None:
+            haak, self.tijdens_browser = self.tijdens_browser, None
+            haak(url)
         q = {k: v[0] for k, v in parse_qs(urlsplit(url).query).items()}
         client = self.clients.get(q["client_id"])
         terug = q["redirect_uri"]
@@ -230,9 +276,13 @@ class NepDienst:
             "scopes": toegestaan,
             "challenge": q["code_challenge"],
             "org": self.org,
+            "user": self.gebruiker,
         }
         self._terug(terug, {"code": code, "state": q["state"], "iss": AS})
 
     @staticmethod
     def _terug(redirect: str, params: dict) -> None:
-        urllib.request.urlopen(f"{redirect}?{urlencode(params)}", timeout=5).read()  # noqa: S310 - alleen 127.0.0.1
+        try:
+            urllib.request.urlopen(f"{redirect}?{urlencode(params)}", timeout=5).read()  # noqa: S310 - 127.0.0.1
+        except OSError:
+            pass  # de plugin luistert niet meer (afgebroken): zoals een browser die "kan niet verbinden" toont

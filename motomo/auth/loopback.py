@@ -82,7 +82,7 @@ class _Handler(BaseHTTPRequestHandler):
         with self.server.lock:
             if self.server.uitkomst is not None:
                 self._antwoord(400, _AFGEWEZEN)
-            elif "error" in params and (state is None or state_klopt):
+            elif "error" in params and state_klopt:
                 self.server.uitkomst = ("error", params["error"])
                 self._antwoord(200, _KLAAR)
             elif state_klopt and params.get("code"):

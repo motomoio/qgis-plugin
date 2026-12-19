@@ -62,10 +62,16 @@ class Vraag:
 
     def __call__(self, terug):
         self.keer += 1
+        self.gesloten = False
         if self.antwoord is None:
             self.open.append(terug)  # de gebruiker heeft nog niet gekozen
         else:
             terug(self.antwoord)
+
+        def sluit():
+            self.gesloten = True
+
+        return sluit
 
 
 def actie(recht, vraag):
@@ -204,3 +210,63 @@ def test_vraag_in_venster_sluiten_telt_als_annuleren_en_antwoordt_een_keer():
     pomp(lambda: antwoorden)
     QCoreApplication.processEvents()
     assert antwoorden == [False]
+
+
+def test_annuleren_van_de_taken_sluit_een_open_venster_en_doorgaan_doet_daarna_niets():
+    recht, vraag = NepRecht(), Vraag()
+    schrijf, taken = actie(recht, vraag)
+    lijst, klaar = uitkomsten()
+    schrijf.start("motomo: schrijven", lambda: "een", klaar)
+    pomp(lambda: vraag.open)
+    taken.annuleer()
+    assert vraag.gesloten is True
+    vraag.open[0](True)  # een late klik
+    QCoreApplication.processEvents()
+    time.sleep(0.1)
+    QCoreApplication.processEvents()
+    assert recht.vragen == 0 and lijst == []
+
+
+def test_sluiten_van_het_tabblad_sluit_het_echte_venster():
+    ouder = QWidget()
+    recht = NepRecht()
+    vraag = vraag_in_venster(ouder)
+    schrijf, taken = actie(recht, vraag)
+    lijst, klaar = uitkomsten()
+    schrijf.start("motomo: schrijven", lambda: "een", klaar)
+    pomp(lambda: vraag.venster is not None)
+    box = vraag.venster
+    [doorgaan] = [k for k in box.buttons() if k.text() == "Doorgaan"]
+    taken.sluit()
+    QCoreApplication.processEvents()
+    assert vraag.venster is None
+    assert not box.isVisible()
+    doorgaan.click()  # kan niet meer: het venster is dicht en antwoordt niet nog eens
+    QCoreApplication.processEvents()
+    time.sleep(0.1)
+    QCoreApplication.processEvents()
+    assert recht.vragen == 0 and lijst == []
+
+
+def test_een_fout_in_een_terugroep_stopt_de_wachtende_niet_en_logt_alleen_de_typenaam():
+    from qgis.core import QgsApplication
+
+    berichten = []
+    QgsApplication.messageLog().messageReceived.connect(lambda tekst, tag, niveau: berichten.append((tekst, tag)))
+    recht, vraag = NepRecht(), Vraag()
+    schrijf, _ = actie(recht, vraag)
+    lijst = []
+
+    def stuk(fout, resultaat):
+        raise ValueError("geheim-token-abc")
+
+    schrijf.start("motomo: schrijven", lambda: "een", stuk)
+    schrijf.start("motomo: schrijven", lambda: "twee", lambda f, r: lijst.append((f, r)))
+    pomp(lambda: vraag.open)
+    time.sleep(0.1)
+    QCoreApplication.processEvents()
+    vraag.open[0](True)
+    pomp(lambda: lijst)
+    assert lijst == [(None, "twee")]
+    pomp(lambda: any("ValueError" in t for t, _ in berichten))
+    assert not any("geheim" in t for t, _ in berichten)

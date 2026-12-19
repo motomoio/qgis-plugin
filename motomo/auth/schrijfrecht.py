@@ -19,7 +19,15 @@ from typing import Callable, TypeVar
 from .. import config
 from ..api.errors import ApiError, NotLoggedIn
 from .loopback import LoginCancelled, LoginTimedOut
-from .oauth import AndereOrganisatie, OAuthSession, OpslagFout, ScopeNietToegestaan
+from .oauth import (
+    AndereGebruiker,
+    AndereOrganisatie,
+    IdentiteitOnbekend,
+    OAuthSession,
+    OpslagFout,
+    ScopeNietToegestaan,
+    SessieGewijzigd,
+)
 
 T = TypeVar("T")
 
@@ -34,6 +42,15 @@ ANDERE_ORGANISATIE = (
     "Je koos in je browser een andere organisatie dan die waarmee je bent ingelogd. Er is niets gewijzigd en je "
     "blijft ingelogd zoals je was."
 )
+ANDERE_GEBRUIKER = (
+    "In je browser is iemand anders bij motomo ingelogd dan in de plugin. Er is niets gewijzigd en je blijft "
+    "ingelogd zoals je was. Log in je browser in als jezelf en probeer het opnieuw."
+)
+OPNIEUW_INLOGGEN = "Log opnieuw in bij motomo om je catalogus te kunnen wijzigen. Er is niets gewijzigd."
+SESSIE_GEWIJZIGD = "Je logde uit of opnieuw in terwijl de toestemming liep. Er is niets gewijzigd."
+ANDERE_SCOPE = "motomo vraagt voor deze actie een recht dat de plugin niet kan aanvragen. Er is niets gewijzigd."
+REGISTRATIE_GEWEIGERD = "motomo staat de plugin niet toe om te vragen of hij je catalogus mag wijzigen."
+GEWEIGERD = "motomo weigerde het verzoek (status {status})."
 MISLUKT = "Toestemming vragen is mislukt: {reden} Er is niets gewijzigd."
 ONBEKEND = "Toestemming vragen is mislukt. Er is niets gewijzigd."
 
@@ -68,6 +85,27 @@ def mist_scope(fout: BaseException) -> bool:
     return fout.code == "insufficient_scope" or fout.message.split(":", 1)[0].strip() == "insufficient_scope"
 
 
+def ontbrekende_scopes(fout: ApiError) -> set[str] | None:
+    """Welke scopes de dienst mist volgens de 403: uit `insufficient_scope: a b` (motomo) of `scope` in de kopregel.
+    None als dat er niet bij staat."""
+    voor, teken, na = fout.message.partition(":")
+    if teken and voor.strip() == "insufficient_scope" and na.split():
+        return set(na.split())
+    scope = fout.details.get("scope")
+    if isinstance(scope, str) and scope.split():
+        return set(scope.split())
+    return None
+
+
+def _reden(fout: ApiError) -> str:
+    """Een vaste Nederlandse zin; nooit de ruwe tekst van de dienst (die is Engels en niet voor gebruikers)."""
+    if fout.code == "invalid_scope":
+        return REGISTRATIE_GEWEIGERD
+    if fout.status == 0:
+        return _zin(fout.message)  # een tekst van de plugin zelf, bijvoorbeeld "Geen verbinding met motomo."
+    return GEWEIGERD.format(status=fout.status)
+
+
 class Schrijfrecht:
     """Zie de moduletekst. Alle methoden draaien in een werkthread (netwerk en wachten op de browser)."""
 
@@ -85,6 +123,8 @@ class Schrijfrecht:
             return aanroep()
         except ApiError as fout:
             if mist_scope(fout):
+                if not self._eigen_scope(fout):
+                    raise NietUitgevoerd(ANDERE_SCOPE) from None
                 raise ToestemmingNodig(stand, na_weigering=True) from None
             raise
 
@@ -99,13 +139,21 @@ class Schrijfrecht:
             raise
         except ScopeNietToegestaan:
             raise NietUitgevoerd(OPNIEUW_AANMELDEN) from None
+        except SessieGewijzigd:
+            raise NietUitgevoerd(SESSIE_GEWIJZIGD) from None
         except LoginCancelled:
             raise NietUitgevoerd(GEEN_TOESTEMMING) from None
         except LoginTimedOut:
             raise NietUitgevoerd(TE_LANG) from None
         except AndereOrganisatie:
             raise NietUitgevoerd(ANDERE_ORGANISATIE) from None
-        except (ApiError, OpslagFout) as fout:
+        except AndereGebruiker:
+            raise NietUitgevoerd(ANDERE_GEBRUIKER) from None
+        except IdentiteitOnbekend:
+            raise NietUitgevoerd(OPNIEUW_INLOGGEN) from None
+        except ApiError as fout:
+            raise NietUitgevoerd(MISLUKT.format(reden=_reden(fout))) from None
+        except OpslagFout as fout:
             raise NietUitgevoerd(MISLUKT.format(reden=_zin(str(fout)))) from None
         except Exception:
             raise NietUitgevoerd(ONBEKEND) from None
@@ -119,8 +167,13 @@ class Schrijfrecht:
             return aanroep()
         except ApiError as fout:
             if mist_scope(fout):
-                raise NietUitgevoerd(NIET_TOEGEKEND) from None
+                raise NietUitgevoerd(NIET_TOEGEKEND if self._eigen_scope(fout) else ANDERE_SCOPE) from None
             raise
+
+    def _eigen_scope(self, fout: ApiError) -> bool:
+        """Mist alleen onze eigen scope (of zegt de dienst niet welke)? Alleen dan helpt toestemming vragen."""
+        ontbreekt = ontbrekende_scopes(fout)
+        return ontbreekt is None or ontbreekt == {self.scope}
 
 
 def _zin(tekst: str) -> str:

@@ -95,7 +95,7 @@ def test_error_geeft_logincancelled_en_geeft_de_poort_vrij():
     poort = server.port
     server.expect("s")
     draad, uitkomst = in_thread(lambda: server.wait("s", timeout_s=5))
-    get(f"{server.redirect_uri}?error=access_denied")
+    get(f"{server.redirect_uri}?error=access_denied&state=s")
     draad.join(5)
     assert isinstance(uitkomst["fout"], LoginCancelled)
     assert poort_is_vrij(poort)
@@ -186,3 +186,15 @@ def test_annuleren_in_qgis_heeft_geen_foutcode():
     with pytest.raises(LoginCancelled) as fout:
         server.wait("s", timeout_s=5, cancelled=lambda: True)
     assert fout.value.fout is None
+
+
+@pytest.mark.parametrize("staart", ["?error=invalid_scope", "?error=invalid_scope&state=verkeerd"])
+def test_error_zonder_kloppende_state_wordt_genegeerd(staart):
+    # Elke webpagina kan de loopback laten laden; alleen de dienst kent de state.
+    server = LoopbackServer()
+    server.expect("s")
+    draad, uitkomst = in_thread(lambda: server.wait("s", timeout_s=1))
+    status, _ = get(f"{server.redirect_uri}{staart}")
+    assert status == 400
+    draad.join(5)
+    assert isinstance(uitkomst["fout"], LoginTimedOut)

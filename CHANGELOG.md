@@ -10,6 +10,10 @@ Het formaat volgt [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/); vers
   toestemming voor: "motomo vraagt toestemming om je catalogus te wijzigen", met Doorgaan en Annuleren. Na Doorgaan
   bevestig je het in je browser, zoals bij het inloggen; daarna gaat de actie door. Annuleer je, weiger je in de
   browser of duurt het te lang, dan wordt er niets gewijzigd, zegt de plugin dat, en blijf je ingelogd zoals je was.
+- De toestemming moet van dezelfde persoon en organisatie komen als waarmee je in de plugin bent ingelogd. Is in je
+  browser iemand anders ingelogd, of kies je daar een andere organisatie, dan gebeurt er niets en blijf je ingelogd
+  zoals je was. Log je in QGIS uit of opnieuw in terwijl de toestemming loopt, dan stopt die en wordt er niets
+  gewijzigd. Een toestemming die niet wordt gebruikt, trekt de plugin bij motomo weer in.
 - Een installatie van vóór deze versie meldt zich bij die eerste toestemming opnieuw aan bij motomo, omdat de oude
   aanmelding het recht om te wijzigen niet kan vragen. Nieuwe installaties hoeven dat niet.
 

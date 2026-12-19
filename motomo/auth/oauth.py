@@ -32,12 +32,17 @@ SESSIE_VERLOPEN = "Je sessie bij motomo is verlopen. Log opnieuw in."
 GEEN_REGISTRATIE = "Dit motomo-adres biedt geen registratie voor de plugin aan."
 # Zo lang wacht de plugin op de browser (inloggen of toestemming).
 WACHTTIJD_S = 300
+# Tijdslimiet voor het intrekken van een token: best effort, het mag een schrijfactie niet lang ophouden.
+INTREKKEN_S = 5
 
 
 # Registratie als publieke client (RFC 7591): er is geen clientgeheim. Los van de aanroep gehouden, omdat
 # scanners een tekst naast een veldnaam met "token" voor een vast wachtwoord aanzien.
 AUTHMETHODE_VELD = "token_endpoint_auth_method"
 PUBLIEKE_CLIENT = "none"
+# Bij intrekken (RFC 7009): welk soort token het is. Zelfde reden voor de losse namen.
+SOORTHINT_VELD = "token_type_hint"
+SOORT_VERVERSING = "refresh_token"
 
 
 class OpslagFout(Exception):
@@ -52,6 +57,19 @@ class AndereOrganisatie(Exception):
     """De toestemming kwam voor een andere organisatie dan die van de sessie; er is niets bewaard."""
 
 
+class AndereGebruiker(Exception):
+    """De toestemming kwam van een andere gebruiker dan die van de sessie, of het nieuwe token zegt niet wie of welke
+    organisatie; er is niets bewaard."""
+
+
+class IdentiteitOnbekend(Exception):
+    """De huidige sessie zegt niet welke gebruiker en organisatie hij is; zonder die vergelijking geen toestemming."""
+
+
+class SessieGewijzigd(Exception):
+    """Tijdens de toestemming werd er uitgelogd of opnieuw ingelogd; de toestemming is afgebroken of niet bewaard."""
+
+
 @dataclass(frozen=True)
 class Session:
     # repr=False: een token hoort nooit in een log of foutmelding.
@@ -63,6 +81,8 @@ class Session:
     scopes: frozenset[str] = frozenset()
     # De claim `org`: de organisatie waarvoor het token geldt. Alleen om twee sessies te vergelijken.
     org_id: str | None = None
+    # De claim `sub`: het gebruikers-id (better-auth: user.id). Alleen om twee sessies te vergelijken.
+    user_id: str | None = None
 
 
 class SessionStore(Protocol):
@@ -82,6 +102,8 @@ class _Vraag:
     """Een lopende of afgeronde toestemmingsvraag; wie tegelijk vraagt, wacht op deze en krijgt dezelfde uitkomst."""
 
     klaar: threading.Event = field(default_factory=threading.Event)
+    # Gezet door uitloggen of inloggen: de browser-ronde stopt, en een uitkomst wordt niet meer bewaard.
+    afbreken: threading.Event = field(default_factory=threading.Event)
     sessie: Session | None = None
     fout: BaseException | None = None
 
@@ -91,6 +113,7 @@ class _Endpoints:
     authorization: str
     token: str
     registration: str | None
+    revocation: str | None = None
 
 
 class OAuthSession:
@@ -109,6 +132,9 @@ class OAuthSession:
         self._lopende_vraag: _Vraag | None = None
         self._laatste_vraag: _Vraag | None = None
         self._vraag_stand = 0
+        # Telt inloggen, uitloggen en het wissen van de sessie (niet het verversen): zo ziet een toestemming dat er
+        # intussen een andere sessie kwam.
+        self._sessie_stand = 0
         # Wordt aangeroepen (vanuit een willekeurige thread) als verversen de sessie wist; krijgt een melding.
         self.on_logged_out: Callable[[str], None] | None = None
         # Wordt aangeroepen (ook vanuit een werkthread) als er een sessie ontstaat of verdwijnt.
@@ -147,6 +173,7 @@ class OAuthSession:
         return self._vraag_stand
 
     def login(self, cancelled: Callable[[], bool] = lambda: False) -> Session:
+        self._breek_vraag_af()
         endpoints = self._discover()
         data = self._store.load() or {}
         try:
@@ -162,6 +189,7 @@ class OAuthSession:
         with self._lock:
             self._store.save(nieuw)
             self._session = sessie
+            self._sessie_stand += 1
         self._changed()
         return sessie
 
@@ -196,7 +224,7 @@ class OAuthSession:
                 raise LoginCancelled()
             return gedeeld
         try:
-            vraag.sessie = self._vraag_scope(scope, cancelled)
+            vraag.sessie = self._vraag_scope(scope, cancelled, vraag.afbreken)
             return vraag.sessie
         except BaseException as fout:
             vraag.fout = fout
@@ -218,10 +246,18 @@ class OAuthSession:
             return False
 
     def logout(self) -> None:
+        self._breek_vraag_af()
         with self._lock:
             self._session = None
+            self._sessie_stand += 1
             self._forget_refresh_token()
         self._changed()
+
+    def _breek_vraag_af(self) -> None:
+        """Een lopende toestemming stopt (de loopback gaat dicht) en wordt niet meer bewaard."""
+        with self._vraag_lock:
+            if self._lopende_vraag is not None:
+                self._lopende_vraag.afbreken.set()
 
     # -- intern ---------------------------------------------------------------------------------------------
 
@@ -327,35 +363,83 @@ class OAuthSession:
             nieuw["client_scopes"] = sorted(client_scopes)
         return antwoord, nieuw
 
-    def _vraag_scope(self, scope: str, cancelled: Callable[[], bool]) -> Session:
+    def _vraag_scope(self, scope: str, cancelled: Callable[[], bool], afbreken: threading.Event) -> Session:
         with self._lock:
             data = self._store.load() or {}
             huidig = self._session
+            stand = self._sessie_stand
         if huidig is None and not data.get("refresh_token"):
             raise NotLoggedIn()
+        # Zonder gebruiker en organisatie van de huidige sessie valt niet na te gaan of de toestemming van dezelfde
+        # komt; dan niet vragen (Schrijfrecht ververst eerst, dus `huidig` komt uit een vers token).
+        if huidig is None or not (huidig.user_id and huidig.org_id):
+            raise IdentiteitOnbekend()
         endpoints = self._discover()
         client_scopes = _bewaarde_scopes(data.get("client_scopes"))
         registreren = client_scopes is None or scope not in client_scopes
         gevraagd = " ".join(dict.fromkeys([*config.SCOPES.split(), scope]))
         try:
-            antwoord, nieuw = self._autoriseer(endpoints, data, gevraagd, cancelled, registreren=registreren)
+            antwoord, nieuw = self._autoriseer(
+                endpoints, data, gevraagd, lambda: cancelled() or afbreken.is_set(), registreren=registreren
+            )
         except ScopeNietToegestaan:
             # De registratie mag de scope toch niet vragen: de volgende keer opnieuw registreren. De leessessie blijft.
             with self._lock:
                 actueel = self._store.load() or {}
-                if actueel and actueel.get("client_id") == data.get("client_id"):
+                if actueel and actueel.get("client_id") == data.get("client_id") and self._sessie_stand == stand:
                     actueel["client_scopes"] = sorted((client_scopes or frozenset()) - {scope})
                     self._store.save(actueel)
             raise
-        toegekend = _scopes_uit_antwoord(antwoord.get("scope"))
-        sessie = _session_from(antwoord, toegekend)
-        if huidig is not None and huidig.org_id and sessie.org_id and huidig.org_id != sessie.org_id:
-            raise AndereOrganisatie()
+        except LoginCancelled:
+            if afbreken.is_set():
+                raise SessieGewijzigd() from None
+            raise
+        sessie = _session_from(antwoord, _scopes_uit_antwoord(antwoord.get("scope")))
+
+        def verwerp(fout: Exception) -> Exception:
+            self._trek_in(endpoints, nieuw["client_id"], nieuw.get("refresh_token"))
+            return fout
+
+        if not (sessie.user_id and sessie.org_id):
+            raise verwerp(AndereGebruiker())
+        if sessie.org_id != huidig.org_id:
+            raise verwerp(AndereOrganisatie())
+        if sessie.user_id != huidig.user_id:
+            raise verwerp(AndereGebruiker())
         with self._lock:
-            self._store.save(nieuw)  # eerst bewaren: lukt dat niet, dan blijft de oude sessie staan
-            self._session = sessie
+            actueel = self._store.load() or {}
+            ongewijzigd = (
+                not afbreken.is_set()
+                and self._sessie_stand == stand
+                and self._session is not None
+                and actueel.get("client_id") == data.get("client_id")
+                and bool(actueel.get("refresh_token"))
+            )
+            if ongewijzigd:
+                self._store.save(nieuw)  # eerst bewaren: lukt dat niet, dan blijft de oude sessie staan
+                self._session = sessie
+                self._sessie_stand += 1
+        if not ongewijzigd:
+            raise verwerp(SessieGewijzigd())
         self._changed()
+        # Het oude refresh token is nu overbodig. Alleen bij een andere registratie: bij dezelfde client wist
+        # better-auth bij een al ingetrokken token alle tokens van de gebruiker bij die client, ook de nieuwe.
+        if actueel.get("client_id") != nieuw["client_id"]:
+            self._trek_in(endpoints, actueel.get("client_id"), actueel.get("refresh_token"))
         return sessie
+
+    def _trek_in(self, endpoints: _Endpoints, client_id: Any, refresh_token: Any) -> None:
+        """Trekt een refresh token in bij de dienst (RFC 7009), als die dat aanbiedt. Best effort: een fout of een
+        trage dienst verandert niets aan de uitkomst (korte tijdslimiet, in de werkthread van de taak)."""
+        if endpoints.revocation is None or not (isinstance(client_id, str) and isinstance(refresh_token, str)):
+            return
+        velden = {"token": refresh_token, "client_id": client_id}
+        velden[SOORTHINT_VELD] = SOORT_VERVERSING
+        headers = {"Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded"}
+        with contextlib.suppress(Exception):
+            self._transport.request(
+                "POST", endpoints.revocation, headers, urlencode(velden).encode("utf-8"), INTREKKEN_S
+            )
 
     def _changed(self) -> None:
         if self.on_session_changed is not None:
@@ -366,11 +450,14 @@ class OAuthSession:
     def _vergeet_alles(self) -> None:
         """Sessie, refresh token, client_id en poort weg: de volgende login registreert opnieuw."""
         self._session = None
+        self._sessie_stand += 1
         self._store.clear()
 
     def _forget_refresh_token(self) -> None:
+        """Refresh token en de scopes die erbij hoorden weg; registratie en poort blijven."""
         data = self._store.load() or {}
         data.pop("refresh_token", None)
+        data.pop("scopes", None)
         if data.get("client_id"):
             self._store.save(data)
         else:
@@ -390,14 +477,20 @@ class OAuthSession:
         meta = api.get_json(meta_url, auth=False)
         if not isinstance(meta, dict):
             raise ApiError(0, None, onverwacht_antwoord(200))
-        autorisatie, token, registratie = (
+        autorisatie, token, registratie, intrekken = (
             meta.get("authorization_endpoint"),
             meta.get("token_endpoint"),
             meta.get("registration_endpoint"),
+            meta.get("revocation_endpoint"),
         )
         if not (isinstance(autorisatie, str) and isinstance(token, str)):
             raise ApiError(0, None, onverwacht_antwoord(200))
-        self._endpoints = _Endpoints(autorisatie, token, registratie if isinstance(registratie, str) else None)
+        # Een refresh token gaat alleen naar dezelfde dienst als het token-endpoint, nooit naar een andere host.
+        if not (isinstance(intrekken, str) and _zelfde_dienst(intrekken, token)):
+            intrekken = None
+        self._endpoints = _Endpoints(
+            autorisatie, token, registratie if isinstance(registratie, str) else None, intrekken
+        )
         return self._endpoints
 
     def _register(
@@ -484,7 +577,13 @@ def _session_from(antwoord: dict[str, Any], scopes: frozenset[str] | None = None
         user_name=_tekst(claims.get("user_name")),
         scopes=scopes or frozenset(),
         org_id=_tekst(claims.get("org")),
+        user_id=_tekst(claims.get("sub")),
     )
+
+
+def _zelfde_dienst(url: str, ander: str) -> bool:
+    a, b = urlsplit(url), urlsplit(ander)
+    return (a.scheme, a.netloc) == (b.scheme, b.netloc)
 
 
 def _scopes_uit_antwoord(waarde: Any) -> frozenset[str] | None:

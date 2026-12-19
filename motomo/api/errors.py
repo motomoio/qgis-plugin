@@ -55,15 +55,18 @@ def _retry_after(headers: dict[str, str]) -> int | None:
     return int(waarde) if waarde.isdigit() else None
 
 
-def _www_authenticate_fout(headers: dict[str, str]) -> str | None:
-    """De `error` uit `WWW-Authenticate: Bearer error="..."` (RFC 6750 §3), als die er staat."""
+def _kopwaarde(headers: dict[str, str], naam: str) -> str | None:
+    """Een parameter uit `WWW-Authenticate: Bearer error="...", scope="..."` (RFC 6750 §3), als die er staat."""
     kop = headers.get("www-authenticate", "")
-    teken = 'error="'
-    begin = kop.find(teken)
-    if begin < 0:
-        return None
-    einde = kop.find('"', begin + len(teken))
-    return kop[begin + len(teken) : einde] if einde > begin else None
+    for deel in kop.replace("Bearer ", " ", 1).split(","):
+        sleutel, _, waarde = deel.strip().partition("=")
+        if sleutel.strip() == naam and len(waarde) >= 2 and waarde[0] == waarde[-1] == '"':
+            return waarde[1:-1]
+    return None
+
+
+def _www_authenticate_fout(headers: dict[str, str]) -> str | None:
+    return _kopwaarde(headers, "error")
 
 
 def _json_object(body: bytes) -> dict[str, Any] | None:
@@ -107,6 +110,9 @@ def error_from(response: Response) -> ApiError:
         code = None
     if code is None and _www_authenticate_fout(response.headers) == "insufficient_scope":
         code = "insufficient_scope"
+        scope = _kopwaarde(response.headers, "scope")
+        if scope is not None:
+            details = {**details, "scope": scope}
     if not isinstance(bericht, str) or not bericht:
         bericht = onverwacht_antwoord(status)
     return ApiError(status, code, bericht, retry, details)
