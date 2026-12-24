@@ -54,6 +54,9 @@ GEWEIGERD = "motomo weigerde het verzoek (status {status})."
 MISLUKT = "Toestemming vragen is mislukt: {reden} Er is niets gewijzigd."
 ONBEKEND = "Toestemming vragen is mislukt. Er is niets gewijzigd."
 AFGEBROKEN = "De schrijfactie is afgebroken. Er is niets gewijzigd."
+# De taak van een schrijfactie stopte zonder uitkomst (geannuleerd in de taakbeheerder van QGIS): of de aanroep al weg
+# was, is niet bekend. Hier en niet in ui/schrijven.py, zodat ook core/ hem kan herkennen.
+ACTIE_AFGEBROKEN = "De schrijfactie is afgebroken."
 
 
 class ToestemmingNodig(Exception):
