@@ -2,6 +2,20 @@
 
 Het formaat volgt [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/); versies volgen [SemVer](https://semver.org/lang/nl/).
 
+## 0.1.7
+
+- Mijn projecten: kies een entiteit in een project en klik op "Loskoppelen…". De plugin vraagt eerst aan motomo wat
+  er daardoor uit de catalogus van je organisatie verdwijnt en toont dat in de bevestiging: verlaat de entiteit de
+  catalogus, dan staat erbij dat die data uit de database van je organisatie verdwijnt, ook voor je collega's; houdt
+  een ander project haar, dan zegt de bevestiging dat er geen data verdwijnt. Annuleren is de standaard. Na
+  Loskoppelen ververst Mijn projecten.
+- Kan de plugin niet nagaan wat er verdwijnt, dan vraagt hij niets en koppelt hij niets los. Is er intussen iets
+  veranderd (een collega haalde de entiteit uit een ander project), dan weigert motomo het en ververst Mijn projecten,
+  zodat je opnieuw ziet wat er verdwijnt. Komt er geen of geen duidelijk antwoord, dan zegt de plugin dat het niet zeker
+  is en ververst hij; sluit je het dock terwijl het loopt, dan ververst Mijn projecten zodra je het weer opent.
+- De knop staat alleen bruikbaar bij een project waarop je mag wijzigen; de eerste keer vraagt de plugin toestemming
+  om je catalogus te wijzigen (zie 0.1.5). Een heel project verwijderen gaat op motomo.nl.
+
 ## 0.1.6
 
 - Register: ingelogd staat in het detailgedeelte van een entiteit de knop "Voeg toe aan project…". Je kiest uit de
