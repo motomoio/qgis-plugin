@@ -43,14 +43,22 @@ class ApiClient:
     def put_json(self, url: str, body: dict | None = None) -> tuple[Response, Any]:
         """Een PUT naar de dienst, met token. Alleen naar de geconfigureerde dienst (`config.API_URL`): een schrijfactie
         gaat nooit met het token naar een andere host."""
+        return self._schrijf("PUT", url, body)
+
+    def post_naar_dienst(self, url: str, body: dict) -> tuple[Response, Any]:
+        """Een POST die iets maakt, met token en compacte JSON; zoals `put_json` alleen naar de dienst. Een status vanaf
+        400 is een ApiError; bij een omleiding komt het lichaam niet mee en beslist de aanroeper."""
+        return self._schrijf("POST", url, body)
+
+    def _schrijf(self, method: str, url: str, body: dict | None) -> tuple[Response, Any]:
         if not _op_de_dienst(url):
-            raise ValueError("PUT alleen naar de dienst van motomo")
+            raise ValueError(f"{method} alleen naar de dienst van motomo")
         headers = {"Accept": "application/json"}
         lichaam = None
         if body is not None:
             headers["Content-Type"] = "application/json"
-            lichaam = json.dumps(body).encode("utf-8")
-        antwoord = self._send("PUT", url, headers, lichaam, True)
+            lichaam = json_lichaam(body)
+        antwoord = self._send(method, url, headers, lichaam, True)
         if not 200 <= antwoord.status < 300:
             return antwoord, None  # een omleiding: het lichaam is niet van de dienst; de aanroeper beslist
         return antwoord, _parse(antwoord)
@@ -135,6 +143,12 @@ class ApiClient:
         except Exception:
             # Bewust zonder de oorspronkelijke tekst: die kan een header met token bevatten.
             raise ApiError(0, None, GEEN_VERBINDING) from None
+
+
+def json_lichaam(body: dict) -> bytes:
+    """Het lichaam van een schrijfactie: compacte JSON, zodat een grote vorm zo klein mogelijk de deur uitgaat. Ook
+    core/nieuw_project.py meet hiermee de grootte."""
+    return json.dumps(body, separators=(",", ":")).encode("utf-8")
 
 
 def _op_de_dienst(url: str) -> bool:

@@ -19,6 +19,7 @@ class MotomoDock(QgsDockWidget):
         parent=None,
         succes=None,
         kaartbrug=lambda: None,
+        kaart=lambda: None,
     ):
         super().__init__("motomo", parent)
         self.setObjectName("MotomoDock")
@@ -48,6 +49,7 @@ class MotomoDock(QgsDockWidget):
             kaartbrug=kaartbrug,
             parent=self,
             schrijfrecht=Schrijfrecht(session),
+            kaart=kaart,  # de kaart van QGIS: het kaartbeeld als gebied van een nieuw project
         )
         self.tabs.addTab(self.projecten, "Mijn projecten")
         self.login.sessie_gewijzigd.connect(self.projecten.sessie_bijgewerkt)

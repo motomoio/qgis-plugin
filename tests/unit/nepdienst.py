@@ -29,6 +29,13 @@ Gedraagt zich zoals de code van motomo (core, origin/main, december 2026) en bet
   `{"code":"ENTITY_LEAVES_CATALOG","entities":[...],"message":...}` zonder statusCode (`catalog-error-http.ts:29-31`).
   Een entiteit zonder project verdwijnt uit `/entities` (`losmaken.ts:31`). `voorvertoning_antwoord` en
   `los_antwoord` vervangen het antwoord van die routes.
+- Project maken (#4426): `POST /org-catalog/projects` (`catalog:write`, `org-catalog.controller.ts:70-74`) met een
+  lichaam met `area`. De ValidationPipe weigert een onbekend veld met 400 zonder code (`main.ts:64-70`); een lege naam
+  is 400 `PROJECT_INVALID`, een vorm met meer dan 40.000 posities of een ongeldige vorm 400 `AREA_INVALID`
+  (`datacatalog/src/samenstellen/project.ts`, `catalog-error-http.ts:27-30`). Het antwoord is 201 met het project
+  (`CatalogProjectDto`, `area` van een vorm zonder geometrie: `{"kind": "shape"}`, `area-origin.ts:11`), niveau
+  `wijzigen` voor de maker. `maak_antwoord` vervangt het antwoord; `bij_maken` loopt vlak ervoor. Een POST zonder
+  `area` blijft de schrijfroute van de toestemmingstests (`_schrijf`).
 
 Alleen hostnamen onder `.example`; de browser roept de loopback-redirect op 127.0.0.1 echt aan.
 """
@@ -127,6 +134,10 @@ class NepDienst:
         self.los_vertraging_s = 0.0
         self.bij_los = None  # haak: loopt vlak voor de DELETE wordt afgehandeld (iemand anders wijzigt intussen)
         self.zonder_codes = False
+        self.aangemaakt: list[dict] = []  # het lichaam van elke geslaagde POST /org-catalog/projects
+        self.maak_antwoord: Response | None = None
+        self.maak_vertraging_s = 0.0
+        self.bij_maken = None
         self._teller = itertools.count(1)
         self._lock = threading.Lock()
 
@@ -160,6 +171,11 @@ class NepDienst:
             time.sleep(self.toevoeg_vertraging_s)
         if method == "DELETE" and self.los_vertraging_s:
             time.sleep(self.los_vertraging_s)
+        if method == "POST" and url == SCHRIJF_URL and self.maak_vertraging_s:
+            time.sleep(self.maak_vertraging_s)
+        if method == "POST" and url == SCHRIJF_URL and self.bij_maken is not None:
+            haak, self.bij_maken = self.bij_maken, None
+            haak()
         if method == "DELETE" and self.bij_los is not None:
             haak, self.bij_los = self.bij_los, None
             haak()
@@ -208,6 +224,8 @@ class NepDienst:
         if method == "DELETE" and (gevonden := LOS_PAD.fullmatch(url)):
             project_id, entiteit, query = gevonden.groups()
             return self._koppel_los(headers, project_id, entiteit, query == "?confirmed=true")
+        if method == "POST" and url == SCHRIJF_URL and b'"area"' in (body or b""):
+            return self._maak_project(headers, json.loads(body))
         if url == SCHRIJF_URL:
             return self._schrijf(headers)
         if url == LEES_URL:
@@ -296,6 +314,42 @@ class NepDienst:
             return fout
         self.schrijfaanroepen += 1
         return _json(201, {"id": "project-1"})
+
+    def _maak_project(self, headers, data) -> Response:
+        fout = self._bearer(headers, "catalog:write")
+        if fout is not None:
+            return fout
+        onbekend = sorted(set(data) - {"name", "description", "area"})
+        if onbekend:
+            berichten = [f"property {veld} should not exist" for veld in onbekend]
+            return _json(400, {"statusCode": 400, "message": berichten, "error": "Bad Request"})
+        naam = data.get("name").strip() if isinstance(data.get("name"), str) else ""
+        if not naam:
+            return self._weigering(400, "Bad Request", "PROJECT_INVALID", "Geef het project een naam.")
+        gebied = data.get("area")
+        geometrie = gebied.get("geometry") if isinstance(gebied, dict) and gebied.get("kind") == "shape" else None
+        if not isinstance(geometrie, dict) or geometrie.get("type") not in ("Polygon", "MultiPolygon"):
+            return self._weigering(400, "Bad Request", "AREA_INVALID", "Kies een geldig gebied voor het project.")
+        delen = [geometrie["coordinates"]] if geometrie["type"] == "Polygon" else geometrie["coordinates"]
+        posities = sum(len(ring) for deel in delen for ring in deel)
+        if posities > 40_000:
+            tekst = "Deze vorm is te groot om te plakken (meer dan 40.000 punten). Vereenvoudig hem eerst."
+            return self._weigering(400, "Bad Request", "AREA_INVALID", tekst)
+        if self.maak_antwoord is not None:
+            return self.maak_antwoord
+        project = {
+            "id": f"6f1c1d6a-0000-4000-8000-{next(self._teller):012d}",
+            "name": naam,
+            "area": {"kind": "shape"},
+            "shape": {"key": "k", "areaKm2": 1.0, "fixedAt": "2026-12-25T10:00:00.000Z"},
+            "entities": [],
+            "level": "wijzigen",
+            "workArea": False,
+            "description": (data.get("description") or "").strip() or None,
+        }
+        self.projecten.append(project)
+        self.aangemaakt.append(data)
+        return _json(201, project)
 
     def _weigering(self, status: int, error: str, code: str, message: str) -> Response:
         if self.zonder_codes:
