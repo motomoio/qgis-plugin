@@ -35,7 +35,15 @@ Gedraagt zich zoals de code van motomo (core, origin/main, december 2026) en bet
   (`datacatalog/src/samenstellen/project.ts`, `catalog-error-http.ts:27-30`). Het antwoord is 201 met het project
   (`CatalogProjectDto`, `area` van een vorm zonder geometrie: `{"kind": "shape"}`, `area-origin.ts:11`), niveau
   `wijzigen` voor de maker. `maak_antwoord` vervangt het antwoord; `bij_maken` loopt vlak ervoor. Een POST zonder
-  `area` blijft de schrijfroute van de toestemmingstests (`_schrijf`).
+  `area` blijft de schrijfroute van de toestemmingstests (`_schrijf`). Een gebied uit een lijst
+  (`{"kind": "areas", "areas": [...]}`) neemt hij aan als elke ref in `gebieden` staat en er hoogstens 500 zijn
+  (`project-area-refs.service.ts:33-41`, `datacatalog/src/samenstellen/gebied.ts:41-50`), anders 400 `AREA_INVALID`.
+- Gebieden zoeken (#4429): `GET /area-features?q=&type=` (`catalog:read`, `area-features.controller.ts:63-72`): `q`
+  getrimd, leeg is 400 "Invalid query" zonder code, meer dan 100 tekens of een onbekend `type` ook; het antwoord is
+  een lijst `{type, ref, label, context}` uit `gebieden` waarvan het label de term bevat, per type gesorteerd,
+  hoogstens 8 (20 met `type`). Per gebruiker 30 per 10 s, daarboven 429 `{"statusCode": 429, "message": ...}`
+  (`area-features.service.ts:48-51,102-115`). `zoek_antwoord` vervangt het antwoord; `zoek_vertraging_s` houdt per
+  term het antwoord op; `zoekopdrachten` legt elke term vast. `GET /area-features/geometry` is voor een bearer dicht.
 
 Alleen hostnamen onder `.example`; de browser roept de loopback-redirect op 127.0.0.1 echt aan.
 """
@@ -72,6 +80,19 @@ TOEVOEG_PAD = re.compile(re.escape(CATALOGUS) + r"/projects/([^/?]+)/entities/([
 LOS_PAD = re.compile(re.escape(CATALOGUS) + r"/projects/([^/?]+)/entities/([^/?]+)(\?confirmed=[^&]*)?")
 VERLAAT_PAD = re.compile(re.escape(CATALOGUS) + r"/projects/([^/?]+)/entities/([^/?]+)/leaving")
 ENTITEITNAAM = re.compile(r"[a-z_][a-z0-9_]{0,119}")
+GEBIEDEN_URL = f"{API}/area-features"
+SOORTEN = (
+    "provincie",
+    "gemeente",
+    "wijk",
+    "buurt",
+    "corop",
+    "veiligheidsregio",
+    "landsdeel",
+    "postcode_gebied",
+    "postcode6_gebied",
+    "woonplaats",
+)
 
 DCR_SCOPES = {"catalog:read", "catalog:write", "data:read", "databases:credentials", "offline_access"}
 LEESSCOPES = "catalog:read data:read databases:credentials offline_access"
@@ -138,6 +159,12 @@ class NepDienst:
         self.maak_antwoord: Response | None = None
         self.maak_vertraging_s = 0.0
         self.bij_maken = None
+        # Gebieden zoeken: AreaFeature-dicts; `zoek_antwoord` vervangt elk antwoord (een Response of een uitzondering).
+        self.gebieden: list[dict] = []
+        self.zoekopdrachten: list[str] = []
+        self.zoek_antwoord: Response | Exception | None = None
+        self.zoek_vertraging_s: dict[str, float] = {}
+        self._zoek_venster: dict[str, tuple[float, int]] = {}
         self._teller = itertools.count(1)
         self._lock = threading.Lock()
 
@@ -167,6 +194,10 @@ class NepDienst:
     # -- transport --------------------------------------------------------------------------------------------
 
     def request(self, method, url, headers, body, timeout_s=30) -> Response:
+        if method == "GET" and url.startswith(GEBIEDEN_URL + "?"):
+            term = parse_qs(urlsplit(url).query).get("q", [""])[0]
+            if self.zoek_vertraging_s.get(term):
+                time.sleep(self.zoek_vertraging_s[term])
         if method == "PUT" and self.toevoeg_vertraging_s:
             time.sleep(self.toevoeg_vertraging_s)
         if method == "DELETE" and self.los_vertraging_s:
@@ -224,6 +255,12 @@ class NepDienst:
         if method == "DELETE" and (gevonden := LOS_PAD.fullmatch(url)):
             project_id, entiteit, query = gevonden.groups()
             return self._koppel_los(headers, project_id, entiteit, query == "?confirmed=true")
+        if method == "GET" and url.startswith(GEBIEDEN_URL + "/geometry"):
+            return self._bearer(headers, "catalog:read") or _json(
+                403, {"statusCode": 403, "message": "bearer niet toegestaan op deze route", "error": "Forbidden"}
+            )
+        if method == "GET" and url.startswith(GEBIEDEN_URL + "?"):
+            return self._zoek(headers, url)
         if method == "POST" and url == SCHRIJF_URL and b'"area"' in (body or b""):
             return self._maak_project(headers, json.loads(body))
         if url == SCHRIJF_URL:
@@ -327,6 +364,8 @@ class NepDienst:
         if not naam:
             return self._weigering(400, "Bad Request", "PROJECT_INVALID", "Geef het project een naam.")
         gebied = data.get("area")
+        if isinstance(gebied, dict) and gebied.get("kind") == "areas":
+            return self._maak_met_refs(data, naam, gebied)
         geometrie = gebied.get("geometry") if isinstance(gebied, dict) and gebied.get("kind") == "shape" else None
         if not isinstance(geometrie, dict) or geometrie.get("type") not in ("Polygon", "MultiPolygon"):
             return self._weigering(400, "Bad Request", "AREA_INVALID", "Kies een geldig gebied voor het project.")
@@ -350,6 +389,70 @@ class NepDienst:
         self.projecten.append(project)
         self.aangemaakt.append(data)
         return _json(201, project)
+
+    def _maak_met_refs(self, data: dict, naam: str, gebied: dict) -> Response:
+        refs = gebied.get("areas")
+        velden = {"type", "ref", "label", "context", "vintage"}
+        if (
+            set(gebied) != {"kind", "areas"}
+            or not isinstance(refs, list)
+            or not refs
+            or not all(isinstance(r, dict) and set(r) <= velden for r in refs)
+            or any("context" in r and not (isinstance(r["context"], str) and r["context"]) for r in refs)
+        ):
+            return self._weigering(400, "Bad Request", "AREA_INVALID", "Kies een geldig gebied voor het project.")
+        if len(refs) > 500:
+            return self._weigering(400, "Bad Request", "AREA_INVALID", "Een gebied heeft hoogstens 500 vlakken.")
+        bekend = {(g["type"], g["ref"]) for g in self.gebieden}
+        onbekend = [r for r in refs if (r.get("type"), r.get("ref")) not in bekend]
+        if onbekend:
+            tekst = "Onbekend gebied: " + ", ".join(f"{r.get('type')} {r.get('ref')}" for r in onbekend) + "."
+            return self._weigering(400, "Bad Request", "AREA_INVALID", tekst)
+        if self.maak_antwoord is not None:
+            return self.maak_antwoord
+        project = {
+            "id": f"6f1c1d6a-0000-4000-8000-{next(self._teller):012d}",
+            "name": naam,
+            "area": {"kind": "areas", "areas": refs},
+            "shape": {"key": "k", "areaKm2": 1.0, "fixedAt": "2026-12-25T10:00:00.000Z"},
+            "entities": [],
+            "level": "wijzigen",
+            "workArea": False,
+            "description": (data.get("description") or "").strip() or None,
+        }
+        self.projecten.append(project)
+        self.aangemaakt.append(data)
+        return _json(201, project)
+
+    def _zoek(self, headers, url: str) -> Response:
+        fout = self._bearer(headers, "catalog:read")
+        if fout is not None:
+            return fout
+        params = {k: v[0] for k, v in parse_qs(urlsplit(url).query, keep_blank_values=True).items()}
+        term = params.get("q", "").strip()
+        self.zoekopdrachten.append(term)  # elke zoekopdracht die de dienst bereikte, ook een geweigerde
+        token = headers.get("Authorization", "").removeprefix("Bearer ")
+        nu = time.monotonic()
+        gebruiker = claims(token).get("sub", "?")
+        begin, aantal = self._zoek_venster.get(gebruiker, (nu, 0))
+        if nu - begin >= 10:
+            begin, aantal = nu, 0
+        if aantal >= 30:
+            tekst = "Te veel zoekopdrachten, probeer het over een paar seconden opnieuw"
+            return _json(429, {"statusCode": 429, "message": tekst})
+        self._zoek_venster[gebruiker] = (begin, aantal + 1)
+        if self.zoek_antwoord is not None:
+            if isinstance(self.zoek_antwoord, Exception):
+                raise self.zoek_antwoord
+            return self.zoek_antwoord
+        soort = params.get("type")
+        if not term or len(term) > 100 or (soort is not None and soort not in SOORTEN):
+            return _json(400, {"statusCode": 400, "message": "Invalid query", "error": "Bad Request"})
+        gevonden = sorted(
+            (g for g in self.gebieden if term.lower() in g["label"].lower() and (soort is None or g["type"] == soort)),
+            key=lambda g: (SOORTEN.index(g["type"]) if g["type"] in SOORTEN else 99, g["label"]),
+        )  # per type in de volgorde van AREA_TYPES, daarbinnen op naam (`mapSearchData`, area-types.ts:161-176)
+        return _json(200, gevonden[: 20 if soort else 8])
 
     def _weigering(self, status: int, error: str, code: str, message: str) -> Response:
         if self.zonder_codes:
