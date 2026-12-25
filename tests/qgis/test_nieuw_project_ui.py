@@ -14,7 +14,7 @@ import time
 from urllib.parse import unquote
 
 import pytest
-from nepdienst import LEESSCOPES, NepDienst
+from nepdienst import API, LEESSCOPES, NepDienst
 from qgis.core import QgsCoordinateReferenceSystem as Crs
 from qgis.core import QgsFeature, QgsGeometry, QgsMapSettings, QgsProject, QgsRectangle, QgsVectorLayer
 from qgis.PyQt import sip
@@ -27,10 +27,12 @@ from motomo.api.errors import ApiError
 from motomo.api.transport import Response
 from motomo.auth.oauth import OAuthSession
 from motomo.auth.schrijfrecht import Schrijfrecht
+from motomo.core import gebied_zoeken as gz
 from motomo.core import nieuw_project as np
 from motomo.core import vorm_uit_qgis
+from motomo.ui import gebied_zoeker, projects_tab
 from motomo.ui import nieuw_project_venster as venster_mod
-from motomo.ui import projects_tab
+from motomo.ui.gebied_zoeker import ZoekBron
 from motomo.ui.projects_tab import ProjectsTab
 from motomo.ui.schrijven import GEANNULEERD
 
@@ -260,10 +262,14 @@ def test_zonder_schrijfrecht_of_uitgelogd_geen_knop():
     assert not zichtbaar(o.tab.nieuw_project)
 
 
-def test_het_venster_heeft_naam_omschrijving_en_de_twee_bronnen():
+def test_het_venster_heeft_naam_omschrijving_en_de_drie_bronnen():
     o = Opzet()
     v = o.open()
-    assert [b.titel for b in v.bronnen] == [venster_mod.KaartbeeldBron.titel, venster_mod.SelectieBron.titel]
+    assert [b.titel for b in v.bronnen] == [
+        venster_mod.KaartbeeldBron.titel,
+        venster_mod.SelectieBron.titel,
+        ZoekBron.titel,
+    ]
     assert v.naam.maxLength() == np.NAAM_MAX
     assert v.isVisible() and not o.tab.nieuw_project.isEnabled()  # één venster tegelijk
     v.reject()
@@ -810,3 +816,342 @@ def test_een_5xx_zonder_code_is_onzeker():
     v.aanmaken.click()
     klaar(o)
     assert o.meldingen == [np.ONZEKER] and dicht(v)
+
+
+# -- een gebied uit de lijst (#4429) ------------------------------------------------------------------------------
+
+UTRECHT = {"type": "gemeente", "ref": "GM0344", "label": "Utrecht", "context": "Utrecht"}
+PROVINCIE = {"type": "provincie", "ref": "PV26", "label": "Utrecht", "context": None}
+CENTRUM = {"type": "wijk", "ref": "WK034400", "label": "Centrum", "context": "Utrecht"}
+CENTRUM_ZWOLLE = {"type": "wijk", "ref": "WK019300", "label": "Centrum", "context": "Zwolle"}
+LIJST = 2  # de zoekbron is de derde
+
+
+def zoek_opzet(**kwargs):
+    o = Opzet(**kwargs)
+    o.dienst.gebieden = [UTRECHT, PROVINCIE, CENTRUM, CENTRUM_ZWOLLE]
+    return o
+
+
+def zoeker(v):
+    return v.bronnen[LIJST].zoeker
+
+
+def zoeken(o):
+    return list(o.dienst.zoekopdrachten)
+
+
+def getoond(z):
+    return [z.treffers.item(i).text() for i in range(z.treffers.count())]
+
+
+def vink(z, tekst, aan=True):
+    for i in range(z.treffers.count()):
+        item = z.treffers.item(i)
+        if item.text() == tekst:
+            item.setCheckState(Qt.CheckState.Checked if aan else Qt.CheckState.Unchecked)
+            return
+    raise AssertionError(f"{tekst} staat niet in de lijst: {getoond(z)}")
+
+
+def gekozen_teksten(z):
+    return [z.gekozen_lijst.item(i).text() for i in range(z.gekozen_lijst.count())]
+
+
+def typ(o, z, tekst):
+    o.voor_typen = len(o.dienst.zoekopdrachten)
+    z.veld.setText(tekst)
+
+
+def gezocht(o, z, term, aantal=None):
+    """Wacht tot `term` na het laatste typen gezocht is en het antwoord er is."""
+    voor = getattr(o, "voor_typen", 0)
+    pomp(lambda: term in o.dienst.zoekopdrachten[voor:] and not z.bezig)
+    if aantal is not None:
+        assert len(o.dienst.zoekopdrachten) == aantal
+
+
+def test_zoeken_op_naam_toont_naam_soort_en_context_buiten_de_hoofdthread():
+    o = zoek_opzet()
+    v = o.vul_in("Stad", bron=LIJST)
+    z = zoeker(v)
+    assert v.gekozen_bron() is v.bronnen[LIJST] and z.isEnabled()
+    o.dienst.draden.clear()
+    typ(o, z, "Centrum")
+    gezocht(o, z, "Centrum", 1)
+    assert getoond(z) == ["Centrum (wijk, Utrecht)", "Centrum (wijk, Zwolle)"]
+    assert z.status.text() == "2 gevonden"
+    hoofd = threading.main_thread()
+    assert [m for m, d in o.dienst.draden if d is hoofd] == []
+    [url] = [u for m, u in o.dienst.aanroepen if "/area-features" in u]
+    assert url == f"{API}/area-features?q=Centrum"
+
+
+def test_pas_vanaf_twee_tekens_en_na_een_pauze_in_het_typen():
+    o = zoek_opzet()
+    z = zoeker(o.vul_in(bron=LIJST))
+    typ(o, z, "U")
+    wacht(gebied_zoeker.PAUZE_MS / 1000 * 2)
+    assert zoeken(o) == [] and z.status.text() == gz.TYP_VERDER
+    for tekst in ("Ut", "Utr", "Utre", "Utrec"):
+        typ(o, z, tekst)
+    gezocht(o, z, "Utrec", 1)  # één zoekopdracht, voor wat er na de pauze staat
+    assert getoond(z) == ["Utrecht (provincie)", "Utrecht (gemeente, Utrecht)"]
+
+
+def test_de_zoekterm_gaat_gecodeerd_en_met_de_soort():
+    o = zoek_opzet()
+    z = zoeker(o.vul_in(bron=LIJST))
+    z.soort.setCurrentIndex(z.soort.findData("wijk"))
+    typ(o, z, "Centrum & co")
+    gezocht(o, z, "Centrum & co")
+    [url] = [u for m, u in o.dienst.aanroepen if "/area-features" in u]
+    assert url == f"{API}/area-features?q=Centrum%20%26%20co&type=wijk"
+
+
+def test_een_laat_antwoord_op_een_oude_term_wordt_genegeerd():
+    o = zoek_opzet()
+    o.dienst.zoek_vertraging_s = {"Centrum": 1.0}
+    z = zoeker(o.vul_in(bron=LIJST))
+    typ(o, z, "Centrum")
+    pomp(lambda: z.bezig)  # de zoekopdracht voor Centrum loopt
+    typ(o, z, "Utrecht")
+    gezocht(o, z, "Utrecht")
+    assert getoond(z) == ["Utrecht (provincie)", "Utrecht (gemeente, Utrecht)"]
+    wacht(1.5)  # het antwoord op Centrum komt nu binnen
+    assert getoond(z) == ["Utrecht (provincie)", "Utrecht (gemeente, Utrecht)"]
+    assert z.status.text() == "2 gevonden"
+
+
+def test_kiezen_blijft_bij_een_nieuwe_term_en_is_weer_te_verwijderen_en_gaat_ongewijzigd_mee():
+    o = zoek_opzet()
+    v = o.vul_in("Stad", bron=LIJST)
+    z = zoeker(v)
+    assert not v.aanmaken.isEnabled()
+    assert v.samenvatting.text() == "Gebied: " + gz.NIETS_GEKOZEN
+    typ(o, z, "Centrum")
+    gezocht(o, z, "Centrum")
+    vink(z, "Centrum (wijk, Zwolle)")
+    assert v.samenvatting.text() == "Gebied: Centrum (wijk, Zwolle)" and v.aanmaken.isEnabled()
+    typ(o, z, "Utrecht")
+    gezocht(o, z, "Utrecht")
+    vink(z, "Utrecht (provincie)")
+    vink(z, "Utrecht (gemeente, Utrecht)")
+    assert gekozen_teksten(z) == ["Centrum (wijk, Zwolle)", "Utrecht (provincie)", "Utrecht (gemeente, Utrecht)"]
+    typ(o, z, "Centrum")
+    gezocht(o, z, "Centrum")
+    assert [z.treffers.item(i).checkState() == Qt.CheckState.Checked for i in range(2)] == [False, True]
+    # Verwijderen uit de gekozen lijst
+    z.gekozen_lijst.item(2).setSelected(True)
+    assert z.verwijderen.isEnabled()
+    z.verwijderen.click()
+    assert gekozen_teksten(z) == ["Centrum (wijk, Zwolle)", "Utrecht (provincie)"]
+    # en uitvinken in de treffers
+    vink(z, "Centrum (wijk, Zwolle)", aan=False)
+    assert gekozen_teksten(z) == ["Utrecht (provincie)"]
+    vink(z, "Centrum (wijk, Utrecht)")
+    assert v.samenvatting.text() == "Gebied: 2 gebieden: Utrecht (provincie) en Centrum (wijk, Utrecht)"
+    v.aanmaken.click()
+    klaar(o)
+    assert o.posts() == ["POST"]
+    [lichaam] = o.dienst.aangemaakt
+    assert lichaam["area"] == {
+        "kind": "areas",
+        "areas": [
+            {"type": "provincie", "ref": "PV26", "label": "Utrecht"},
+            {"type": "wijk", "ref": "WK034400", "label": "Centrum", "context": "Utrecht"},
+        ],
+    }
+    [tekst] = o.successen
+    assert "2 gebieden: Utrecht (provincie) en Centrum (wijk, Utrecht)" in tekst
+    pomp(lambda: o.gekozen() == "Stad")
+
+
+def test_niets_gevonden_is_een_gewoon_antwoord():
+    o = zoek_opzet()
+    z = zoeker(o.vul_in(bron=LIJST))
+    typ(o, z, "Xyzzy")
+    gezocht(o, z, "Xyzzy")
+    assert getoond(z) == [] and z.status.text() == gz.NIETS_GEVONDEN
+
+
+@pytest.mark.parametrize(
+    ("antwoord", "verwacht"),
+    [
+        (Response(503, {}, b'{"statusCode":503,"message":"Gebied zoeken is tijdelijk niet beschikbaar"}'),
+         gz.NIET_BESCHIKBAAR),
+        (Response(500, {}, b'{"statusCode":500,"message":"Internal server error"}'), gz.NIET_BESCHIKBAAR),
+        (OSError("verbinding weg"), gz.GEEN_VERBINDING),
+        (Response(200, {}, b'{"items":[]}'), gz.ONVERWACHT),
+        (Response(200, {}, b"<html>"), gz.ONVERWACHT),
+        (Response(302, {"location": "https://elders.example/"}, b""), gz.ONVERWACHT),
+    ],
+)
+def test_een_fout_bij_zoeken_geeft_een_zin_en_het_venster_blijft_bruikbaar(antwoord, verwacht):
+    o = zoek_opzet()
+    v = o.vul_in("Toch", bron=LIJST)
+    z = zoeker(v)
+    typ(o, z, "Centrum")
+    gezocht(o, z, "Centrum")
+    o.dienst.zoek_antwoord = antwoord
+    typ(o, z, "Utrecht")
+    gezocht(o, z, "Utrecht")
+    assert z.status.text() == verwacht and getoond(z) == []
+    assert z.status.textFormat() == Qt.TextFormat.PlainText
+    assert o.meldingen == []
+    v.kies_bron(0)  # de andere bronnen blijven bruikbaar
+    v.aanmaken.click()
+    klaar(o)
+    assert o.dienst.aangemaakt[0]["area"]["kind"] == "shape"
+
+
+def test_429_een_rustige_melding_en_geen_herhaling():
+    o = zoek_opzet()
+    o.dienst.zoek_antwoord = Response(
+        429, {}, b'{"statusCode":429,"message":"Te veel zoekopdrachten, probeer het over een paar seconden opnieuw"}'
+    )
+    z = zoeker(o.vul_in(bron=LIJST))
+    typ(o, z, "Centrum")
+    gezocht(o, z, "Centrum", 1)
+    assert z.status.text() == gz.EVEN_WACHTEN
+    wacht(1.0)
+    assert zoeken(o) == ["Centrum"]  # niet vanzelf opnieuw
+    # Typen tijdens de rust stuurt niets; na de rust één zoekopdracht voor wat er dan staat.
+    o.dienst.zoek_antwoord = None
+    z._rust_tot = time.monotonic() + 2.0
+    for tekst in ("Utr", "Utre", "Utrecht"):
+        typ(o, z, tekst)
+        wacht(0.4)
+    assert zoeken(o) == ["Centrum"]
+    o.voor_typen = 1
+    gezocht(o, z, "Utrecht", 2)
+    wacht(1.0)
+    assert zoeken(o) == ["Centrum", "Utrecht"]
+
+
+def test_429_van_de_nagebootste_dienst_na_30_zoekopdrachten():
+    o = zoek_opzet()
+    z = zoeker(o.vul_in(bron=LIJST))
+    o.dienst._zoek_venster = {"user-1": (time.monotonic(), 30)}
+    typ(o, z, "Centrum")
+    gezocht(o, z, "Centrum")
+    assert z.status.text() == gz.EVEN_WACHTEN
+
+
+def test_lezen_vraagt_geen_schrijftoestemming():
+    o = zoek_opzet(scopes=LEESSCOPES)  # het token heeft geen catalog:write
+    z = zoeker(o.vul_in(bron=LIJST))
+    typ(o, z, "Centrum")
+    gezocht(o, z, "Centrum")
+    assert getoond(z) == ["Centrum (wijk, Utrecht)", "Centrum (wijk, Zwolle)"]
+    assert o.dienst.browser_urls == [] and o.dienst.registraties == 0
+
+
+def test_een_401_wordt_een_keer_stil_ververst():
+    o = zoek_opzet()
+    z = zoeker(o.vul_in(bron=LIJST))
+    def verversingen():
+        return len([u for m, u in o.dienst.aanroepen if u.endswith("/oauth2/token")])
+
+    voor = verversingen()
+    o.dienst.access_tokens.clear()  # het token is verlopen; het refresh token werkt nog
+    typ(o, z, "Centrum")
+    gezocht(o, z, "Centrum")
+    assert getoond(z) == ["Centrum (wijk, Utrecht)", "Centrum (wijk, Zwolle)"]
+    assert verversingen() == voor + 1 and o.dienst.browser_urls == []
+
+
+def test_enter_in_het_zoekveld_zoekt_en_maakt_geen_project():
+    o = zoek_opzet()
+    v = o.vul_in("Stad", bron=LIJST)
+    z = zoeker(v)
+    typ(o, z, "Centrum")
+    gezocht(o, z, "Centrum")
+    vink(z, "Centrum (wijk, Utrecht)")
+    typ(o, z, "Utrecht")
+    z.veld.setFocus()
+    from qgis.PyQt.QtGui import QKeyEvent
+
+    for soort in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
+        QCoreApplication.sendEvent(z.veld, QKeyEvent(soort, Qt.Key.Key_Return, Qt.KeyboardModifier.NoModifier))
+    gezocht(o, z, "Utrecht")
+    wacht(0.3)
+    assert o.posts() == [] and v.stand == "invullen"
+
+
+def test_namen_van_de_dienst_zijn_platte_tekst():
+    o = zoek_opzet()
+    o.dienst.gebieden = [{"type": "wijk", "ref": "WK1", "label": "<b>Vet</b> &amp;", "context": "<i>Stad</i>"}]
+    v = o.vul_in(bron=LIJST)
+    z = zoeker(v)
+    typ(o, z, "Vet")
+    gezocht(o, z, "Vet")
+    assert getoond(z) == ["<b>Vet</b> &amp; (wijk, <i>Stad</i>)"]
+    vink(z, "<b>Vet</b> &amp; (wijk, <i>Stad</i>)")
+    assert v.samenvatting.textFormat() == Qt.TextFormat.PlainText
+    assert z.treffers.item(0).toolTip() == ""
+
+
+def test_hoogstens_500_gebieden():
+    from motomo.api.gebieden import Treffer
+
+    o = zoek_opzet()
+    z = zoeker(o.vul_in(bron=LIJST))
+    for i in range(gz.MAX_GEBIEDEN):
+        assert z.kies(Treffer("buurt", f"BU{i:08d}", f"B{i}", None))
+    typ(o, z, "Centrum")
+    gezocht(o, z, "Centrum")
+    vink(z, "Centrum (wijk, Utrecht)")
+    assert len(z.gekozen()) == gz.MAX_GEBIEDEN
+    assert z.treffers.item(0).checkState() == Qt.CheckState.Unchecked
+    assert z.status.text() == gz.TE_VEEL_GEKOZEN
+
+
+def test_een_onbekend_gebied_bij_aanmaken_blijft_in_het_venster():
+    o = zoek_opzet()
+    v = o.vul_in("Stad", bron=LIJST)
+    z = zoeker(v)
+    typ(o, z, "Centrum")
+    gezocht(o, z, "Centrum")
+    vink(z, "Centrum (wijk, Utrecht)")
+    o.dienst.gebieden = []  # intussen niet meer in de gebiedstabel
+    v.aanmaken.click()
+    klaar(o)
+    assert v.isVisible() and v.melding.text().startswith("Onbekend gebied: wijk WK034400.")
+    assert gekozen_teksten(z) == ["Centrum (wijk, Utrecht)"]
+
+
+def test_het_dock_sluiten_tijdens_het_zoeken_sluit_het_venster_zonder_crash():
+    o = zoek_opzet()
+    o.dienst.zoek_vertraging_s = {"Centrum": 0.5}
+    v = o.vul_in(bron=LIJST)
+    z = zoeker(v)
+    typ(o, z, "Centrum")
+    pomp(lambda: z.bezig)
+    o.tab.annuleer()
+    assert o.tab.nieuw_venster is None and dicht(v)
+    wacht(1.0)
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    wacht(0.2)
+    assert o.posts() == []
+
+
+def test_na_het_sluiten_van_het_venster_geen_zoekopdracht_meer():
+    o = zoek_opzet()
+    v = o.vul_in(bron=LIJST)
+    z = zoeker(v)
+    typ(o, z, "Centrum")
+    v.reject()  # dicht vóór de pauze om is
+    wacht(gebied_zoeker.PAUZE_MS / 1000 * 3)
+    assert zoeken(o) == []
+
+
+def test_een_fout_in_de_zoekfunctie_laat_het_venster_niet_hangen(monkeypatch):
+    o = zoek_opzet()
+    v = o.vul_in(bron=LIJST)
+    z = zoeker(v)
+    monkeypatch.setattr(gebied_zoeker.gz, "treffer_tekst", lambda t: 1 / 0)
+    typ(o, z, "Centrum")
+    pomp(lambda: "Centrum" in o.dienst.zoekopdrachten and not z.bezig)
+    assert z.status.text() == gz.MISLUKT_IN_PLUGIN
+    assert v.stand == "invullen" and z.isEnabled()
