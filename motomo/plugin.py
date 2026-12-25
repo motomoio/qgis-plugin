@@ -41,6 +41,7 @@ class MotomoPlugin:
             self.iface.mainWindow(),
             succes=self._succes,
             kaartbrug=self.iface.layerTreeCanvasBridge,
+            kaart=self._kaart,
         )
         self.iface.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.dock)
         QgsProject.instance().readProject.connect(self._project_geopend)
@@ -57,6 +58,11 @@ class MotomoPlugin:
 
     def _kaartbeeld(self):
         return kaartbeeld_wgs84(self.iface.mapCanvas())
+
+    def _kaart(self):
+        """De kaart van QGIS, of None (een iface zonder kaart, zoals in de tests)."""
+        kaart = getattr(self.iface, "mapCanvas", None)
+        return kaart() if kaart is not None else None
 
     def _toon_op_kaart(self, extent):
         zoom_naar_wgs84(self.iface.mapCanvas(), extent)

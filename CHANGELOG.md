@@ -2,6 +2,25 @@
 
 Het formaat volgt [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/); versies volgen [SemVer](https://semver.org/lang/nl/).
 
+## 0.1.8
+
+- Mijn projecten: met "Nieuw project…" maak je een project vanuit QGIS. Je geeft een naam, eventueel een omschrijving,
+  en kiest als gebied het kaartbeeld (ook als de kaart gedraaid is: dan het gedraaide vlak) of de geselecteerde vlakken
+  van een laag. De plugin rekent de vorm om naar WGS84 met de transformatie-instellingen van je project, meet het
+  oppervlak op de ellipsoïde en toont dat na het aanmaken. Daarna ververst Mijn projecten en staat het nieuwe project
+  gekozen; entiteiten voeg je toe vanuit het Register.
+- Het venster is niet modaal: je kunt met het venster open nog zoomen of vlakken selecteren. Wat er staat op het moment
+  dat je op Aanmaken klikt, telt.
+- Wat motomo niet zou aannemen, gaat niet weg: een laag zonder selectie, lijnen of punten in plaats van vlakken, een
+  laag of kaart zonder geldig coördinatenstelsel, een ongeldig vlak, een vorm zonder oppervlak of buiten het bereik van
+  WGS84, en een vorm boven de grens van motomo (40.000 punten, 900 kB). Je krijgt dan een melding in het venster, met
+  wat je kunt doen (bijvoorbeeld vereenvoudigen); de plugin verandert de vorm niet zelf.
+- Weigert motomo het project, dan blijft het venster open met de melding; laat je abonnement het niet toe, dan staat er
+  een knop "Naar je abonnement". Komt er geen of geen duidelijk antwoord, dan zegt de plugin dat het niet zeker is,
+  sluit hij het venster en ververst hij Mijn projecten; hij probeert het niet zelf opnieuw, zodat er geen tweede
+  project komt. Sluit je het dock of log je uit met het venster open, dan gaat het dicht en wordt er niets verstuurd.
+- De eerste keer vraagt de plugin toestemming om je catalogus te wijzigen (zie 0.1.5).
+
 ## 0.1.7
 
 - Mijn projecten: kies een entiteit in een project en klik op "Loskoppelen…". De plugin vraagt eerst aan motomo wat
