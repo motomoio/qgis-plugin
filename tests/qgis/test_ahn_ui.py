@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 from fakes import json_response
 from qgis.core import QgsProject
+from qgis.PyQt import sip
 from test_ahn_task import ACCEPTEERD, LINK, geotiff
 from test_projects_tab import Opzet, Routes, pomp
 
@@ -127,7 +128,9 @@ def test_gelukt_met_project_gebied_netwerk_buiten_de_hoofdthread(tmp_path):
     d.aanvragen.click()
     pomp(lambda: not o.tab.ahn_bezig, 10)
 
-    assert not d.isVisible()  # de dienst nam de aanvraag aan: het venster sluit
+    # De dienst nam de aanvraag aan: het venster sluit en ruimt zich op (deleteLater). Of dat opruimen al liep,
+    # hangt af van hoeveel rondes `pomp` nodig had tot de download klaar was (#4456).
+    assert sip.isdeleted(d) or not d.isVisible()
     assert [m for m, *_ in routes.raster_calls] == ["POST", "GET"]
     assert all(t is not threading.main_thread() for t in routes.raster_threads)
     assert routes.raster_calls[0][2]["Authorization"] == "Bearer t"
