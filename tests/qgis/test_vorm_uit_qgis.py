@@ -114,7 +114,8 @@ def test_een_kaartbeeld_buiten_wat_wgs84_kan_geeft_een_melding():
     mercator = QgsCoordinateReferenceSystem("EPSG:3857")
     with pytest.raises(np.GebiedFout) as gevangen:
         vorm.uit_kaartbeeld(kaart(QgsRectangle(-4e7, -3e7, 4e7, 3e7), crs=mercator), CONTEXT)
-    assert gevangen.value.message in (np.BUITEN_WGS84, vorm.OMREKENEN_MISLUKT)
+    # Bij het omrekenen slaat de lengte om (3.44 en 4.4): de sprong over de datumgrens houdt hem tegen.
+    assert gevangen.value.message == np.BUITEN_WGS84
 
 
 # -- de geselecteerde vlakken ------------------------------------------------------------------------------------
@@ -236,3 +237,40 @@ def test_te_veel_punten_geeft_de_melding_met_vereenvoudigen():
 def test_oppervlak_is_ellipsoidisch_in_km2():
     geometrie = QgsGeometry.fromWkt("POLYGON((5 52,5.01 52,5.01 52.01,5 52.01,5 52))")
     assert vorm.oppervlak_km2(geometrie, CONTEXT) == pytest.approx(0.6857 * 1.1132, rel=0.01)
+
+
+# -- reviewronde -------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("waarde", [None, float("nan"), float("inf"), "x"])
+def test_een_ongeldige_coordinaat_na_het_omrekenen_meldt_dat_het_omrekenen_mislukte(monkeypatch, waarde):
+    ring = [[5.0, 52.0], [waarde, 52.0], [5.1, 52.1], [5.0, 52.0]]
+    monkeypatch.setattr(vorm, "_als_geojson", lambda _g: {"type": "Polygon", "coordinates": [ring]})
+    with pytest.raises(np.GebiedFout) as gevangen:
+        vorm.uit_kaartbeeld(kaart(QgsRectangle(150000, 460000, 160000, 467500)), CONTEXT)
+    assert gevangen.value.message == vorm.OMREKENEN_MISLUKT
+
+
+def test_een_te_grote_selectie_wordt_geweigerd_voor_het_samenvoegen(monkeypatch):
+    assert vorm.MAX_VOORAF == 10 * np.MAX_PUNTEN
+    samengevoegd = []
+    echt = vorm._samenvoegen
+    monkeypatch.setattr(vorm, "MAX_VOORAF", 14)
+    monkeypatch.setattr(vorm, "_samenvoegen", lambda vlakken: samengevoegd.append(vlakken) or echt(vlakken))
+    lg = laag(wkts=[vierkant(150000, 460000), vierkant(151000, 460000), vierkant(160000, 470000)])
+    lg.selectAll()
+    with pytest.raises(np.GebiedFout) as gevangen:
+        vorm.uit_selectie(lg, CONTEXT)
+    assert gevangen.value.message == vorm.SELECTIE_TE_GROOT.format(punten="15", max="40.000", laag="Gemeenten")
+    assert samengevoegd == []
+    lg.selectByIds([1, 2])  # 10 posities: onder de grens, dus samenvoegen zoals altijd
+    assert vorm.uit_selectie(lg, CONTEXT).area["geometry"]["type"] == "Polygon"
+    assert len(samengevoegd) == 1
+
+
+def test_de_tips_noemen_geen_menupad():
+    tips = (vorm.ONGELDIG, vorm.ONGELDIG_EEN, vorm.SELECTIE_TE_GROOT, vorm.KAART_ZONDER_CRS, vorm.LAAG_ZONDER_CRS)
+    for tekst in tips:
+        assert ">" not in tekst
+    assert "Herstel de geometrie" in vorm.ONGELDIG and "Herstel de geometrie" in vorm.ONGELDIG_EEN
+    assert "Vereenvoudig de vlakken" in vorm.SELECTIE_TE_GROOT

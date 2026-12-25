@@ -43,18 +43,19 @@ BUITEN_WGS84 = (
     "gebied van een project zijn. Kies een kleiner gebied."
 )
 TE_VEEL_PUNTEN = (
-    "Deze vorm heeft {punten} punten; motomo neemt er hooguit {max} aan. Vereenvoudig hem eerst, bijvoorbeeld met "
-    "Vector > Geometrie > Vereenvoudigen, of kies minder vlakken."
+    "Deze vorm heeft {punten} punten; motomo neemt er hooguit {max} aan. Vereenvoudig de vlakken eerst (minder "
+    "punten), of kies minder vlakken."
 )
 TE_GROOT = (
-    "Deze vorm is te groot om te versturen (meer dan 900 kB). Vereenvoudig hem eerst, bijvoorbeeld met "
-    "Vector > Geometrie > Vereenvoudigen, of kies minder vlakken."
+    "Deze vorm is te groot om te versturen (meer dan 900 kB). Vereenvoudig de vlakken eerst (minder punten), of kies "
+    "minder vlakken."
 )
 
 NIETS_AANGEMAAKT = "Er is geen project aangemaakt."
 ONZEKER = (
-    "Het is niet zeker of het project is aangemaakt: motomo gaf geen bruikbaar antwoord. Mijn projecten wordt "
-    "ververst; kijk daar of het erbij staat voordat je het opnieuw probeert."
+    "Het is niet zeker of het project is aangemaakt: motomo gaf geen bruikbaar antwoord. Kijk eerst in Mijn projecten "
+    "of het er staat (staat het er nog niet, klik dan over een paar seconden op Vernieuwen) voordat je het opnieuw "
+    "probeert; anders kan het project er twee keer komen."
 )
 AFGEBROKEN = "Afgebroken. Of het project is aangemaakt, zie je in Mijn projecten."
 TE_VEEL = "motomo krijgt nu te veel verzoeken. Wacht even en probeer het opnieuw. " + NIETS_AANGEMAAKT
@@ -70,6 +71,10 @@ EIGEN_ZIN = {
     422: "motomo nam dit gebied niet aan.",
 }
 GEWEIGERD = "motomo weigerde het project (status {status})."
+# Een 503 met deze codes komt uit het voorbereiden van het gebied, vóór de transactie van het project: er is zeker
+# niets gemaakt (`project-area-refs.service.ts:50` en `project-shape-capture.ts:61`, via `prepareArea` in
+# catalog-projects.service.ts). Elke andere 5xx is onzeker.
+VOOR_DE_TRANSACTIE = frozenset({"AREA_UNAVAILABLE", "shape_unavailable"})
 
 
 class GebiedFout(Exception):
@@ -228,7 +233,10 @@ def weigering(fout: BaseException) -> Weigering:
         return Weigering(fout.message)
     if not isinstance(fout, ApiError):
         return Weigering(ONZEKER, onzeker=True)
-    if fout.status == 0 or fout.status >= 500 or fout.status < 400 or fout.code == GEEN_BEVESTIGING:
+    voor_de_transactie = fout.status == 503 and fout.code in VOOR_DE_TRANSACTIE
+    if fout.status == 0 or (fout.status >= 500 and not voor_de_transactie) or fout.status < 400:
+        return Weigering(ONZEKER, onzeker=True)
+    if fout.code == GEEN_BEVESTIGING:
         return Weigering(ONZEKER, onzeker=True)
     if fout.status == 429:
         return Weigering(TE_VEEL)

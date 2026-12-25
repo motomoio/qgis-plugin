@@ -11,6 +11,7 @@ een ongeldig vlak of een te grote vorm krijgt een melding, zodat het gebied is w
 from __future__ import annotations
 
 import json
+import math
 
 from qgis.core import (
     Qgis,
@@ -18,13 +19,14 @@ from qgis.core import (
     QgsCoordinateTransform,
     QgsCoordinateTransformContext,
     QgsDistanceArea,
+    QgsFeatureRequest,
     QgsGeometry,
     QgsMapSettings,
     QgsPointXY,
     QgsVectorLayer,
 )
 
-from .nieuw_project import Gebied, GebiedFout, vorm
+from .nieuw_project import MAX_PUNTEN, Gebied, GebiedFout, vorm
 
 WGS84 = "EPSG:4326"
 ELLIPSOIDE = "EPSG:7030"  # WGS 84: de vorm is al omgerekend naar EPSG:4326
@@ -37,25 +39,31 @@ VLAK = "1 vlak uit {laag}"
 
 GEEN_KAARTBEELD = "Het kaartbeeld is niet te bepalen; zoom de kaart naar het gebied en probeer het opnieuw."
 KAART_ZONDER_CRS = (
-    "De kaart heeft geen geldig coördinatenstelsel, dus de plugin kan het kaartbeeld niet omrekenen. Stel het in bij "
-    "Project > Eigenschappen > CRS."
+    "De kaart heeft geen geldig coördinatenstelsel, dus de plugin kan het kaartbeeld niet omrekenen. Stel eerst het "
+    "coördinatenstelsel van het project in."
 )
 GEEN_LAAG = "Kies een laag met vlakken."
 GEEN_VECTORLAAG = "{laag} is geen vectorlaag. Kies een laag met vlakken."
 GEEN_VLAKKEN = "{laag} heeft {soort}, geen vlakken. Kies een laag met vlakken (polygonen)."
 LAAG_ZONDER_CRS = (
-    "{laag} heeft geen geldig coördinatenstelsel, dus de plugin kan de vlakken niet omrekenen. Stel het in bij "
-    "Laageigenschappen > Bron."
+    "{laag} heeft geen geldig coördinatenstelsel, dus de plugin kan de vlakken niet omrekenen. Stel eerst het "
+    "coördinatenstelsel van de laag in."
 )
 GEEN_SELECTIE = "Selecteer eerst een of meer vlakken in {laag}."
 ONGELDIG_EEN = (
-    "Een van de geselecteerde vlakken in {laag} is ongeldig (bijvoorbeeld een rand die zichzelf snijdt). Herstel het "
-    "eerst, bijvoorbeeld met Vector > Geometrie > Geometrieën herstellen, of selecteer alleen geldige vlakken."
+    "Een van de geselecteerde vlakken in {laag} is ongeldig (bijvoorbeeld een rand die zichzelf snijdt). Herstel de "
+    "geometrie eerst, of selecteer alleen geldige vlakken."
 )
 ONGELDIG = (
     "{aantal} van de geselecteerde vlakken in {laag} zijn ongeldig (bijvoorbeeld een rand die zichzelf snijdt). "
-    "Herstel ze eerst, bijvoorbeeld met Vector > Geometrie > Geometrieën herstellen, of selecteer alleen geldige "
-    "vlakken."
+    "Herstel de geometrie eerst, of selecteer alleen geldige vlakken."
+)
+# Vóór het samenvoegen op de hoofdthread: een selectie ver boven de grens van de dienst wordt toch geweigerd, en
+# samenvoegen kost dan lang. Ruim, omdat samenvoegen gedeelde randen wegneemt.
+MAX_VOORAF = 10 * MAX_PUNTEN
+SELECTIE_TE_GROOT = (
+    "De geselecteerde vlakken in {laag} hebben samen {punten} punten; motomo neemt er hooguit {max} aan. Vereenvoudig "
+    "de vlakken eerst (minder punten), of kies minder vlakken."
 )
 ALLEEN_LEEG = "De geselecteerde vlakken in {laag} hebben geen geometrie. Selecteer vlakken met een vorm."
 OMREKENEN_MISLUKT = (
@@ -64,6 +72,10 @@ OMREKENEN_MISLUKT = (
 )
 SAMENVOEGEN_MISLUKT = "De geselecteerde vlakken konden niet worden samengevoegd. Selecteer minder of andere vlakken."
 VLAKSOORT = "vlakken"
+
+
+def _duizendtal(n: int) -> str:
+    return f"{n:,}".replace(",", ".")
 
 
 def oppervlak_km2(geometrie: QgsGeometry, context: QgsCoordinateTransformContext) -> float:
@@ -87,16 +99,39 @@ def _naar_wgs84(geometrie: QgsGeometry, bron: QgsCoordinateReferenceSystem, cont
     return uit
 
 
+def _als_geojson(geometrie: QgsGeometry) -> dict:
+    """De vorm als GeoJSON-dict; een tekst die geen JSON is (een oneindige coördinaat) geeft OMREKENEN_MISLUKT."""
+    try:
+        data = json.loads(geometrie.asJson())
+    except ValueError:
+        raise GebiedFout(OMREKENEN_MISLUKT) from None
+    if not isinstance(data, dict):
+        raise GebiedFout(OMREKENEN_MISLUKT)
+    return data
+
+
+def _alleen_eindige_getallen(waarde) -> bool:
+    """Of elke coördinaat een eindig getal is; `null` (zo schrijft JSON een NaN) of een tekst niet."""
+    if isinstance(waarde, list):
+        return all(_alleen_eindige_getallen(w) for w in waarde)
+    return isinstance(waarde, (int, float)) and not isinstance(waarde, bool) and math.isfinite(waarde)
+
+
 def _gebied(geometrie: QgsGeometry, beschrijving: str, context) -> Gebied:
     """De omgerekende vorm als `Gebied`; `vorm` rondt af op zes decimalen en houdt de grenzen van de dienst aan."""
     if geometrie.isNull() or geometrie.isEmpty():
         raise GebiedFout(OMREKENEN_MISLUKT)
-    try:
-        data = json.loads(geometrie.asJson())
-    except ValueError:  # een oneindige of ongeldige coördinaat na het omrekenen
-        raise GebiedFout(OMREKENEN_MISLUKT) from None
+    data = _als_geojson(geometrie)
+    coordinaten = data.get("coordinates")
+    if not isinstance(coordinaten, list) or not _alleen_eindige_getallen(coordinaten):
+        # Een ongeldige coördinaat komt van het omrekenen, niet van de vorm die de gebruiker koos.
+        raise GebiedFout(OMREKENEN_MISLUKT)
     km2 = oppervlak_km2(geometrie, context)
     return vorm(data, beschrijving, km2)
+
+
+def _samenvoegen(vlakken: list[QgsGeometry]) -> QgsGeometry:
+    return QgsGeometry.unaryUnion(vlakken) if len(vlakken) > 1 else QgsGeometry(vlakken[0])
 
 
 def uit_kaartbeeld(instellingen: QgsMapSettings | None, context: QgsCoordinateTransformContext) -> Gebied:
@@ -145,23 +180,25 @@ def uit_selectie(laag, context: QgsCoordinateTransformContext) -> Gebied:
         raise GebiedFout(LAAG_ZONDER_CRS.format(laag=naam))
     if laag.selectedFeatureCount() == 0:
         raise GebiedFout(GEEN_SELECTIE.format(laag=naam))
-    vlakken: list[QgsGeometry] = []
-    ongeldig = 0
-    for feature in laag.getSelectedFeatures():
+    gelezen: list[QgsGeometry] = []
+    posities = 0
+    for feature in laag.getSelectedFeatures(QgsFeatureRequest().setNoAttributes()):
         geometrie = feature.geometry()
         if geometrie is None or geometrie.isNull() or geometrie.isEmpty():
             continue
-        if not geometrie.isGeosValid():
-            ongeldig += 1
-            continue
-        vlakken.append(geometrie)
+        gelezen.append(geometrie)
+        posities += geometrie.constGet().nCoordinates()
+    if posities > MAX_VOORAF:
+        raise GebiedFout(SELECTIE_TE_GROOT.format(laag=naam, punten=_duizendtal(posities), max=_duizendtal(MAX_PUNTEN)))
+    vlakken = [g for g in gelezen if g.isGeosValid()]
+    ongeldig = len(gelezen) - len(vlakken)
     if ongeldig == 1:
         raise GebiedFout(ONGELDIG_EEN.format(laag=naam))
     if ongeldig:
         raise GebiedFout(ONGELDIG.format(aantal=ongeldig, laag=naam))
     if not vlakken:
         raise GebiedFout(ALLEEN_LEEG.format(laag=naam))
-    samen = QgsGeometry.unaryUnion(vlakken) if len(vlakken) > 1 else QgsGeometry(vlakken[0])
+    samen = _samenvoegen(vlakken)
     if samen.isNull() or samen.isEmpty():
         raise GebiedFout(SAMENVOEGEN_MISLUKT)
     if samen.constGet() is not None and samen.constGet().hasCurvedSegments():

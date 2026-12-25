@@ -395,3 +395,40 @@ def test_de_nepdienst_maakt_een_project_zoals_main():
     dienst.access_tokens["lees"] = {"data:read"}
     antwoord = dienst.request("POST", URL, {"Authorization": "Bearer lees"}, lichaam)
     assert antwoord.status == 403 and len(dienst.projecten) == 1
+
+
+# -- reviewronde -------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("code", "tekst"),
+    [
+        ("AREA_UNAVAILABLE", "De gebiedstabel is nu niet te lezen. Probeer het later opnieuw."),
+        ("shape_unavailable", "De vorm kon nu niet worden verwerkt. Probeer het later opnieuw."),
+    ],
+)
+def test_een_503_met_code_van_voor_de_transactie_is_een_weigering_met_de_tekst_van_de_dienst(code, tekst):
+    # AREA_UNAVAILABLE en shape_unavailable komen uit `prepare` (project-area-refs.service.ts:50,
+    # project-shape-capture.ts:61), vóór de transactie van het project: er is zeker niets gemaakt.
+    w = np.weigering(fout(503, code, tekst))
+    assert not w.onzeker
+    assert w.tekst == tekst + " " + np.NIETS_AANGEMAAKT
+    assert np.bereikte_de_dienst(fout(503, code, tekst)) is False
+
+
+@pytest.mark.parametrize("code", [None, "PROJECT_INVALID", "DATABASE_FULL"])
+def test_een_5xx_zonder_code_van_voor_de_transactie_blijft_onzeker(code):
+    assert np.weigering(fout(503, code, "x")).onzeker
+    assert np.weigering(fout(500, code, "x")).onzeker
+
+
+def test_de_tips_noemen_geen_menupad():
+    for tekst in (np.TE_VEEL_PUNTEN, np.TE_GROOT, np.EIGEN_ZIN[413]):
+        assert ">" not in tekst
+    assert "Vereenvoudig" in np.TE_VEEL_PUNTEN and "Vereenvoudig" in np.TE_GROOT
+
+
+def test_onzeker_zegt_eerst_in_mijn_projecten_kijken_voor_opnieuw_proberen():
+    assert "Kijk eerst in Mijn projecten" in np.ONZEKER
+    assert "Vernieuwen" in np.ONZEKER
+    assert "voordat je het opnieuw probeert" in np.ONZEKER

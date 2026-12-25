@@ -1048,7 +1048,8 @@ class ProjectsTab(QWidget):
         self.nieuw_stand = "invullen"
         self._knoppen_bijwerken()
         self.nieuw_venster = open_venster(
-            self._maak_project, self._open_url, links.abonnement_url(), self._kaart, self, self._nieuw_venster_dicht
+            lambda invoer: self._nieuw_afgeschermd(self._maak_project, invoer),
+            self._open_url, links.abonnement_url(), self._kaart, self, self._nieuw_venster_dicht
         )
 
     def _nieuw_venster_dicht(self, venster: NieuwProjectVenster) -> None:
@@ -1075,23 +1076,25 @@ class ProjectsTab(QWidget):
             if venster is not None:
                 venster.fout(np.MISLUKT_IN_PLUGIN)
             return
-        self.nieuw_stand = "schrijven"
-        self._knoppen_bijwerken()
-        client, lichaam = self._client, np.lichaam(invoer)
         try:
+            client, lichaam = self._client, np.lichaam(invoer)
+            # Pas vlak vóór `start`: een fout hiervoor laat geen stand "schrijven" achter zonder aanvraag.
+            self.nieuw_stand = "schrijven"
             self._schrijven.start(
                 "motomo: project maken",
                 lambda: catalog.create_project(client, lichaam),
                 lambda fout, project: self._nieuw_afgeschermd(self._project_gemaakt, invoer, fout, project),
             )
         except Exception as fout:
-            # De aanroep is niet gestart: er is niets verstuurd, het venster blijft open.
+            # De aanroep is niet gestart: er is niets verstuurd, het venster blijft open en is weer te gebruiken.
             QgsMessageLog.logMessage(
                 f"nieuw project niet gestart: {type(fout).__name__}", "motomo", Qgis.MessageLevel.Warning
             )
             self.nieuw_stand = "invullen"
-            self._knoppen_bijwerken()
-            venster.fout(np.MISLUKT_IN_PLUGIN)
+            afgeschermd(self._knoppen_bijwerken)
+            afgeschermd(venster.fout, np.MISLUKT_IN_PLUGIN)
+            return
+        afgeschermd(self._knoppen_bijwerken)  # de aanvraag loopt al: een fout hier mag haar niet stoppen
 
     def _project_gemaakt(self, invoer: np.Invoer, fout: BaseException | None, project) -> None:
         if self.nieuw_stand != "schrijven":

@@ -18,7 +18,7 @@ from nepdienst import LEESSCOPES, NepDienst
 from qgis.core import QgsCoordinateReferenceSystem as Crs
 from qgis.core import QgsFeature, QgsGeometry, QgsMapSettings, QgsProject, QgsRectangle, QgsVectorLayer
 from qgis.PyQt import sip
-from qgis.PyQt.QtCore import QCoreApplication, QEvent, QSize, Qt
+from qgis.PyQt.QtCore import QCoreApplication, QEvent, QObject, QSize, Qt, pyqtSignal
 from qgis.PyQt.QtWidgets import QWidget
 
 from motomo import config
@@ -95,19 +95,32 @@ class DraadDienst(NepDienst):
         return antwoord
 
 
-class Kaart:
-    """Net genoeg van QgsMapCanvas: de instellingen van het kaartbeeld."""
+class Kaart(QObject):
+    """Net genoeg van QgsMapCanvas: de instellingen van het kaartbeeld, de actieve laag en de signalen bij zoomen en
+    draaien."""
+
+    extentsChanged = pyqtSignal()
+    rotationChanged = pyqtSignal(float)
 
     def __init__(self, extent=None, rotatie=0.0):
+        super().__init__()
         extent = extent if extent is not None else QgsRectangle(150000, 460000, 160000, 467500)
         self.instellingen = QgsMapSettings()
         self.instellingen.setDestinationCrs(Crs("EPSG:28992"))
         self.instellingen.setOutputSize(QSize(400, 300))
         self.instellingen.setExtent(extent)
         self.instellingen.setRotation(rotatie)
+        self.actief = None
 
     def mapSettings(self):
         return self.instellingen
+
+    def currentLayer(self):
+        return self.actief
+
+    def zoom(self, extent):
+        self.instellingen.setExtent(extent)
+        self.extentsChanged.emit()
 
 
 OPZETTEN: list = []
@@ -623,3 +636,177 @@ def test_lichaam_is_compacte_json():
     [body] = gezien
     assert b", " not in body and b": " not in body
     assert json.loads(body)["name"] == "Nieuw"
+
+
+# -- reviewronde: wat het venster verstuurt ------------------------------------------------------------------------
+
+
+def test_met_een_selectie_staan_de_geselecteerde_vlakken_standaard_gekozen_en_enter_verstuurt_die():
+    laag(wkts=[vierkant(150000, 460000), vierkant(160000, 470000)])
+    o = Opzet()
+    v = o.open()
+    assert v.gekozen_bron() is v.bronnen[1]
+    assert v.samenvatting.text() == "Gebied: 2 geselecteerde vlakken uit Gemeenten"
+    v.naam.setText("Selectie")
+    v.aanmaken.click()  # zoals Enter: Aanmaken is de standaardknop
+    klaar(o)
+    [lichaam] = o.dienst.aangemaakt
+    assert lichaam["area"]["geometry"]["type"] == "MultiPolygon"
+
+
+def test_zonder_selectie_staat_het_kaartbeeld_gekozen_met_de_regel_erbij():
+    laag(wkts=[vierkant(150000, 460000)], selecteer=False)
+    o = Opzet()
+    v = o.open()
+    assert v.gekozen_bron() is v.bronnen[0]
+    assert v.samenvatting.text().startswith("Gebied: het kaartbeeld (ongeveer 75")
+
+
+def test_de_actieve_laag_gaat_voor():
+    laag(wkts=[vierkant(150000, 460000)], naam="Eerste")
+    tweede = laag(wkts=[vierkant(160000, 470000)], naam="Tweede")
+    o = Opzet()
+    o.kaart.actief = tweede
+    v = o.open()
+    assert v.bronnen[1].laag() is tweede
+    assert v.samenvatting.text() == "Gebied: 1 geselecteerd vlak uit Tweede"
+
+
+def test_de_regel_loopt_mee_met_selectie_kaartbeeld_en_bronkeuze():
+    lg = laag(wkts=[vierkant(150000, 460000), vierkant(160000, 470000)])
+    o = Opzet()
+    v = o.open()
+    lg.selectByIds([1])
+    assert v.samenvatting.text() == "Gebied: 1 geselecteerd vlak uit Gemeenten"
+    lg.removeSelection()
+    assert v.samenvatting.text() == "Gebied: nog geen vlakken geselecteerd in Gemeenten"
+    v.kies_bron(0)
+    voor = v.samenvatting.text()
+    assert voor.startswith("Gebied: het kaartbeeld")
+    o.kaart.zoom(QgsRectangle(150000, 460000, 152000, 461500))
+    assert v.samenvatting.text().startswith("Gebied: het kaartbeeld (ongeveer 3,0 km²")
+    o.kaart.instellingen.setRotation(20)
+    o.kaart.rotationChanged.emit(20.0)
+    assert v.samenvatting.text().startswith("Gebied: het (gedraaide) kaartbeeld")
+
+
+def test_de_keuzelijst_volgt_de_selectie_tot_de_gebruiker_zelf_kiest():
+    wegen = laag(soort="LineString", wkts=["LINESTRING(150000 460000,151000 461000)"], naam="Wegen", selecteer=False)
+    gemeenten = laag(wkts=[vierkant(150000, 460000)], selecteer=False)
+    buurten = laag(wkts=[vierkant(160000, 470000)], naam="Buurten", selecteer=False)
+    o = Opzet()
+    v = o.vul_in(bron=1)
+    v.bronnen[1]._lijst.setLayer(wegen)  # zoals de lijst zelf de eerste laag kiest
+    gemeenten.selectAll()
+    assert v.bronnen[1].laag() is gemeenten
+    assert v.samenvatting.text() == "Gebied: 1 geselecteerd vlak uit Gemeenten"
+    v.bronnen[1].kies_laag(gemeenten)  # de gebruiker kiest zelf
+    buurten.selectAll()
+    assert v.bronnen[1].laag() is gemeenten  # nu niet meer volgen
+
+
+def test_verdwijnt_de_gekozen_laag_dan_zegt_de_regel_dat_en_staat_aanmaken_uit():
+    gemeenten = laag(wkts=[vierkant(150000, 460000)])
+    andere = laag(wkts=[vierkant(160000, 470000)], naam="Andere")
+    o = Opzet()
+    v = o.vul_in(bron=1)
+    v.bronnen[1].kies_laag(gemeenten)
+    QgsProject.instance().removeMapLayer(gemeenten.id())
+    QCoreApplication.processEvents()
+    assert v.samenvatting.text() == "Gebied: " + venster_mod.LAAG_WEG.format(laag="Gemeenten")
+    assert not v.aanmaken.isEnabled()
+    v._aanmaken()
+    assert o.posts() == []
+    v.bronnen[1].kies_laag(andere)
+    assert v.aanmaken.isEnabled()
+    assert v.samenvatting.text() == "Gebied: 1 geselecteerd vlak uit Andere"
+
+
+# -- reviewronde: niets blijft hangen -----------------------------------------------------------------------------
+
+
+def test_een_fout_voor_het_starten_laat_het_venster_niet_op_bezig_hangen(monkeypatch):
+    class Kapot:
+        def __getattr__(self, naam):
+            return getattr(np, naam)
+
+        @staticmethod
+        def lichaam(_invoer):
+            raise RuntimeError("Bearer geheim")
+
+    monkeypatch.setattr(projects_tab, "np", Kapot())
+    o = Opzet()
+    v = o.vul_in()
+    v.aanmaken.click()
+    assert o.tab.nieuw_stand == "invullen" and v.stand == "invullen"
+    assert v.melding.text() == np.MISLUKT_IN_PLUGIN and v.aanmaken.isEnabled()
+    wacht(0.2)
+    assert o.posts() == []
+    v.reject()  # het venster is gewoon te sluiten
+    pomp(lambda: o.tab.nieuw_stand == "rust")
+    assert o.tab.nieuw_project.isEnabled()
+
+
+def test_een_fout_bij_het_bijwerken_van_de_knoppen_laat_niets_hangen():
+    o = Opzet()
+    v = o.vul_in()
+    echt = o.tab._knoppen_bijwerken
+
+    def kapot():
+        if o.tab.nieuw_stand == "schrijven":
+            raise RuntimeError("kapot")
+        echt()
+
+    o.tab._knoppen_bijwerken = kapot
+    v.aanmaken.click()
+    pomp(lambda: o.tab.nieuw_stand != "schrijven")
+    pomp(lambda: o.tab.nieuw_stand == "rust" and not o.tab.bezig)
+    assert o.tab.nieuw_venster is None and dicht(v)
+    assert o.posts() == ["POST"]
+    o.tab._knoppen_bijwerken = echt
+    echt()
+    assert o.tab.nieuw_project.isEnabled()
+
+
+# -- reviewronde: weigeringen door het tabblad heen ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("status", "lichaam", "verwacht"),
+    [
+        (409, b'{"statusCode":409,"message":"Conflict","error":"Conflict"}', np.EIGEN_ZIN[409]),
+        (413, b"<html><body>request entity too large</body></html>", np.EIGEN_ZIN[413]),
+        (422, b'{"statusCode":422,"message":"Unprocessable Entity"}', np.EIGEN_ZIN[422]),
+        (
+            503,
+            b'{"statusCode":503,"error":"Service Unavailable","code":"AREA_UNAVAILABLE",'
+            b'"message":"De gebiedstabel is nu niet te lezen. Probeer het later opnieuw."}',
+            "De gebiedstabel is nu niet te lezen. Probeer het later opnieuw.",
+        ),
+        (
+            503,
+            b'{"code":"shape_unavailable","message":"De vorm kon nu niet worden verwerkt. Probeer het later opnieuw."}',
+            "De vorm kon nu niet worden verwerkt. Probeer het later opnieuw.",
+        ),
+    ],
+)
+def test_een_weigering_door_het_tabblad_heen_blijft_in_het_venster(status, lichaam, verwacht):
+    o = Opzet()
+    o.dienst.maak_antwoord = Response(status, {}, lichaam)
+    v = o.vul_in("Bewaard", "Mijn omschrijving")
+    v.aanmaken.click()
+    klaar(o)
+    assert v.isVisible() and o.tab.nieuw_venster is v
+    assert v.melding.text() == verwacht + " " + np.NIETS_AANGEMAAKT
+    assert v.naam.text() == "Bewaard" and v.omschrijving.toPlainText() == "Mijn omschrijving"
+    assert v.aanmaken.isEnabled() and o.meldingen == [] and o.successen == []
+    assert o.laden() == 1  # er is niets gemaakt: geen verversing nodig
+
+
+def test_een_5xx_zonder_code_is_onzeker():
+    o = Opzet()
+    o.dienst.maak_antwoord = Response(503, {}, b'{"statusCode":503,"message":"Service Unavailable"}')
+    v = o.vul_in()
+    v.aanmaken.click()
+    klaar(o)
+    assert o.meldingen == [np.ONZEKER] and dicht(v)

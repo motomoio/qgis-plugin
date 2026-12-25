@@ -9,16 +9,23 @@ Het formaat volgt [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/); vers
   van een laag. De plugin rekent de vorm om naar WGS84 met de transformatie-instellingen van je project, meet het
   oppervlak op de ellipsoïde en toont dat na het aanmaken. Daarna ververst Mijn projecten en staat het nieuwe project
   gekozen; entiteiten voeg je toe vanuit het Register.
-- Het venster is niet modaal: je kunt met het venster open nog zoomen of vlakken selecteren. Wat er staat op het moment
-  dat je op Aanmaken klikt, telt.
+- Heb je vlakken geselecteerd (in de actieve laag, of anders in een andere laag), dan staan die als gebied gekozen;
+  anders het kaartbeeld. Onder de keuze zegt een regel "Gebied: …" wat Aanmaken nu verstuurt, bijvoorbeeld "3
+  geselecteerde vlakken uit Gemeenten".
+- Het venster is niet modaal: je kunt met het venster open nog zoomen of vlakken selecteren, en de regel "Gebied: …"
+  loopt mee. Tot je zelf een laag kiest, volgt de laagkeuze de laag waarin je selecteert. Haal je de gekozen laag uit
+  het project, dan zegt het venster dat en staat Aanmaken uit tot je opnieuw kiest. Wat er staat op het moment dat je op
+  Aanmaken klikt, telt.
 - Wat motomo niet zou aannemen, gaat niet weg: een laag zonder selectie, lijnen of punten in plaats van vlakken, een
   laag of kaart zonder geldig coördinatenstelsel, een ongeldig vlak, een vorm zonder oppervlak of buiten het bereik van
-  WGS84, en een vorm boven de grens van motomo (40.000 punten, 900 kB). Je krijgt dan een melding in het venster, met
-  wat je kunt doen (bijvoorbeeld vereenvoudigen); de plugin verandert de vorm niet zelf.
+  WGS84, en een vorm boven de grens van motomo (40.000 punten, 900 kB). Een selectie van meer dan 400.000 punten wordt
+  geweigerd vóór het samenvoegen, zodat QGIS niet lang vastzit. Je krijgt dan een melding in het venster, met wat je
+  kunt doen (de vlakken eerst vereenvoudigen of de geometrie herstellen); de plugin verandert de vorm niet zelf.
 - Weigert motomo het project, dan blijft het venster open met de melding; laat je abonnement het niet toe, dan staat er
-  een knop "Naar je abonnement". Komt er geen of geen duidelijk antwoord, dan zegt de plugin dat het niet zeker is,
-  sluit hij het venster en ververst hij Mijn projecten; hij probeert het niet zelf opnieuw, zodat er geen tweede
-  project komt. Sluit je het dock of log je uit met het venster open, dan gaat het dicht en wordt er niets verstuurd.
+  een knop "Naar je abonnement". Kon motomo het gebied tijdelijk niet verwerken (vóór het aanmaken), dan blijft het
+  venster ook open, met de tekst van motomo. Komt er geen of geen duidelijk antwoord, dan zegt de plugin dat het niet
+  zeker is, sluit hij het venster en ververst hij Mijn projecten; kijk daar eerst voordat je het opnieuw probeert. De
+  plugin probeert het niet zelf opnieuw, zodat er geen tweede project komt. Sluit je het dock of log je uit met het venster open, dan gaat het dicht en wordt er niets verstuurd.
 - De eerste keer vraagt de plugin toestemming om je catalogus te wijzigen (zie 0.1.5).
 
 ## 0.1.7
