@@ -114,12 +114,24 @@ def samenvatting(gekozen: Sequence[Treffer], dubbel: Collection[Sleutel] = ()) -
     return GEBIEDEN.format(aantal=len(gekozen), lijst=lijst)
 
 
-def gebied(gekozen: Sequence[Treffer], dubbel: Collection[Sleutel] = ()) -> Gebied:
+def past(gekozen: Sequence[Treffer], opgeslagen: Collection[Sleutel] = ()) -> bool:
+    """Neemt de dienst dit aantal aan? Hoogstens MAX_GEBIEDEN; meer alleen als het allemaal gebieden zijn die het
+    project al had (`opgeslagen`, bij gebied aanpassen): de dienst weigert alleen groei boven de grens
+    (`assertAreaLimits`, stack/lib/datacatalog/src/samenstellen/gebied.ts:41-50)."""
+    if len(gekozen) <= MAX_GEBIEDEN:
+        return True
+    sleutels = {t.sleutel for t in gekozen}
+    return len(sleutels) == len(gekozen) and sleutels <= set(opgeslagen)
+
+
+def gebied(
+    gekozen: Sequence[Treffer], dubbel: Collection[Sleutel] = (), opgeslagen: Collection[Sleutel] = ()
+) -> Gebied:
     """Het gebied van een keuze, met de refs van de dienst ongewijzigd. Gooit GebiedFout zonder keuze of met meer
-    gebieden dan de dienst aanneemt."""
+    gebieden dan de dienst aanneemt (zie `past`)."""
     if not gekozen:
         raise GebiedFout(NIETS_GEKOZEN_MELDING)
-    if len(gekozen) > MAX_GEBIEDEN:
+    if not past(gekozen, opgeslagen):
         raise GebiedFout(TE_VEEL_GEKOZEN)
     return Gebied({"kind": "areas", "areas": [t.als_ref() for t in gekozen]}, samenvatting(gekozen, dubbel))
 
