@@ -1,7 +1,11 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Een gebied kiezen uit een lijst op naam (#4429): het widget `GebiedZoeker` en de gebiedsbron `ZoekBron` voor het
-venster "Nieuw project…" (nieuw_project_venster.py). Gebied aanpassen (#4427) gebruikt dezelfde bron: hij kent geen
-venster, alleen een `Zoeken` (een TaakBeheer en de zoekfunctie) en levert een `Gebied` met `kind: "areas"`.
+"""Een gebied kiezen uit een lijst op naam (#4429): het widget `GebiedZoeker` en de gebiedsbron `ZoekBron` voor de
+gebiedskeuze (`GebiedKeuze`, nieuw_project_venster.py) van "Nieuw project…" en "Gebied aanpassen…" (#4427). De bron
+kent geen venster, alleen een `Zoeken` (een TaakBeheer en de zoekfunctie) en levert een `Gebied` met `kind: "areas"`.
+
+Bij gebied aanpassen vult `vul` de lijst met de vlakken die het project al heeft, allemaal, ook boven de grens van
+500 die `kies` stelt: de dienst weigert alleen groei boven die grens (core/gebied_zoeken.py, `past`). Het venster
+roept `sluit` als het dichtgaat; daarna zoekt de zoeker niets meer, ook niet als een timer nog loopt.
 
 Zoeken loopt na een pauze in het typen (PAUZE_MS) en pas vanaf de minimale lengte (core/gebied_zoeken.py), buiten de
 hoofdthread via het TaakBeheer van het tabblad. Alleen het antwoord op de laatste zoekopdracht telt: een later
@@ -150,6 +154,8 @@ class GebiedZoeker(QWidget):
         self._dubbel: set[tuple[str, str]] = set()
         self._laatst: tuple[tuple[str, str | None], int] | None = None  # (term, soort) en nummer van de laatste start
         self._laatst_gelukt = False
+        self._opgeslagen: frozenset[tuple[str, str]] = frozenset()  # de vlakken die het project al had (`vul`)
+        self._gesloten = False  # het venster is dicht: niets meer versturen
 
         self.veld = _Zoekveld(self)
         self.veld.setMaxLength(gz.MAX_TEKENS)  # Qt telt in UTF-16, net als de dienst
@@ -210,12 +216,33 @@ class GebiedZoeker(QWidget):
         """Voegt een gebied toe aan de keuze; False als het er al is of de keuze vol is."""
         if any(t.sleutel == treffer.sleutel for t in self._gekozen):
             return False
-        if len(self._gekozen) >= gz.MAX_GEBIEDEN:
+        if not gz.past([*self._gekozen, treffer], self._opgeslagen):
             self.status.setText(gz.TE_VEEL_GEKOZEN)
             return False
         self._gekozen.append(treffer)
         self._na_keuze()
         return True
+
+    def vul(self, treffers: tuple[Treffer, ...]) -> None:
+        """De keuze wordt precies deze gebieden (het gebied dat het project al heeft), hoeveel het er ook zijn: niets
+        valt stil weg. Dubbele gebieden neemt hij niet aan (ValueError); de aanroeper toont dan geen lijst."""
+        if len({t.sleutel for t in treffers}) != len(treffers):
+            raise ValueError("dubbele gebieden")
+        self._gekozen = list(treffers)
+        self._opgeslagen = frozenset(t.sleutel for t in treffers)
+        self._dubbel |= gz.dubbele(treffers)
+        self._na_keuze()
+
+    def opgeslagen(self) -> frozenset[tuple[str, str]]:
+        return self._opgeslagen
+
+    def sluit(self) -> None:
+        """Het venster is dicht: de pauze stopt, een laat antwoord telt niet meer en er gaat niets meer weg."""
+        self._gesloten = True
+        self._volgnummer += 1
+        self.bezig = False
+        if not sip.isdeleted(self):
+            self._pauze.stop()
 
     def verwijder(self, treffer: Treffer) -> None:
         self._gekozen = [t for t in self._gekozen if t.sleutel != treffer.sleutel]
@@ -321,7 +348,9 @@ class GebiedZoeker(QWidget):
         self._start()
 
     def _start(self) -> None:
-        if sip.isdeleted(self) or not self.isVisible():
+        # Op de vlag van het venster, niet op `isVisible`: een zoeker die (nog) niet getoond is, op een verborgen
+        # tabblad of in een venster dat nog opent, zou dan stil niets zoeken.
+        if sip.isdeleted(self) or self._gesloten:
             return  # het venster is dicht: niets meer versturen
         nog = self._rust_tot - time.monotonic()
         if nog > 0:
@@ -348,7 +377,7 @@ class GebiedZoeker(QWidget):
             self._fout(fout)
 
     def _klaar(self, nummer: int, fout: BaseException | None, uitkomst) -> None:
-        if sip.isdeleted(self):
+        if sip.isdeleted(self) or self._gesloten:
             return  # het venster is weg
         rust = gz.rust_s(fout) if fout is not None else 0
         if rust:
@@ -424,14 +453,22 @@ class ZoekBron(QObject):
         self._terug = terug
 
     def voorkeur(self) -> bool:
-        return False
+        """Gekozen bij het openen als de lijst het gebied van het project al heeft (`vul`)."""
+        return bool(self.zoeker.opgeslagen())
+
+    def vul(self, treffers: tuple[Treffer, ...]) -> None:
+        self.zoeker.vul(treffers)
+
+    def sluit(self) -> None:
+        self.zoeker.sluit()
 
     def bruikbaar(self) -> bool:
-        return 0 < len(self.zoeker.gekozen()) <= gz.MAX_GEBIEDEN
+        gekozen = self.zoeker.gekozen()
+        return bool(gekozen) and gz.past(gekozen, self.zoeker.opgeslagen())
 
     def samenvatting(self) -> str:
         return gz.samenvatting(self.zoeker.gekozen(), self.zoeker.dubbel())
 
     def gebied(self) -> Gebied:
-        return gz.gebied(self.zoeker.gekozen(), self.zoeker.dubbel())
+        return gz.gebied(self.zoeker.gekozen(), self.zoeker.dubbel(), self.zoeker.opgeslagen())
 

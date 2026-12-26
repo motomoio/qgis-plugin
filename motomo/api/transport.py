@@ -105,7 +105,7 @@ class QgisTransport:
 
         from .errors import ApiError  # hier, want errors importeert Response uit dit bestand
 
-        if method not in ("GET", "POST", "PUT", "DELETE"):
+        if method not in ("GET", "POST", "PUT", "PATCH", "DELETE"):
             raise ValueError(f"niet ondersteunde methode: {method}")
         verzoek = _verzoek(url, headers)
         # Inactiviteitslimiet van Qt; de timer hieronder begrenst de totale duur.
@@ -120,6 +120,9 @@ class QgisTransport:
             antwoord = beheerder.get(verzoek)
         elif method == "PUT":
             antwoord = beheerder.put(verzoek, QByteArray(body or b""))
+        elif method == "PATCH":
+            # Qt kent geen eigen PATCH; een eigen werkwoord met lichaam (QNetworkAccessManager::sendCustomRequest).
+            antwoord = beheerder.sendCustomRequest(verzoek, QByteArray(b"PATCH"), QByteArray(body or b""))
         elif method == "DELETE":
             if body:
                 raise ValueError("DELETE zonder lichaam")

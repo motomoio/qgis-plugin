@@ -2,6 +2,27 @@
 
 Het formaat volgt [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/); versies volgen [SemVer](https://semver.org/lang/nl/).
 
+## 0.1.10
+
+- "Gebied aanpassen…" in Mijn projecten, bij een project dat je mag wijzigen: de plugin haalt eerst het huidige gebied
+  vers op bij motomo (niet uit de lijst van Mijn projecten, die oud kan zijn); het venster zegt dat gebied in
+  woorden en biedt dezelfde gebiedskeuze als "Nieuw project…" (kaartbeeld, selectie of de lijst van motomo). Een
+  gebied uit de lijst staat er al in, ook meer dan 500, zodat je er gebieden af of bij kunt halen; een eigen vorm of
+  een gebied dat de plugin niet precies kan overnemen staat er alleen in woorden en je kiest zelf een nieuw gebied.
+- "Bekijk gevolgen" zegt welke gebieden je weghaalt, of dat je het hele huidige gebied vervangt, en vraagt motomo een
+  proefstand (alleen lezen): welke entiteiten het gebied raakt, of je abonnement het opslaan tegenhoudt, en duidelijk
+  of er data kan verdwijnen. Kies je dezelfde gebieden als nu, dan is er niets op te slaan. Opslaan kan pas na een geslaagde proefstand van
+  precies dat gebied, en precies wat de proefstand kreeg, gaat byte voor byte naar motomo. Elke verandering van de
+  keuze, de selectie of het kaartbeeld laat de proefstand vervallen. Een mislukte proefstand zegt nooit dat er niets
+  verdwijnt.
+- Kan er data verdwijnen, dan eerst een bevestiging met de entiteiten erin (de data gaat uit de database van je
+  organisatie, ook voor je collega's); Annuleren is de standaard en Enter bevestigt nooit. Vlak voor het opslaan
+  haalt de plugin het project en de proefstand nog eens op; heeft iemand anders het gebied intussen gewijzigd, dan
+  slaat hij niet op en toont hij het gebied zoals het nu is, en is alleen de proefstand anders, dan vraagt hij je de
+  gevolgen opnieuw te bekijken. Een weigering van motomo laat het venster open; zonder duidelijk antwoord zegt de plugin dat hij het
+  niet zeker weet en ververst hij Mijn projecten, zonder het nog eens te proberen. Het werkgebied pas je aan op
+  motomo.nl.
+
 ## 0.1.9
 
 - "Nieuw project…" kan als gebied ook gebieden uit de lijst van motomo nemen: zoek op naam naar een gemeente,

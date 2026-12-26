@@ -44,6 +44,26 @@ Gedraagt zich zoals de code van motomo (core, origin/main, december 2026) en bet
   hoogstens 8 per type (20 met `type`). Per gebruiker 30 per 10 s, daarboven 429 `{"statusCode": 429, "message": ...}`
   (`area-features.service.ts:48-51,102-115`). `zoek_antwoord` vervangt het antwoord; `zoek_vertraging_s` houdt per
   term het antwoord op; `zoekopdrachten` legt elke term vast. `GET /area-features/geometry` is voor een bearer dicht.
+- Gebied aanpassen (#4427): `POST /org-catalog/projects/:id/area-preview` (`data:read`, 200,
+  `project-area-preview.controller.ts:21-26`) en `PATCH /org-catalog/projects/:id` (`catalog:write`, 200 met het
+  project, `org-catalog.controller.ts:126-130`), allebei met `CatalogProjectPatchDto` (`name`, `area`, `description`;
+  een ander veld 400 zonder code). Eerst de rechten: een project dat er niet is 404 `PROJECT_NOT_FOUND`, zonder niveau
+  `wijzigen` 403 `PROJECT_NOT_EDITABLE`, het werkgebied 409 `WORK_AREA_FIXED` zonder statusCode
+  (`catalog-project-actions.ts:101-105`, `catalog-projects.service.ts:319-322`); dan het gebied (400 `AREA_INVALID`).
+  Het gebied wordt opgeslagen zoals de dienst dat doet: zijn de vlakken (type en ref) dezelfde als opgeslagen, dan
+  blijft het opgeslagen gebied staan, met zijn jaargangen; anders krijgt élk vlak de nieuwste jaargang uit
+  `jaargangen` (`prepareArea` en `captureRef`, `project-shape-capture.ts:64-68`; motomoio/core#4443). De proefstand
+  `{changed, fits, refusal, loses, entities: [{entity, loses, gains}]}` rekent zoals `areaChangeEffect`
+  (`datacatalog/src/samenstellen/proefstand.ts`): per entiteit over alle projecten met die entiteit, een vlak alleen
+  gedekt door hetzelfde vlak in dezelfde jaargang, heel Nederland dekt alles. `vol`: de poort van de database weigert
+  (proefstand `fits: false` met `DATABASE_FULL`, het opslaan 402). `gebied_veranderd`: het opslaan geeft 409
+  `AREA_CHANGED` (`catalog-projects.service.ts:282-285`). `proef_antwoord` en `patch_antwoord` vervangen het antwoord
+  (een Response of een uitzondering); `bij_patch` loopt vlak voor het opslaan, `bij_proef` vlak voor een proefstand;
+  `proef_lichamen` en `patch_lichamen` leggen de lichamen byte voor byte vast. Een vorm zonder coördinaten geeft op
+  de proefstand 400 `AREA_EMPTY` (`assertShapeNotEmpty`, project-area-preview.service.ts:39-53).
+- `GET /org-catalog/projects/:id` (`data:read`, org-catalog.controller.ts:76-81) geeft het project met `updatedAt`;
+  het opslaan zet een nieuwe `updatedAt`, en `wijzig_gebied` doet wat een collega op motomo.nl doet: een ander
+  gebied en een nieuwe `updatedAt`.
 
 Alleen hostnamen onder `.example`; de browser roept de loopback-redirect op 127.0.0.1 echt aan.
 """
@@ -79,6 +99,9 @@ CATALOGUS = f"{API}/org-catalog"
 TOEVOEG_PAD = re.compile(re.escape(CATALOGUS) + r"/projects/([^/?]+)/entities/([^/?]+)")
 LOS_PAD = re.compile(re.escape(CATALOGUS) + r"/projects/([^/?]+)/entities/([^/?]+)(\?confirmed=[^&]*)?")
 VERLAAT_PAD = re.compile(re.escape(CATALOGUS) + r"/projects/([^/?]+)/entities/([^/?]+)/leaving")
+PROJECT_PAD = re.compile(re.escape(CATALOGUS) + r"/projects/([^/?]+)")
+PROEF_PAD = re.compile(re.escape(CATALOGUS) + r"/projects/([^/?]+)/area-preview")
+UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 ENTITEITNAAM = re.compile(r"[a-z_][a-z0-9_]{0,119}")
 GEBIEDEN_URL = f"{API}/area-features"
 SOORTEN = (
@@ -165,6 +188,17 @@ class NepDienst:
         self.zoek_antwoord: Response | Exception | None = None
         self.zoek_vertraging_s: dict[str, float] = {}
         self._zoek_venster: dict[str, tuple[float, int]] = {}
+        # Gebied aanpassen: de nieuwste jaargang per (type, ref); een vlak zonder staat er zonder `vintage`.
+        self.jaargangen: dict[tuple[str, str], str] = {}
+        self.vol = False
+        self.gebied_veranderd = False
+        self.proef_antwoord: Response | Exception | None = None
+        self.patch_antwoord: Response | Exception | None = None
+        self.bij_patch = None
+        self.bij_proef = None
+        self._versie = itertools.count(1)
+        self.proef_lichamen: list[bytes] = []
+        self.patch_lichamen: list[bytes] = []
         self._teller = itertools.count(1)
         self._lock = threading.Lock()
 
@@ -209,6 +243,12 @@ class NepDienst:
             haak()
         if method == "DELETE" and self.bij_los is not None:
             haak, self.bij_los = self.bij_los, None
+            haak()
+        if method == "PATCH" and self.bij_patch is not None:
+            haak, self.bij_patch = self.bij_patch, None
+            haak()
+        if method == "POST" and url.endswith("/area-preview") and self.bij_proef is not None:
+            haak, self.bij_proef = self.bij_proef, None
             haak()
         if method == "POST" and url == TOKEN and self.bij_code is not None:
             velden = {k: v[0] for k, v in parse_qs(body.decode()).items()}
@@ -255,6 +295,12 @@ class NepDienst:
         if method == "DELETE" and (gevonden := LOS_PAD.fullmatch(url)):
             project_id, entiteit, query = gevonden.groups()
             return self._koppel_los(headers, project_id, entiteit, query == "?confirmed=true")
+        if method == "POST" and (gevonden := PROEF_PAD.fullmatch(url)):
+            return self._proef(headers, gevonden.group(1), body)
+        if method == "PATCH" and (gevonden := PROJECT_PAD.fullmatch(url)):
+            return self._patch(headers, gevonden.group(1), body)
+        if method == "GET" and (gevonden := PROJECT_PAD.fullmatch(url)):
+            return self._een_project(headers, gevonden.group(1))
         if method == "GET" and url.startswith(GEBIEDEN_URL + "/geometry"):
             return self._bearer(headers, "catalog:read") or _json(
                 403, {"statusCode": 403, "message": "bearer niet toegestaan op deze route", "error": "Forbidden"}
@@ -402,7 +448,8 @@ class NepDienst:
         ):
             return self._weigering(400, "Bad Request", "AREA_INVALID", "Kies een geldig gebied voor het project.")
         if len(refs) > 500:
-            return self._weigering(400, "Bad Request", "AREA_INVALID", "Een gebied heeft hoogstens 500 vlakken.")
+            tekst = "Een gebied heeft hoogstens 500 vlakken."
+            return None, self._weigering(400, "Bad Request", "AREA_INVALID", tekst)
         bekend = {(g["type"], g["ref"]) for g in self.gebieden}
         onbekend = [r for r in refs if (r.get("type"), r.get("ref")) not in bekend]
         if onbekend:
@@ -548,6 +595,207 @@ class NepDienst:
         self.entiteiten = [r for r in self.entiteiten if r["entity"] != entiteit or r.get("projectIds")]
         self.losgekoppeld.append((project_id, entiteit, bevestigd))
         return Response(204, {}, b"")
+
+    # -- gebied aanpassen --------------------------------------------------------------------------------------
+
+    def _voorbereid(self, headers, project_id: str, body, scope: str) -> tuple[dict | None, dict | None, Response | None]:  # noqa: E501
+        """Wat proefstand en opslaan allebei doen vóór de poorten: scope, rechten, werkgebied, invoer. Geeft het
+        project en het gebied zoals het zou worden opgeslagen, of het foutantwoord."""
+        fout = self._bearer(headers, scope)
+        if fout is not None:
+            return None, None, fout
+        if not UUID.fullmatch(project_id):
+            tekst = "Validation failed (uuid is expected)"
+            return None, None, _json(400, {"statusCode": 400, "message": tekst, "error": "Bad Request"})
+        project = next((p for p in self.projecten if p["id"] == project_id), None)
+        if project is None:
+            return None, None, self._weigering(404, "Not Found", "PROJECT_NOT_FOUND", "Dit project bestaat niet.")
+        if project.get("level") != "wijzigen":
+            tekst = "Je mag dit project niet wijzigen."
+            return None, None, self._weigering(403, "Forbidden", "PROJECT_NOT_EDITABLE", tekst)
+        if project.get("workArea"):
+            tekst = "Het werkgebied pas je aan in de instellingen van je organisatie."
+            return None, None, _json(409, {"code": "WORK_AREA_FIXED", "message": tekst})
+        try:
+            data = json.loads(body or b"")
+        except ValueError:
+            data = None
+        if not isinstance(data, dict):
+            return None, None, _json(400, {"statusCode": 400, "message": "Bad Request", "error": "Bad Request"})
+        onbekend = sorted(set(data) - {"name", "description", "area"})
+        if onbekend:
+            berichten = [f"property {veld} should not exist" for veld in onbekend]
+            return None, None, _json(400, {"statusCode": 400, "message": berichten, "error": "Bad Request"})
+        if "area" not in data:
+            return project, None, None
+        gebied, fout = self._gebied_voor(project, data["area"])
+        return project, gebied, fout
+
+    def _gebied_voor(self, project: dict, gebied) -> tuple[dict | None, Response | None]:
+        ongeldig = self._weigering(400, "Bad Request", "AREA_INVALID", "Kies een geldig gebied voor het project.")
+        soort = gebied.get("kind") if isinstance(gebied, dict) else None
+        opgeslagen = self._opgeslagen(project)
+        if soort == "none" and set(gebied) == {"kind"}:
+            return {"kind": "none"}, None
+        if soort == "shape":
+            geometrie = gebied.get("geometry")
+            if set(gebied) != {"kind", "geometry"} or not isinstance(geometrie, dict):
+                return None, ongeldig
+            if geometrie.get("type") not in ("Polygon", "MultiPolygon"):
+                return None, ongeldig
+            return {"kind": "shape", "geometry": geometrie}, None
+        if soort != "areas":
+            return None, ongeldig
+        refs = gebied.get("areas")
+        velden = {"type", "ref", "label", "context", "vintage"}
+        if (
+            set(gebied) != {"kind", "areas"}
+            or not isinstance(refs, list)
+            or not all(isinstance(r, dict) and set(r) <= velden for r in refs)
+            or not all(isinstance(r.get(v), str) and r[v] for r in refs for v in ("type", "ref", "label"))
+            or any(v in r and not (isinstance(r[v], str) and r[v]) for r in refs for v in ("context", "vintage"))
+        ):
+            return None, ongeldig
+        had = [(a["type"], a["ref"]) for a in opgeslagen.get("areas", [])] if opgeslagen.get("kind") == "areas" else []
+        sleutels = [(r["type"], r["ref"]) for r in refs]
+        groeit = bool(set(sleutels) - set(had)) or len(sleutels) > len(had)
+        if groeit and len(sleutels) > 500:
+            return None, self._weigering(400, "Bad Request", "AREA_INVALID", "Een gebied heeft hoogstens 500 vlakken.")
+        bekend = {(g["type"], g["ref"]) for g in self.gebieden} | set(had)
+        onbekend = [r for r in refs if (r["type"], r["ref"]) not in bekend]
+        if onbekend:
+            tekst = "Onbekend gebied: " + ", ".join(f"{r['type']} {r['ref']}" for r in onbekend) + "."
+            return None, self._weigering(400, "Bad Request", "AREA_INVALID", tekst)
+        if opgeslagen.get("kind") == "areas" and sorted(sleutels) == sorted(had):
+            return opgeslagen, None  # hetzelfde gebied: het opgeslagen gebied blijft, met zijn jaargangen
+        vastgelegd = []
+        for r in refs:
+            ref = {k: v for k, v in r.items() if k != "vintage"}
+            jaargang = self.jaargangen.get((r["type"], r["ref"]))
+            vastgelegd.append({**ref, "vintage": jaargang} if jaargang else ref)
+        return {"kind": "areas", "areas": vastgelegd}, None
+
+    @staticmethod
+    def _opgeslagen(project: dict) -> dict:
+        """Het opgeslagen gebied, met de vorm: `area` in het antwoord heeft bij een vorm geen geometrie."""
+        return project.get("_vastgelegd") or project.get("area") or {"kind": "none"}
+
+    @staticmethod
+    def _stukken(gebieden: list[dict]) -> tuple[bool, set[str]]:
+        overal = False
+        stukken: set[str] = set()
+        for g in gebieden:
+            soort = g.get("kind")
+            if soort == "none" or (soort == "areas" and not g.get("areas")):
+                overal = True
+            elif soort == "areas":
+                stukken |= {f"a:{a['type']}:{a['ref']}:{a.get('vintage', '')}" for a in g["areas"]}
+            elif soort == "shape":
+                stukken.add("s:" + json.dumps(g.get("geometry"), sort_keys=True))
+            else:
+                stukken.add("r:" + json.dumps(g, sort_keys=True))
+        return overal, stukken
+
+    def _dekt(self, dekking: list[dict], gedekt: list[dict]) -> bool:
+        if not gedekt:
+            return True
+        if not dekking:
+            return False
+        buiten_overal, buiten = self._stukken(dekking)
+        binnen_overal, binnen = self._stukken(gedekt)
+        if buiten_overal:
+            return True
+        return not binnen_overal and binnen <= buiten
+
+    def _effect(self, project: dict, gebied: dict) -> dict:
+        oud = self._opgeslagen(project)
+        changed = self._stukken([oud]) != self._stukken([gebied]) or oud.get("kind") != gebied.get("kind")
+        entiteiten = []
+        if changed:
+            for naam in project.get("entities", []):
+                anderen = [
+                    self._opgeslagen(p)
+                    for p in self.projecten
+                    if naam in p.get("entities", []) and p["id"] != project["id"]
+                ]
+                voor, na = [*anderen, oud], [*anderen, gebied]
+                verlies, winst = not self._dekt(na, voor), not self._dekt(voor, na)
+                entiteiten.append({"entity": naam, "loses": verlies, "gains": winst})
+        return {"changed": changed, "loses": any(e["loses"] for e in entiteiten), "entities": entiteiten}
+
+    def wijzig_gebied(self, project_id: str, area: dict) -> None:
+        """Een collega wijzigt het gebied op motomo.nl: een ander gebied en een nieuwe `updatedAt`."""
+        project = next(p for p in self.projecten if p["id"] == project_id)
+        project.pop("_vastgelegd", None)
+        project["area"] = area
+        project["updatedAt"] = self._nieuwe_versie()
+
+    def _nieuwe_versie(self) -> str:
+        return f"2026-12-26T10:{next(self._versie):02d}:00.000Z"
+
+    def _antwoord(self, project: dict) -> dict:
+        antwoord = {k: v for k, v in project.items() if not k.startswith("_")}
+        antwoord.setdefault("updatedAt", "2026-12-01T09:00:00.000Z")
+        return antwoord
+
+    def _een_project(self, headers, project_id: str) -> Response:
+        fout = self._bearer(headers, "data:read")
+        if fout is not None:
+            return fout
+        if not UUID.fullmatch(project_id):
+            tekst = "Validation failed (uuid is expected)"
+            return _json(400, {"statusCode": 400, "message": tekst, "error": "Bad Request"})
+        project = next((p for p in self.projecten if p["id"] == project_id), None)
+        if project is None:
+            return self._weigering(404, "Not Found", "PROJECT_NOT_FOUND", "Dit project bestaat niet.")
+        return _json(200, self._antwoord(project))
+
+    def _vol_weigering(self) -> dict:
+        return {"code": "DATABASE_FULL", "message": "Dit past niet in de database van je abonnement."}
+
+    def _proef(self, headers, project_id: str, body) -> Response:
+        self.proef_lichamen.append(bytes(body or b""))
+        project, gebied, fout = self._voorbereid(headers, project_id, body, "data:read")
+        if fout is not None:
+            return fout
+        if self.proef_antwoord is not None:
+            if isinstance(self.proef_antwoord, Exception):
+                raise self.proef_antwoord
+            return self.proef_antwoord
+        if gebied is None:
+            return _json(200, {"changed": False, "fits": True, "refusal": None, "loses": False, "entities": []})
+        if gebied["kind"] == "shape" and not gebied["geometry"].get("coordinates"):
+            return self._weigering(400, "Bad Request", "AREA_EMPTY", "Het gebied is leeg.")
+        effect = self._effect(project, gebied)
+        weigering = self._vol_weigering() if self.vol else None
+        stand = {"changed": effect["changed"], "fits": weigering is None, "refusal": weigering}
+        return _json(200, {**stand, "loses": effect["loses"], "entities": effect["entities"]})
+
+    def _patch(self, headers, project_id: str, body) -> Response:
+        project, gebied, fout = self._voorbereid(headers, project_id, body, "catalog:write")
+        if fout is not None:
+            return fout
+        if self.patch_antwoord is not None:
+            if isinstance(self.patch_antwoord, Exception):
+                raise self.patch_antwoord
+            return self.patch_antwoord
+        if gebied is not None and self.vol:
+            weigering = self._vol_weigering()
+            return self._weigering(402, "Payment Required", weigering["code"], weigering["message"])
+        if gebied is not None and self.gebied_veranderd:
+            tekst = "Het gebied van dit project is intussen door iemand anders gewijzigd. Probeer het opnieuw."
+            return _json(409, {"code": "AREA_CHANGED", "message": tekst})
+        self.patch_lichamen.append(bytes(body or b""))
+        if gebied is not None:
+            project["_vastgelegd"] = gebied
+            project["area"] = {"kind": "shape"} if gebied["kind"] == "shape" else gebied
+            vorm = {"key": "k2", "areaKm2": 2.0, "fixedAt": "2026-12-26T10:00:00.000Z"}
+            project["shape"] = None if gebied["kind"] == "none" else vorm
+            project["updatedAt"] = self._nieuwe_versie()
+        antwoord = self._antwoord(project)
+        if project.get("entities"):
+            antwoord["updatedEntities"] = len(project["entities"])
+        return _json(200, antwoord)
 
     # -- browser ----------------------------------------------------------------------------------------------
 
