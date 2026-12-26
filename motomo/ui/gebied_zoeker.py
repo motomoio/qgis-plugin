@@ -83,7 +83,7 @@ class _Zoekveld(QLineEdit):
 
 
 class _Lijst(QListWidget):
-    """Enter op de lijst: `enter`, nooit naar het venster."""
+    """Enter op de lijst: `enter`, nooit naar het venster; een spatie op een lege lijst ook niet."""
 
     enter = pyqtSignal()
 
@@ -91,6 +91,9 @@ class _Lijst(QListWidget):
         if _is_enter(event):
             event.accept()
             self.enter.emit()
+            return
+        if self.count() == 0 and _waarde(event.key()) == _waarde(Qt.Key.Key_Space):
+            event.accept()
             return
         super().keyPressEvent(event)
 
@@ -106,26 +109,20 @@ class _Soort(QComboBox):
 
 
 class _Knop(QPushButton):
-    """Geen autoDefault (de knop wordt nooit de standaardknop van het venster); Enter klikt op de knop zelf.
+    """Geen autoDefault (de knop wordt nooit de standaardknop van het venster); Enter klikt op de knop zelf, en een
+    herhaalde Enter (autorepeat) nooit. Waar de focus na de klik heen gaat, regelt de actie zelf (zie
+    `GebiedZoeker._verwijder_geselecteerd`)."""
 
-    Vóór de klik gaat de focus naar `focus_na` (de gekozen lijst, die Enter slikt): de klik kan de knop uitzetten, en
-    dan zet Qt de focus anders op het volgende widget in de tabvolgorde, buiten de zoeker, zodat een volgende of
-    vastgehouden Enter bij Aanmaken uitkomt. Een herhaalde Enter (autorepeat) klikt nooit."""
-
-    def __init__(self, tekst: str, parent: QWidget | None = None, focus_na: QWidget | None = None):
+    def __init__(self, tekst: str, parent: QWidget | None = None):
         super().__init__(tekst, parent)
         self.setAutoDefault(False)
         self.setDefault(False)
-        self._focus_na = focus_na
 
     def keyPressEvent(self, event) -> None:
         if _is_enter(event):
             event.accept()
-            if event.isAutoRepeat() or not self.isEnabled():
-                return
-            if self._focus_na is not None:
-                self._focus_na.setFocus()
-            self.click()
+            if not event.isAutoRepeat() and self.isEnabled():
+                self.click()
             return
         super().keyPressEvent(event)
 
@@ -168,7 +165,7 @@ class GebiedZoeker(QWidget):
         self.gekozen_lijst = _Lijst(self)
         self.gekozen_lijst.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.gekozen_lijst.setFixedHeight(72)
-        self.verwijderen = _Knop(VERWIJDEREN, self, focus_na=self.gekozen_lijst)
+        self.verwijderen = _Knop(VERWIJDEREN, self)
         self.verwijderen.setEnabled(False)
 
         boven = QHBoxLayout()
@@ -284,6 +281,11 @@ class GebiedZoeker(QWidget):
     def _verwijder_geselecteerd(self) -> None:
         rijen = {self.gekozen_lijst.row(item) for item in self.gekozen_lijst.selectedItems()}
         self._gekozen = [t for i, t in enumerate(self._gekozen) if i not in rijen]
+        # Eerst de focus naar de gekozen lijst, dan pas de knop uit: anders zet Qt de focus op het volgende widget in
+        # de tabvolgorde, buiten de zoeker (Aanmaken), en maakt een tweede spatie of Enter het project. Eén plek voor
+        # Enter, spatie en muis.
+        if self.verwijderen.hasFocus():
+            self.gekozen_lijst.setFocus()
         self._na_keuze()
 
     # -- zoeken ------------------------------------------------------------------------------------------------

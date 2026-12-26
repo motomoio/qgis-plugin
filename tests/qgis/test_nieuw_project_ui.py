@@ -1378,3 +1378,48 @@ def test_de_selectie_in_de_gekozen_lijst_blijft_bij_opnieuw_opbouwen():
     vink(z, "Utrecht (provincie)")  # bouwt de gekozen lijst opnieuw op
     assert [z.gekozen_lijst.item(i).isSelected() for i in range(3)] == [False, True, False]
     assert z.verwijderen.isEnabled()
+
+
+# -- herreview 2 #4429 ---------------------------------------------------------------------------------------------
+
+
+def toets(widget, sleutel, tekst):
+    from qgis.PyQt.QtGui import QKeyEvent
+
+    for soort in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
+        QCoreApplication.sendEvent(widget, QKeyEvent(soort, sleutel, Qt.KeyboardModifier.NoModifier, tekst))
+        QCoreApplication.processEvents()
+
+
+@pytest.mark.parametrize("leeg", [False, True], ids=["er-blijft-er-een", "lijst-leeg"])
+@pytest.mark.parametrize("hoe", ["spatie", "muis"])
+def test_verwijderen_met_spatie_of_muis_laat_de_focus_in_de_zoeker(hoe, leeg):
+    from qgis.PyQt.QtTest import QTest
+    from qgis.PyQt.QtWidgets import QApplication
+
+    o = zoek_opzet()
+    v = o.vul_in("Stad", bron=LIJST)
+    assert v.aanmaken.isDefault()  # het echte venster, met de standaardknop Aanmaken
+    z = zoeker(v)
+    typ(o, z, "Centrum")
+    gezocht(o, z, "Centrum")
+    vink(z, "Centrum (wijk, Utrecht)")
+    if not leeg:
+        vink(z, "Centrum (wijk, Zwolle)")
+    v.activateWindow()
+    z.gekozen_lijst.item(z.gekozen_lijst.count() - 1).setSelected(True)
+    z.verwijderen.setFocus()
+    pomp(lambda: QApplication.focusWidget() is z.verwijderen)
+    if hoe == "spatie":
+        toets(z.verwijderen, Qt.Key.Key_Space, " ")
+    else:
+        QTest.mouseClick(z.verwijderen, Qt.MouseButton.LeftButton)
+    QCoreApplication.processEvents()
+    assert gekozen_teksten(z) == ([] if leeg else ["Centrum (wijk, Utrecht)"])
+    for sleutel, tekst in ((Qt.Key.Key_Space, " "), (Qt.Key.Key_Return, "\r"), (Qt.Key.Key_Space, " ")):
+        doel = QApplication.focusWidget()
+        assert doel is not None and (doel is z or z.isAncestorOf(doel)), doel
+        toets(doel, sleutel, tekst)
+    wacht(0.3)
+    assert o.posts() == [] and v.stand == "invullen" and v.isVisible()
+    assert gekozen_teksten(z) == ([] if leeg else ["Centrum (wijk, Utrecht)"])
