@@ -9,6 +9,10 @@ antwoord op een oudere term valt weg. Na een 429 zoekt het widget een paar secon
 zichzelf, alleen wat de gebruiker intussen typte gaat na de rust één keer weg.
 
 Gekozen gebieden staan in een eigen lijst: ze blijven als de zoekterm verandert en zijn daar weer weg te halen.
+Geen widget in de zoeker zet zichzelf uit op grond van de keuze of de selectie (Verwijderen staat altijd aan en doet
+zonder selectie niets): een widget dat uitgaat terwijl het de focus heeft, geeft die focus aan het volgende widget in
+de tabvolgorde, buiten de zoeker, en dan maakt een volgende Enter of spatie het project (Aanmaken is de
+standaardknop). Lijsten en soortkeuze slikken Enter, de knop een herhaalde Enter.
 Namen van de dienst zijn gegevens: alleen platte tekst (lijsten, labels zonder rich text, geen tooltips).
 """
 
@@ -166,7 +170,6 @@ class GebiedZoeker(QWidget):
         self.gekozen_lijst.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.gekozen_lijst.setFixedHeight(72)
         self.verwijderen = _Knop(VERWIJDEREN, self)
-        self.verwijderen.setEnabled(False)
 
         boven = QHBoxLayout()
         boven.setContentsMargins(0, 0, 0, 0)
@@ -195,9 +198,6 @@ class GebiedZoeker(QWidget):
         # vinkje anders twee keer omzetten. Enter regelt `enter` zelf.
         self.treffers.itemDoubleClicked.connect(lambda item: afgeschermd(self._omdraaien, item))
         self.treffers.enter.connect(lambda: afgeschermd(self._huidige_omdraaien))
-        self.gekozen_lijst.itemSelectionChanged.connect(
-            lambda: self.verwijderen.setEnabled(bool(self.gekozen_lijst.selectedItems()))
-        )
         self.verwijderen.clicked.connect(lambda: afgeschermd(self._verwijder_geselecteerd))
         self._gekozen_tonen()
 
@@ -230,14 +230,18 @@ class GebiedZoeker(QWidget):
         """Bouwt de gekozen lijst opnieuw op; wat geselecteerd was (en er nog is) blijft geselecteerd."""
         rijen = {self.gekozen_lijst.row(item) for item in self.gekozen_lijst.selectedItems()}
         geselecteerd = {t.sleutel for i, t in enumerate(self._gekozen_getoond) if i in rijen}
-        self.gekozen_lijst.clear()
-        self._gekozen_getoond = list(self._gekozen)
-        for treffer in self._gekozen:
-            item = QListWidgetItem(gz.treffer_tekst(treffer, self._dubbel))
-            self.gekozen_lijst.addItem(item)
-            if treffer.sleutel in geselecteerd:
-                item.setSelected(True)
-        self.verwijderen.setEnabled(bool(self.gekozen_lijst.selectedItems()))
+        # Zonder signalen: een heropbouw zendt geen tussentijdse selectiewijziging uit.
+        oud = self.gekozen_lijst.blockSignals(True)
+        try:
+            self.gekozen_lijst.clear()
+            self._gekozen_getoond = list(self._gekozen)
+            for treffer in self._gekozen:
+                item = QListWidgetItem(gz.treffer_tekst(treffer, self._dubbel))
+                self.gekozen_lijst.addItem(item)
+                if treffer.sleutel in geselecteerd:
+                    item.setSelected(True)
+        finally:
+            self.gekozen_lijst.blockSignals(oud)
 
     def _vinkjes_bijwerken(self) -> None:
         gekozen = {t.sleutel for t in self._gekozen}
@@ -280,10 +284,10 @@ class GebiedZoeker(QWidget):
 
     def _verwijder_geselecteerd(self) -> None:
         rijen = {self.gekozen_lijst.row(item) for item in self.gekozen_lijst.selectedItems()}
+        if not rijen:
+            return  # zonder selectie doet Verwijderen niets
         self._gekozen = [t for i, t in enumerate(self._gekozen) if i not in rijen]
-        # Eerst de focus naar de gekozen lijst, dan pas de knop uit: anders zet Qt de focus op het volgende widget in
-        # de tabvolgorde, buiten de zoeker (Aanmaken), en maakt een tweede spatie of Enter het project. Eén plek voor
-        # Enter, spatie en muis.
+        # Extra: de focus naar de gekozen lijst, die Enter en spatie slikt. Verwijderen gaat zelf nooit uit.
         if self.verwijderen.hasFocus():
             self.gekozen_lijst.setFocus()
         self._na_keuze()

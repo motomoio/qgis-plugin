@@ -1423,3 +1423,102 @@ def test_verwijderen_met_spatie_of_muis_laat_de_focus_in_de_zoeker(hoe, leeg):
     wacht(0.3)
     assert o.posts() == [] and v.stand == "invullen" and v.isVisible()
     assert gekozen_teksten(z) == ([] if leeg else ["Centrum (wijk, Utrecht)"])
+
+
+# -- herreview 3 #4429: geen widget in de zoeker zet zichzelf uit ----------------------------------------------------
+
+
+def focus_binnen(z):
+    from qgis.PyQt.QtWidgets import QApplication
+
+    doel = QApplication.focusWidget()
+    return doel is not None and (doel is z or z.isAncestorOf(doel))
+
+
+def bewaak(v, z, actie, focus=None):
+    """Zet de focus in de zoeker (standaard op Verwijderen), doet `actie` en eist dat de focus daarna niet op een
+    knop buiten de zoeker ligt (Aanmaken, Annuleren): daar zou een volgende Enter of spatie het project maken."""
+    from qgis.PyQt.QtWidgets import QApplication, QPushButton
+
+    v.activateWindow()
+    (focus or z.verwijderen).setFocus()
+    pomp(lambda: focus_binnen(z))
+    actie()
+    QCoreApplication.processEvents()
+    doel = QApplication.focusWidget()
+    assert not (isinstance(doel, QPushButton) and not z.isAncestorOf(doel)), doel
+
+
+def test_na_elke_actie_in_de_zoeker_blijft_de_focus_van_aanmaken_af():
+    o = zoek_opzet()
+    v = o.vul_in("Stad", bron=LIJST)
+    z = zoeker(v)
+
+    def zoek(term):
+        typ(o, z, term)
+        gezocht(o, z, term)
+
+    bewaak(v, z, lambda: zoek("Centrum"))  # zoekantwoord
+    bewaak(v, z, lambda: vink(z, "Centrum (wijk, Utrecht)"))  # aanvinken
+    bewaak(v, z, lambda: vink(z, "Centrum (wijk, Zwolle)"))
+    bewaak(v, z, lambda: vink(z, "Centrum (wijk, Zwolle)", aan=False))  # uitvinken
+    z.gekozen_lijst.item(0).setSelected(True)
+    bewaak(v, z, z.verwijderen.click)  # verwijderen
+    bewaak(v, z, lambda: z.soort.setCurrentIndex(z.soort.findData("wijk")))  # soort wisselen
+    bewaak(v, z, lambda: zoek("Utrecht"))
+    o.dienst.zoek_antwoord = TE_VEEL_ANTWOORD
+    bewaak(v, z, lambda: zoek("Utrech"))  # 429
+    o.dienst.zoek_antwoord = Response(503, {}, b'{"statusCode":503,"message":"weg"}')
+    z._rust_tot = 0.0
+    bewaak(v, z, lambda: zoek("Utre"))  # fout
+    for widget in (z.treffers, z.gekozen_lijst, z.soort, z.veld):
+        bewaak(v, z, lambda: None, focus=widget)
+    assert o.posts() == []
+
+
+def test_een_heropbouw_van_de_gekozen_lijst_met_focus_op_verwijderen_maakt_geen_project():
+    from qgis.PyQt.QtWidgets import QApplication
+
+    o = zoek_opzet()
+    hengelo = {"type": "woonplaats", "ref": "1735", "label": "Hengelo", "context": None}
+    o.dienst.gebieden = [hengelo, CENTRUM]
+    v = o.vul_in("Stad", bron=LIJST)
+    assert v.aanmaken.isDefault()
+    z = zoeker(v)
+    typ(o, z, "Hengelo")
+    gezocht(o, z, "Hengelo")
+    vink(z, "Hengelo (woonplaats)")
+    typ(o, z, "Centrum")
+    gezocht(o, z, "Centrum")
+    vink(z, "Centrum (wijk, Utrecht)")
+    z.gekozen_lijst.item(1).setSelected(True)
+    v.activateWindow()
+    z.verwijderen.setFocus()
+    pomp(lambda: QApplication.focusWidget() is z.verwijderen)
+    o.dienst.gebieden.append({"type": "woonplaats", "ref": "1093", "label": "Hengelo", "context": None})
+    typ(o, z, "Hengelo")  # het antwoord maakt Hengelo dubbel: de gekozen lijst wordt opnieuw opgebouwd
+    gezocht(o, z, "Hengelo")
+    assert gekozen_teksten(z) == ["Hengelo (woonplaats, 1735)", "Centrum (wijk, Utrecht)"]
+    assert focus_binnen(z) and z.verwijderen.isEnabled()
+    for sleutel, tekst in ((Qt.Key.Key_Return, "\r"), (Qt.Key.Key_Space, " "), (Qt.Key.Key_Return, "\r")):
+        assert focus_binnen(z), QApplication.focusWidget()
+        toets(QApplication.focusWidget(), sleutel, tekst)
+    wacht(0.3)
+    assert o.posts() == [] and v.stand == "invullen"
+
+
+def test_verwijderen_zonder_selectie_doet_niets_en_staat_aan():
+    o = zoek_opzet()
+    v = o.vul_in("Stad", bron=LIJST)
+    z = zoeker(v)
+    assert z.verwijderen.isEnabled()  # ook zonder gekozen gebieden
+    typ(o, z, "Centrum")
+    gezocht(o, z, "Centrum")
+    vink(z, "Centrum (wijk, Utrecht)")
+    assert z.verwijderen.isEnabled() and not z.gekozen_lijst.selectedItems()
+    bewaak(v, z, z.verwijderen.click)
+    toets(z.verwijderen, Qt.Key.Key_Return, "\r")
+    toets(z.verwijderen, Qt.Key.Key_Space, " ")
+    assert gekozen_teksten(z) == ["Centrum (wijk, Utrecht)"] and z.verwijderen.isEnabled()
+    wacht(0.3)
+    assert o.posts() == []
