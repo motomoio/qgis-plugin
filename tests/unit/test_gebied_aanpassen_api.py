@@ -333,3 +333,46 @@ def test_de_nepdienst_zet_bij_een_gewijzigd_gebied_elk_vlak_op_de_nieuwste_jaarg
     dienst.projecten[0].pop("_vastgelegd")
     _, stand = vraag(dienst, "POST", URL + "/area-preview", {"area": {"kind": "areas", "areas": [buurt]}})
     assert stand["changed"] is False
+
+
+# -- één project, vers -------------------------------------------------------------------------------------------------
+
+
+def test_een_project_vers_ophalen_leest_gebied_en_updated_at():
+    api, transport = client(json_response(200, {**PROJECT, "updatedAt": "2026-12-01T09:00:00.000Z"}))
+    gevonden = catalog.project(api, PID)
+    assert gevonden.area == {"kind": "none"} and gevonden.updated_at == "2026-12-01T09:00:00.000Z"
+    assert [(c.method, c.url) for c in transport.calls] == [("GET", URL)]
+
+
+@pytest.mark.parametrize("antwoord", [json_response(200, {**PROJECT, "id": ANDER}), json_response(200, [])])
+def test_een_ander_of_geen_project_is_geen_antwoord(antwoord):
+    api, _ = client(antwoord)
+    with pytest.raises(ApiError) as fout:
+        catalog.project(api, PID)
+    assert fout.value.code == catalog.GEEN_BEVESTIGING
+
+
+def test_een_project_ophalen_alleen_met_een_uuid():
+    api, transport = client()
+    with pytest.raises(OngeldigVerzoek):
+        catalog.project(api, "../x")
+    assert transport.calls == []
+
+
+def test_de_nepdienst_geeft_een_project_en_een_nieuwe_updated_at_na_opslaan():
+    dienst = NepDienst()
+    dienst.projecten = [dict(PROJECT)]
+    dienst.access_tokens["tok"] = {"data:read", "catalog:write"}
+
+    class Tokens:
+        def access_token(self):
+            return "tok"
+
+        def refresh(self):
+            return False
+
+    api = ApiClient(dienst, Tokens())
+    voor = catalog.project(api, PID).updated_at
+    catalog.patch_area(api, PID, b'{"area":{"kind":"none"}}')
+    assert catalog.project(api, PID).updated_at != voor

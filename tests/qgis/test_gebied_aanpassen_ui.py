@@ -18,7 +18,7 @@ from qgis.core import QgsCoordinateReferenceSystem as Crs
 from qgis.core import QgsFeature, QgsGeometry, QgsMapSettings, QgsProject, QgsRectangle, QgsVectorLayer
 from qgis.PyQt import sip
 from qgis.PyQt.QtCore import QCoreApplication, QEvent, QObject, QSize, Qt, pyqtSignal
-from qgis.PyQt.QtWidgets import QApplication, QPushButton, QRadioButton, QWidget
+from qgis.PyQt.QtWidgets import QApplication, QMessageBox, QPushButton, QRadioButton, QWidget
 
 from motomo import config
 from motomo.api.client import ApiClient
@@ -86,12 +86,15 @@ class TraagDienst(NepDienst):
     def __init__(self):
         super().__init__()
         self.proef_vertraging_s = 0.0
+        self.project_vertraging_s = 0.0
         self.draden: list[tuple[str, threading.Thread]] = []
 
     def request(self, method, url, headers, body, timeout_s=30):
         self.draden.append((method, threading.current_thread()))
         if method == "POST" and url.endswith("/area-preview") and self.proef_vertraging_s:
             time.sleep(self.proef_vertraging_s)
+        if method == "GET" and url.rsplit("/", 1)[-1] in (A, B) and self.project_vertraging_s:
+            time.sleep(self.project_vertraging_s)
         return super().request(method, url, headers, body, timeout_s)
 
 
@@ -208,9 +211,17 @@ class Opzet:
     def open(self, index=0):
         self.kies(index)
         self.tab.gebied_aanpassen.click()
+        pomp(lambda: self.tab.gebied_venster is not None)
         v = self.tab.gebied_venster
-        assert v is not None and v.isVisible()
+        assert v.isVisible()
         return v
+
+    def project_gets(self):
+        return [u for m, u in self.dienst.aanroepen if m == "GET" and u.rsplit("/", 1)[-1] in (A, B)]
+
+    def volgorde(self):
+        """De aanroepen op het project zelf, in volgorde: GET (vers ophalen), POST (proefstand), PATCH."""
+        return [m for m, u in self.dienst.aanroepen if u.rsplit("/", 1)[-1] in (A, B, "area-preview")]
 
     def proeven(self):
         return [u for m, u in self.dienst.aanroepen if m == "POST" and u.endswith("/area-preview")]
@@ -320,9 +331,13 @@ def test_een_gebied_uit_de_lijst_staat_in_woorden_en_in_de_lijst():
 def test_ongewijzigd_terugsturen_verandert_niets_en_opslaan_blijft_uit():
     o = Opzet()
     v = o.open()
-    bekeken(o, v)
+    v.bekijk.click()
+    QCoreApplication.processEvents()
     assert v.gevolgen.text() == ga.GEEN_VERANDERING
     assert not v.opslaan.isEnabled() and v.vastgelegd is None
+    v.opslaan.click()
+    wacht(0.2)
+    assert o.proeven() == [] and o.patches() == []  # zonder nieuwe keuze gaat er niets weg
 
 
 def test_een_eigen_vorm_staat_in_woorden_zonder_keuze_en_zonder_verzoek():
@@ -383,20 +398,59 @@ def test_verkleinen_toont_de_entiteit_en_een_duidelijke_waarschuwing():
     assert "• Pand (pand): er kan data verdwijnen" in v.gevolgen.text()
     assert ga.PAST in v.gevolgen.text()
     assert not v.waarschuwing.isHidden()
-    assert v.waarschuwing.text().startswith("Let op: van Pand (pand) kan data uit de database van je organisatie")
+    assert v.waarschuwing.text().startswith(
+        "Je haalt deze gebieden weg: Zeist (gemeente, Utrecht).\n\n"
+        "Let op: van Pand (pand) kan data uit de database van je organisatie"
+    )
+    assert ga.JAARGANG not in v.waarschuwing.text()
     assert v.gevolgen.textFormat() == v.waarschuwing.textFormat() == Qt.TextFormat.PlainText
 
 
+def voeg_toe(v, naam="Amsterdam"):
+    z = zoeker(v)
+    z.veld.setText(naam)
+    pomp(lambda: z.treffers.count() == 1 and not z.bezig)
+    z.treffers.item(0).setCheckState(Qt.CheckState.Checked)
+
+
 def test_verdwijnt_er_niets_dan_geen_waarschuwing():
-    # Project B houdt Utrecht en Zeist voor pand: alleen Amsterdam erbij.
-    o = Opzet([project(), project(B, "Beta", level="zien")])
-    o.dienst.projecten[1]["entities"] = ["pand"]
+    o = Opzet()
     v = o.open()
-    o.dienst.gebieden.append(AMSTERDAM)
-    verwijder(v, 1)
+    voeg_toe(v)
     bekeken(o, v)
     assert v.waarschuwing.isHidden() and "Let op" not in v.gevolgen.text()
     assert ga.NIETS_WEG in v.gevolgen.text()
+
+
+def test_weghalen_zonder_verlies_volgens_motomo_staat_er_toch_en_vraagt_bevestiging():
+    # Project B houdt Utrecht en Zeist voor pand: volgens motomo verdwijnt er niets, maar Zeist gaat uit het project.
+    o = Opzet([project(), project(B, "Beta", level="zien")])
+    o.dienst.projecten[1]["entities"] = ["pand"]
+    v = o.open()
+    verwijder(v, 1)
+    bekeken(o, v)
+    assert v.waarschuwing.text() == "Je haalt deze gebieden weg: Zeist (gemeente, Utrecht)."
+    assert ga.NIETS_WEG in v.gevolgen.text()
+    v.opslaan.click()
+    box = doos(v)
+    assert "Je haalt deze gebieden weg: Zeist (gemeente, Utrecht)." in box.text() and ga.NIETS_WEG in box.text()
+    knop(box, "Annuleren").click()
+    pomp(lambda: v.bevestig_box is None)
+    assert o.patches() == []
+
+
+def test_een_niet_getrouw_overgenomen_gebied_vervangen_staat_er_onontkoombaar():
+    raar = {**UTRECHT, "geometrie": "x"}
+    o = Opzet([project(area={"kind": "areas", "areas": [raar, ZEIST]})])
+    v = o.open()
+    v.keuze.kies_bron(LIJST)
+    voeg_toe(v)
+    bekeken(o, v)
+    assert v.waarschuwing.text().startswith(
+        "Je vervangt het hele huidige gebied (2 gebieden, die de plugin niet allemaal kan lezen) door "
+    )
+    v.opslaan.click()
+    assert "Je vervangt het hele huidige gebied" in doos(v).text()
 
 
 def test_een_nieuwe_jaargang_toont_de_proefstand_als_verlies_ook_bij_alleen_toevoegen():
@@ -415,7 +469,7 @@ def test_een_nieuwe_jaargang_toont_de_proefstand_als_verlies_ook_bij_alleen_toev
     lichaam = json.loads(o.dienst.proef_lichamen[-1])
     assert lichaam["area"]["areas"][0] == buurt  # de jaargang gaat mee terug zoals de dienst hem gaf
     assert "er kan data verdwijnen" in v.gevolgen.text()
-    assert ga.TWIJFEL in v.waarschuwing.text()
+    assert v.waarschuwing.text().endswith(ga.JAARGANG)
 
 
 def test_past_het_niet_dan_geen_opslaan_en_de_knop_naar_het_abonnement():
@@ -557,15 +611,15 @@ def test_bevestigen_slaat_precies_het_voorvertoonde_lichaam_op_en_ververst():
 
 
 def test_verdwijnt_er_niets_dan_slaat_opslaan_op_zonder_bevestiging():
-    o = Opzet([project(), project(B, "Beta", level="zien")])
-    o.dienst.projecten[1]["entities"] = ["pand"]
+    o = Opzet()
     v = o.open()
-    verwijder(v, 1)
+    voeg_toe(v)
     bekeken(o, v)
     v.opslaan.click()
     assert v.bevestig_box is None
     klaar_met_opslaan(o)
     assert len(o.dienst.patch_lichamen) == 1 and o.successen
+    assert o.volgorde()[-3:] == ["GET", "POST", "PATCH"]  # vers ophalen, proefstand, dan pas opslaan
 
 
 def test_verandert_de_stand_tussen_proefstand_en_opslaan_dan_slaat_de_plugin_niet_op():
@@ -576,16 +630,17 @@ def test_verandert_de_stand_tussen_proefstand_en_opslaan_dan_slaat_de_plugin_nie
     v = o.open()
     verwijder(v, 1)
     bekeken(o, v)
-    assert v.waarschuwing.isHidden()  # er verdwijnt niets volgens de getoonde proefstand
+    assert "Let op" not in v.waarschuwing.text()  # er verdwijnt niets volgens de getoonde proefstand
     o.dienst.projecten[1]["entities"] = []
     v.opslaan.click()
+    knop(doos(v), venster_mod.TOCH_OPSLAAN).click()
     klaar_met_opslaan(o)
     assert o.dienst.patch_lichamen == []
     assert v.isVisible() and v.stand == "kiezen" and not v.opslaan.isEnabled()
     assert v.melding.text() == ga.VERANDERD and o.successen == []
 
 
-def test_area_changed_laat_de_proefstand_vervallen():
+def test_area_changed_bouwt_het_venster_opnieuw_op():
     o = Opzet()
     o.dienst.gebied_veranderd = True
     v = o.open()
@@ -594,8 +649,119 @@ def test_area_changed_laat_de_proefstand_vervallen():
     v.opslaan.click()
     knop(doos(v), venster_mod.TOCH_OPSLAAN).click()
     klaar_met_opslaan(o)
-    assert v.isVisible() and v.melding.text() == ga.VERANDERD and not v.opslaan.isEnabled()
-    assert o.successen == []
+    pomp(lambda: o.tab.gebied_venster is not None and o.tab.gebied_venster is not v)
+    nieuw = o.tab.gebied_venster
+    assert nieuw.melding.text() == ga.ANDER_GEWIJZIGD and not nieuw.opslaan.isEnabled()
+    assert o.successen == [] and o.dienst.patch_lichamen == []
+
+
+# -- K1: het huidige gebied is vers -----------------------------------------------------------------------------------
+
+
+def test_het_venster_toont_het_gebied_van_nu_niet_dat_van_de_oude_lijst():
+    o = Opzet()
+    o.dienst.wijzig_gebied(A, {"kind": "areas", "areas": [UTRECHT, ZEIST, AMSTERDAM]})  # na het laden van de lijst
+    v = o.open()
+    assert gekozen_teksten(zoeker(v)) == [
+        "Utrecht (gemeente, Utrecht)",
+        "Zeist (gemeente, Utrecht)",
+        "Amsterdam (gemeente, Noord-Holland)",
+    ]
+    assert v.nu.text().startswith("Nu: 3 gebieden")
+    # Alleen Bekijk gevolgen en Opslaan, zonder keuze: niets gaat weg, ook niet de wijziging van de collega.
+    v.bekijk.click()
+    QCoreApplication.processEvents()
+    assert not v.opslaan.isEnabled() and o.proeven() == []
+
+
+def test_wijzigt_een_collega_het_gebied_na_het_openen_dan_geen_patch_en_een_nieuw_venster():
+    o = Opzet()
+    v = o.open()
+    voeg_toe(v)
+    bekeken(o, v)
+    o.dienst.wijzig_gebied(A, {"kind": "areas", "areas": [UTRECHT, ZEIST, {**AMSTERDAM, "label": "Mokum"}]})
+    v.opslaan.click()
+    klaar_met_opslaan(o)
+    pomp(lambda: o.tab.gebied_venster is not None and o.tab.gebied_venster is not v)
+    assert o.dienst.patch_lichamen == [] and o.successen == []
+    nieuw = o.tab.gebied_venster
+    assert nieuw.melding.text() == ga.ANDER_GEWIJZIGD
+    assert "Mokum (gemeente, Noord-Holland)" in gekozen_teksten(zoeker(nieuw))
+    assert not nieuw.opslaan.isEnabled() and nieuw.vastgelegd is None
+
+
+def test_mislukt_het_ophalen_dan_geen_venster_en_een_melding():
+    o = Opzet()
+    o.kies(0)
+    voor = len(o.meldingen)
+    o.dienst.projecten.clear()  # de dienst kent het project niet meer: 404
+    o.tab.gebied_aanpassen.click()
+    pomp(lambda: len(o.meldingen) > voor)
+    assert o.tab.gebied_venster is None and o.tab.gebied_stand == "rust"
+    assert o.meldingen[-1].startswith("Het huidige gebied van dit project ophalen lukt nu niet:")
+
+
+def test_dock_dicht_tijdens_het_ophalen_opent_geen_venster():
+    o = Opzet()
+    o.dienst.project_vertraging_s = 0.4
+    o.kies(0)
+    o.tab.gebied_aanpassen.click()
+    assert o.tab.gebied_stand == "openen" and not o.tab.gebied_aanpassen.isEnabled()
+    o.tab.annuleer()
+    wacht(0.7)
+    assert o.tab.gebied_venster is None and o.tab.gebied_stand == "rust"
+
+
+def test_dock_dicht_tijdens_het_opslaan_stuurt_geen_patch():
+    o = Opzet()
+    v = o.open()
+    voeg_toe(v)
+    bekeken(o, v)
+    o.dienst.proef_vertraging_s = 0.5  # de controle vlak voor het opslaan loopt nog
+    voor = len([m for m, _d in o.dienst.draden if m == "POST"])
+    v.opslaan.click()
+    # De tweede proefstand is vertrokken (de nepdienst wacht nog met antwoorden): nu gaat het dock dicht.
+    pomp(lambda: len([m for m, _d in o.dienst.draden if m == "POST"]) > voor)
+    o.tab.annuleer()
+    wacht(1.0)
+    assert o.patches() == [] and o.tab.gebied_venster is None
+
+
+# -- B4: de toestemming -----------------------------------------------------------------------------------------------
+
+
+def test_na_toestemming_eerst_de_verse_controle_en_de_proefstand_dan_pas_het_opslaan():
+    o = Opzet(scopes=LEESSCOPES)
+    v = o.open()
+    verwijder(v, 1)
+    bekeken(o, v)
+    voorvertoond = o.dienst.proef_lichamen[-1]
+    voor = len(o.volgorde())
+    v.opslaan.click()
+    knop(doos(v), venster_mod.TOCH_OPSLAAN).click()
+    vraag = o.tab._schrijven._vraag
+    pomp(lambda: vraag.venster is not None)
+    knop(vraag.venster, "Doorgaan").click()
+    pomp(lambda: o.tab.gebied_stand == "rust" and o.successen, seconden=20)
+    na = o.volgorde()[voor:]
+    assert na[-3:] == ["GET", "POST", "PATCH"] and na.count("PATCH") == 1
+    assert o.dienst.proef_lichamen[-1] == voorvertoond and o.dienst.patch_lichamen == [voorvertoond]
+
+
+def test_een_wijziging_tijdens_de_toestemming_houdt_het_opslaan_tegen():
+    o = Opzet(scopes=LEESSCOPES)
+    v = o.open()
+    verwijder(v, 1)
+    bekeken(o, v)
+    o.dienst.tijdens_browser = lambda _url: o.dienst.wijzig_gebied(A, {"kind": "areas", "areas": [UTRECHT, AMSTERDAM]})
+    v.opslaan.click()
+    knop(doos(v), venster_mod.TOCH_OPSLAAN).click()
+    vraag = o.tab._schrijven._vraag
+    pomp(lambda: vraag.venster is not None)
+    knop(vraag.venster, "Doorgaan").click()
+    pomp(lambda: o.tab.gebied_venster is not None and o.tab.gebied_venster is not v, seconden=20)
+    assert o.dienst.patch_lichamen == [] and o.successen == []
+    assert o.tab.gebied_venster.melding.text() == ga.ANDER_GEWIJZIGD
 
 
 def test_een_weigering_met_code_toont_de_tekst_van_de_dienst_en_het_venster_blijft():
@@ -836,12 +1002,27 @@ def test_enter_in_de_bevestiging_bevestigt_nooit(toets):
     box.activateWindow()
     toch = knop(box, venster_mod.TOCH_OPSLAAN)
     assert not toch.autoDefault() and not toch.isDefault()
+    annuleren = knop(box, "Annuleren")
+    assert box.defaultButton() is annuleren and box.escapeButton() is annuleren
+    gekozen = []
+    box.buttonClicked.connect(gekozen.append)
     toch.setFocus()
     druk(toch, toets, herhaling=True)  # een vastgehouden Enter
     druk(toch, toets)
     pomp(lambda: v.bevestig_box is None)
     wacht(0.2)
+    assert gekozen == [annuleren]  # Return en Enter komen op Annuleren uit
     assert o.patches() == [] and v.stand == "klaar"
+
+
+def test_de_bevestiging_is_geen_native_venster_waar_qt_dat_kent():
+    o = Opzet()
+    v = klaar_venster(o)
+    v.opslaan.click()
+    box = doos(v)
+    optie = getattr(getattr(QMessageBox, "Option", None), "DontUseNativeDialog", None)
+    if optie is not None:
+        assert box.testOption(optie)
 
 
 def test_spatie_die_opslaan_vasthoudt_komt_in_de_bevestiging_op_annuleren():

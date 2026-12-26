@@ -57,9 +57,13 @@ Gedraagt zich zoals de code van motomo (core, origin/main, december 2026) en bet
   (`datacatalog/src/samenstellen/proefstand.ts`): per entiteit over alle projecten met die entiteit, een vlak alleen
   gedekt door hetzelfde vlak in dezelfde jaargang, heel Nederland dekt alles. `vol`: de poort van de database weigert
   (proefstand `fits: false` met `DATABASE_FULL`, het opslaan 402). `gebied_veranderd`: het opslaan geeft 409
-  `AREA_CHANGED` (`catalog-projects.service.ts:224-228`). `proef_antwoord` en `patch_antwoord` vervangen het antwoord
-  (een Response of een uitzondering); `bij_patch` loopt vlak voor het opslaan; `proef_lichamen` en `patch_lichamen`
-  leggen de lichamen byte voor byte vast.
+  `AREA_CHANGED` (`catalog-projects.service.ts:282-285`). `proef_antwoord` en `patch_antwoord` vervangen het antwoord
+  (een Response of een uitzondering); `bij_patch` loopt vlak voor het opslaan, `bij_proef` vlak voor een proefstand;
+  `proef_lichamen` en `patch_lichamen` leggen de lichamen byte voor byte vast. Een vorm zonder coördinaten geeft op
+  de proefstand 400 `AREA_EMPTY` (`assertShapeNotEmpty`, project-area-preview.service.ts:39-53).
+- `GET /org-catalog/projects/:id` (`data:read`, org-catalog.controller.ts:76-81) geeft het project met `updatedAt`;
+  het opslaan zet een nieuwe `updatedAt`, en `wijzig_gebied` doet wat een collega op motomo.nl doet: een ander
+  gebied en een nieuwe `updatedAt`.
 
 Alleen hostnamen onder `.example`; de browser roept de loopback-redirect op 127.0.0.1 echt aan.
 """
@@ -191,6 +195,8 @@ class NepDienst:
         self.proef_antwoord: Response | Exception | None = None
         self.patch_antwoord: Response | Exception | None = None
         self.bij_patch = None
+        self.bij_proef = None
+        self._versie = itertools.count(1)
         self.proef_lichamen: list[bytes] = []
         self.patch_lichamen: list[bytes] = []
         self._teller = itertools.count(1)
@@ -241,6 +247,9 @@ class NepDienst:
         if method == "PATCH" and self.bij_patch is not None:
             haak, self.bij_patch = self.bij_patch, None
             haak()
+        if method == "POST" and url.endswith("/area-preview") and self.bij_proef is not None:
+            haak, self.bij_proef = self.bij_proef, None
+            haak()
         if method == "POST" and url == TOKEN and self.bij_code is not None:
             velden = {k: v[0] for k, v in parse_qs(body.decode()).items()}
             if velden.get("grant_type") == "authorization_code":
@@ -290,6 +299,8 @@ class NepDienst:
             return self._proef(headers, gevonden.group(1), body)
         if method == "PATCH" and (gevonden := PROJECT_PAD.fullmatch(url)):
             return self._patch(headers, gevonden.group(1), body)
+        if method == "GET" and (gevonden := PROJECT_PAD.fullmatch(url)):
+            return self._een_project(headers, gevonden.group(1))
         if method == "GET" and url.startswith(GEBIEDEN_URL + "/geometry"):
             return self._bearer(headers, "catalog:read") or _json(
                 403, {"statusCode": 403, "message": "bearer niet toegestaan op deze route", "error": "Forbidden"}
@@ -712,6 +723,33 @@ class NepDienst:
                 entiteiten.append({"entity": naam, "loses": verlies, "gains": winst})
         return {"changed": changed, "loses": any(e["loses"] for e in entiteiten), "entities": entiteiten}
 
+    def wijzig_gebied(self, project_id: str, area: dict) -> None:
+        """Een collega wijzigt het gebied op motomo.nl: een ander gebied en een nieuwe `updatedAt`."""
+        project = next(p for p in self.projecten if p["id"] == project_id)
+        project.pop("_vastgelegd", None)
+        project["area"] = area
+        project["updatedAt"] = self._nieuwe_versie()
+
+    def _nieuwe_versie(self) -> str:
+        return f"2026-12-26T10:{next(self._versie):02d}:00.000Z"
+
+    def _antwoord(self, project: dict) -> dict:
+        antwoord = {k: v for k, v in project.items() if not k.startswith("_")}
+        antwoord.setdefault("updatedAt", "2026-12-01T09:00:00.000Z")
+        return antwoord
+
+    def _een_project(self, headers, project_id: str) -> Response:
+        fout = self._bearer(headers, "data:read")
+        if fout is not None:
+            return fout
+        if not UUID.fullmatch(project_id):
+            tekst = "Validation failed (uuid is expected)"
+            return _json(400, {"statusCode": 400, "message": tekst, "error": "Bad Request"})
+        project = next((p for p in self.projecten if p["id"] == project_id), None)
+        if project is None:
+            return self._weigering(404, "Not Found", "PROJECT_NOT_FOUND", "Dit project bestaat niet.")
+        return _json(200, self._antwoord(project))
+
     def _vol_weigering(self) -> dict:
         return {"code": "DATABASE_FULL", "message": "Dit past niet in de database van je abonnement."}
 
@@ -726,6 +764,8 @@ class NepDienst:
             return self.proef_antwoord
         if gebied is None:
             return _json(200, {"changed": False, "fits": True, "refusal": None, "loses": False, "entities": []})
+        if gebied["kind"] == "shape" and not gebied["geometry"].get("coordinates"):
+            return self._weigering(400, "Bad Request", "AREA_EMPTY", "Het gebied is leeg.")
         effect = self._effect(project, gebied)
         weigering = self._vol_weigering() if self.vol else None
         stand = {"changed": effect["changed"], "fits": weigering is None, "refusal": weigering}
@@ -751,7 +791,8 @@ class NepDienst:
             project["area"] = {"kind": "shape"} if gebied["kind"] == "shape" else gebied
             vorm = {"key": "k2", "areaKm2": 2.0, "fixedAt": "2026-12-26T10:00:00.000Z"}
             project["shape"] = None if gebied["kind"] == "none" else vorm
-        antwoord = {k: v for k, v in project.items() if not k.startswith("_")}
+            project["updatedAt"] = self._nieuwe_versie()
+        antwoord = self._antwoord(project)
         if project.get("entities"):
             antwoord["updatedEntities"] = len(project["entities"])
         return _json(200, antwoord)

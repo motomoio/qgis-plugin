@@ -12,6 +12,7 @@ onzeker antwoord sluit het venster en ververst, zonder tweede poging (die kan ee
 from __future__ import annotations
 
 import html
+import threading
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from typing import Callable
@@ -467,8 +468,10 @@ class ProjectsTab(QWidget):
         self._kies_na_laden: str | None = None  # het id dat na het verversen gekozen moet staan
         self._beheer.bij_annuleren(self._sluit_nieuw_venster)
         # Gebied aanpassen: "rust", "invullen" (venster open) of "schrijven" (het opslaan loopt); hoogstens één.
-        self.gebied_stand = "rust"
+        self.gebied_stand = "rust"  # ook "openen": het project wordt vers opgehaald
         self.gebied_venster: GebiedVenster | None = None
+        self._gebied_nummer = 0
+        self._gebied_stop = threading.Event()
         self._beheer.bij_annuleren(self._sluit_gebied_venster)
 
         self.uitleg = QLabel(UITLEG, self)
@@ -1516,11 +1519,52 @@ class ProjectsTab(QWidget):
             if verstuurd:
                 afgeschermd(self.vernieuwen)
 
-    def _gebied_venster_openen(self, project: Project) -> None:
+    def _gebied_venster_openen(self, project: Project, zin: str = "") -> None:
+        """Haalt eerst het project vers op (`data:read`, in een taak): het venster toont en kiest tegen het gebied van
+        nu, niet tegen de lijst van Mijn projecten, die uren oud kan zijn. Lukt dat niet, dan geen venster."""
         if self._schrijven is None or self.gebied_stand != "rust" or not self._ingelogd():
             return
         if not project.mag_wijzigen or project.work_area:
             return
+        self.gebied_stand = "openen"
+        self._gebied_nummer += 1
+        nummer, client, pid = self._gebied_nummer, self._client, project.id
+        self._knoppen_bijwerken()
+        try:
+            self._beheer.start(
+                "motomo: gebied van het project ophalen",
+                lambda _taak: (ga.haal_basis(client, pid),),  # in een tupel, zoals elke taak hier
+                lambda fout, uitkomst: self._gebied_afgeschermd(self._gebied_opgehaald, nummer, zin, fout, uitkomst),
+            )
+        except Exception:
+            self.gebied_stand = "rust"
+            raise
+
+    def _gebied_opgehaald(self, nummer: int, zin: str, fout: BaseException | None, uitkomst) -> None:
+        if nummer != self._gebied_nummer or self.gebied_stand != "openen":
+            return  # een laat antwoord: het tabblad annuleerde intussen
+        self.gebied_stand = "rust"
+        self._knoppen_bijwerken()
+        if not self._ingelogd():
+            return
+        basis = uitkomst[0] if fout is None and isinstance(uitkomst, tuple) and len(uitkomst) == 1 else None
+        if not isinstance(basis, ga.Basis):
+            if fout is not None:
+                QgsMessageLog.logMessage(
+                    f"gebied ophalen mislukt: {type(fout).__name__} {getattr(fout, 'status', '')}".rstrip(),
+                    "motomo",
+                    Qgis.MessageLevel.Warning,
+                )
+            self._melding(ga.ophalen_mislukt(fout if fout is not None else ApiError(200, catalog.GEEN_BEVESTIGING, "")))
+            return
+        if not basis.project.mag_wijzigen or basis.project.work_area:
+            self._melding(ga.NIET_MEER_WIJZIGEN)
+            self.vernieuwen()
+            return
+        self._gebied_venster_tonen(basis, zin)
+
+    def _gebied_venster_tonen(self, basis: ga.Basis, zin: str) -> None:
+        project = basis.project
         self.gebied_stand = "invullen"
         self._knoppen_bijwerken()
         client, pid = self._client, project.id
@@ -1536,7 +1580,7 @@ class ProjectsTab(QWidget):
             )
 
         self.gebied_venster = open_gebied_venster(
-            project,
+            basis,
             bekijk,
             lambda vast: self._gebied_afgeschermd(self._gebied_opslaan, project, vast),
             self._open_url,
@@ -1547,6 +1591,8 @@ class ProjectsTab(QWidget):
             zoeken,
             self._titels,
         )
+        if zin:
+            self.gebied_venster.zeg(zin)
 
     def _gebied_venster_dicht(self, venster: GebiedVenster) -> None:
         if self.gebied_venster is not venster:
@@ -1559,6 +1605,10 @@ class ProjectsTab(QWidget):
 
     def _sluit_gebied_venster(self) -> None:
         """Het tabblad annuleert (dock dicht, uitgelogd, unload): het venster gaat dicht en er gaat niets weg."""
+        self._gebied_stop.set()  # een lopend opslaan stuurt geen PATCH meer
+        self._gebied_nummer += 1  # een lopend ophalen opent geen venster meer
+        if self.gebied_stand == "openen":
+            self.gebied_stand = "rust"
         venster, self.gebied_venster = self.gebied_venster, None
         if venster is not None and not sip.isdeleted(venster):
             venster.sluit_zonder_antwoord()
@@ -1572,12 +1622,14 @@ class ProjectsTab(QWidget):
                 venster.fout(ga.MISLUKT_IN_PLUGIN)
             return
         try:
-            client, pid, data, getoond = self._client, project.id, vast.lichaam, vast.proefstand
+            client, pid, data, getoond, basis = self._client, project.id, vast.lichaam, vast.proefstand, vast.basis
+            # Eén stop per opslaan: gaat het venster dicht (dock, uitloggen), dan vertrekt er geen PATCH meer.
+            stop = self._gebied_stop = threading.Event()
             # Pas vlak vóór `start`: een fout hiervoor laat geen stand "schrijven" achter zonder aanvraag.
             self.gebied_stand = "schrijven"
             self._schrijven.start(
                 "motomo: gebied aanpassen",
-                lambda: ga.opslaan(client, pid, data, getoond),
+                lambda: ga.opslaan(client, pid, data, getoond, basis, stop.is_set),
                 lambda fout, uitkomst: self._gebied_afgeschermd(self._gebied_opgeslagen, project, vast, fout, uitkomst),
             )
         except Exception as fout:
@@ -1606,7 +1658,7 @@ class ProjectsTab(QWidget):
             self._sluit_gebied_venster()
             self.gebied_stand = "rust"
             self._knoppen_bijwerken()
-            afgeschermd(self._succes, ga.gelukt_tekst(project, vast.gebied))
+            afgeschermd(self._succes, ga.gelukt_tekst(project, uitkomst))
             self._kies_na_laden = project.id
             self.vernieuwen()
             return
@@ -1618,6 +1670,13 @@ class ProjectsTab(QWidget):
             afgeschermd(self._melding, weigering.tekst)
             if ga.bereikte_de_dienst(fout):
                 self.vernieuwen()
+            return
+        if weigering.herbouw:
+            # Het gebied van het project veranderde: opnieuw opbouwen met het verse gebied, met de zin waarom.
+            self._sluit_gebied_venster()
+            self.gebied_stand = "rust"
+            self.vernieuwen()
+            self._gebied_venster_openen(project, weigering.tekst)
             return
         # Een duidelijke weigering: er is niets opgeslagen; het venster blijft open, de proefstand vervalt.
         self.gebied_stand = "invullen"

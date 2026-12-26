@@ -31,7 +31,7 @@ def nep_hosts(monkeypatch):
     monkeypatch.setattr(config, "API_URL", "https://api.example")
 
 
-def project(area=None, km2=None, naam="Alpha"):
+def project(area=None, km2=None, naam="Alpha", updated_at="2026-12-01T09:00:00.000Z"):
     return Project(
         id=PID,
         name=naam,
@@ -43,6 +43,7 @@ def project(area=None, km2=None, naam="Alpha"):
         level="wijzigen",
         area=area,
         shape_km2=km2,
+        updated_at=updated_at,
     )
 
 
@@ -155,13 +156,66 @@ def test_de_gevolgen_noemen_elke_entiteit_en_waarschuwen_duidelijk_als_er_data_v
     assert ga.PAST in g.tekst
     assert g.waarschuwing.startswith("Let op: van Pand (pand) kan data uit de database van je organisatie verdwijnen")
     assert "collega's" in g.waarschuwing
-    assert ga.TWIJFEL in g.waarschuwing
+    # Niets weggehaald en toch verlies: de jaargangzin, als feit.
+    assert g.waarschuwing.endswith(ga.JAARGANG)
+    assert "twijfel" not in g.waarschuwing.lower()
+
+
+ZEIST = {"type": "gemeente", "ref": "GM0355", "label": "Zeist", "context": "Utrecht"}
+
+
+def lijst(*refs):
+    return Gebied({"kind": "areas", "areas": list(refs)}, "lijst")
+
+
+def test_wat_je_weghaalt_staat_bij_naam_in_de_waarschuwing_zonder_de_jaargangzin():
+    nu = ga.huidig(project({"kind": "areas", "areas": [UTRECHT, ZEIST]}))
+    wat = ga.wijziging(nu, lijst(UTRECHT))
+    assert wat.weg == ("Zeist (gemeente, Utrecht)",) and not wat.vervangt and not wat.ongewijzigd
+    g = ga.gevolgen(stand(entities=[("pand", True, False)]), {}, wat)
+    assert g.waarschuwing.startswith("Je haalt deze gebieden weg: Zeist (gemeente, Utrecht).")
+    assert ga.JAARGANG not in g.waarschuwing
+    tekst = ga.bevestiging(project(), stand(entities=[("pand", True, False)]), {}, wat)
+    assert "Je haalt deze gebieden weg: Zeist (gemeente, Utrecht)." in tekst and ga.JAARGANG not in tekst
+
+
+def test_weghalen_staat_er_ook_als_motomo_geen_verlies_meldt():
+    nu = ga.huidig(project({"kind": "areas", "areas": [UTRECHT, ZEIST]}))
+    g = ga.gevolgen(stand(entities=[("pand", False, False)]), {}, ga.wijziging(nu, lijst(UTRECHT)))
+    assert g.waarschuwing == "Je haalt deze gebieden weg: Zeist (gemeente, Utrecht)."
+    assert ga.NIETS_WEG in g.tekst
+
+
+def test_een_andere_soort_of_een_niet_getrouw_overgenomen_gebied_is_een_volledige_vervanging():
+    kaart = Gebied({"kind": "shape", "geometry": {}}, "het kaartbeeld", 2.0)
+    nu = ga.huidig(project({"kind": "areas", "areas": [UTRECHT, ZEIST]}))
+    wat = ga.wijziging(nu, kaart)
+    assert wat.vervangt and wat.zin == (
+        "Je vervangt het hele huidige gebied (2 gebieden: Utrecht (gemeente, Utrecht) en Zeist (gemeente, Utrecht)) "
+        "door het kaartbeeld (ongeveer 2,0 km²)."
+    )
+    onleesbaar = ga.huidig(project({"kind": "areas", "areas": [{**UTRECHT, "x": 1}, ZEIST]}))
+    wat = ga.wijziging(onleesbaar, lijst(ZEIST))
+    assert wat.vervangt and wat.zin.startswith("Je vervangt het hele huidige gebied (2 gebieden, die de plugin")
+    g = ga.gevolgen(stand(entities=[("pand", False, True)]), {}, wat)
+    assert g.waarschuwing == wat.zin  # ook zonder verlies volgens motomo: onontkoombaar
+    vorm = ga.huidig(project({"kind": "shape"}, km2=3.0))
+    assert ga.wijziging(vorm, lijst(UTRECHT)).vervangt
+
+
+def test_dezelfde_vlakken_als_nu_is_geen_verandering_ook_als_motomo_iets_anders_zegt():
+    nu = ga.huidig(project({"kind": "areas", "areas": [UTRECHT, ZEIST]}))
+    wat = ga.wijziging(nu, lijst(ZEIST, UTRECHT))
+    assert wat.ongewijzigd and wat.zin == ""
+    g = ga.gevolgen(stand(entities=[("pand", True, False)]), {}, wat)
+    assert not g.kan_opslaan and g.tekst == ga.GEEN_VERANDERING
 
 
 def test_verdwijnt_er_niets_dan_geen_dreigende_tekst():
     g = ga.gevolgen(stand(entities=[("pand", False, True)]), {})
     assert g.kan_opslaan and g.waarschuwing == ""
     assert ga.NIETS_WEG in g.tekst and "Let op" not in g.tekst
+    assert ga.NIETS_WEG.startswith("Volgens motomo") and "geen garantie" in ga.NIETS_WEG
 
 
 def test_zonder_verandering_kan_er_niet_worden_opgeslagen():
@@ -207,28 +261,66 @@ PROEF = {
     "loses": True,
     "entities": [{"entity": "pand", "loses": True, "gains": False}],
 }
-PROJECT = {"id": PID, "name": "Alpha", "area": {"kind": "none"}, "entities": ["pand"], "level": "wijzigen"}
+PROJECT = {
+    "id": PID,
+    "name": "Alpha",
+    "area": {"kind": "areas", "areas": [UTRECHT]},
+    "entities": ["pand"],
+    "level": "wijzigen",
+    "updatedAt": "2026-12-01T09:00:00.000Z",
+}
+BASIS = ga.basis(catalog._project(PROJECT))
 
 
-def test_opslaan_controleert_eerst_dezelfde_proefstand_met_dezelfde_bytes():
-    transport = FakeTransport(json_response(200, PROEF), json_response(200, PROJECT))
+def test_opslaan_haalt_eerst_het_project_dan_dezelfde_proefstand_met_dezelfde_bytes():
+    transport = FakeTransport(json_response(200, PROJECT), json_response(200, PROEF), json_response(200, PROJECT))
     api = ApiClient(transport, FakeTokens())
     getoond = catalog._proefstand(PROEF)
-    uitkomst = ga.opslaan(api, PID, b'{"area":{"kind":"none"}}', getoond)
+    uitkomst = ga.opslaan(api, PID, b'{"area":{"kind":"none"}}', getoond, BASIS)
     assert uitkomst.id == PID
     assert [(c.method, c.body) for c in transport.calls] == [
+        ("GET", None),
         ("POST", b'{"area":{"kind":"none"}}'),
         ("PATCH", b'{"area":{"kind":"none"}}'),
     ]
 
 
+@pytest.mark.parametrize(
+    "vers",
+    [
+        {**PROJECT, "area": {"kind": "areas", "areas": [UTRECHT, BUURT]}},
+        {**PROJECT, "updatedAt": "2026-12-01T09:30:00.000Z"},
+    ],
+)
+def test_is_het_project_intussen_gewijzigd_dan_slaat_de_plugin_niet_op(vers):
+    transport = FakeTransport(json_response(200, vers))
+    api = ApiClient(transport, FakeTokens())
+    with pytest.raises(ga.StandVeranderd) as fout:
+        ga.opslaan(api, PID, b"{}", catalog._proefstand(PROEF), BASIS)
+    assert [c.method for c in transport.calls] == ["GET"]  # geen proefstand, geen PATCH
+    assert fout.value.basis is not None and fout.value.basis.project.area == vers["area"]
+    w = ga.weigering(fout.value)
+    assert w.herbouw and w.vervallen and w.tekst == ga.ANDER_GEWIJZIGD
+
+
 def test_is_de_stand_intussen_anders_dan_slaat_de_plugin_niet_op():
     meer = {**PROEF, "entities": [*PROEF["entities"], {"entity": "perceel", "loses": True, "gains": False}]}
-    transport = FakeTransport(json_response(200, meer))
+    transport = FakeTransport(json_response(200, PROJECT), json_response(200, meer))
     api = ApiClient(transport, FakeTokens())
-    with pytest.raises(ga.StandVeranderd):
-        ga.opslaan(api, PID, b"{}", catalog._proefstand(PROEF))
-    assert [c.method for c in transport.calls] == ["POST"]  # geen PATCH
+    with pytest.raises(ga.StandVeranderd) as fout:
+        ga.opslaan(api, PID, b"{}", catalog._proefstand(PROEF), BASIS)
+    assert [c.method for c in transport.calls] == ["GET", "POST"]  # geen PATCH
+    assert fout.value.basis is None and not ga.weigering(fout.value).herbouw
+
+
+def test_gaat_het_venster_dicht_tijdens_de_controle_dan_gaat_er_geen_patch_weg():
+    transport = FakeTransport(json_response(200, PROJECT), json_response(200, PROEF))
+    api = ApiClient(transport, FakeTokens())
+    dicht = iter([False, True])
+    with pytest.raises(ga.Afgebroken):
+        ga.opslaan(api, PID, b"{}", catalog._proefstand(PROEF), BASIS, lambda: next(dicht))
+    assert [c.method for c in transport.calls] == ["GET", "POST"]
+    assert not ga.bereikte_de_dienst(ga.Afgebroken())
 
 
 @pytest.mark.parametrize(
@@ -236,11 +328,28 @@ def test_is_de_stand_intussen_anders_dan_slaat_de_plugin_niet_op():
     [ApiError(0, None, "Geen verbinding met motomo."), json_response(500, {}), json_response(200, {"changed": True})],
 )
 def test_mislukt_de_controle_dan_slaat_de_plugin_niet_op(antwoord):
+    transport = FakeTransport(json_response(200, PROJECT), antwoord)
+    api = ApiClient(transport, FakeTokens())
+    with pytest.raises(ga.ControleMislukt):
+        ga.opslaan(api, PID, b"{}", catalog._proefstand(PROEF), BASIS)
+    assert [c.method for c in transport.calls] == ["GET", "POST"]
+
+
+@pytest.mark.parametrize(
+    "antwoord",
+    [
+        ApiError(0, None, "Geen verbinding met motomo."),
+        json_response(500, {}),
+        json_response(200, {**PROJECT, "updatedAt": None}),
+        json_response(200, {**PROJECT, "id": "6f1c1d6a-0000-4000-8000-000000000009"}),
+    ],
+)
+def test_mislukt_het_ophalen_van_het_project_dan_slaat_de_plugin_niet_op(antwoord):
     transport = FakeTransport(antwoord)
     api = ApiClient(transport, FakeTokens())
     with pytest.raises(ga.ControleMislukt):
-        ga.opslaan(api, PID, b"{}", catalog._proefstand(PROEF))
-    assert [c.method for c in transport.calls] == ["POST"]
+        ga.opslaan(api, PID, b"{}", catalog._proefstand(PROEF), BASIS)
+    assert [c.method for c in transport.calls] == ["GET"]
 
 
 def test_de_controle_tegen_de_nepdienst_ziet_dat_een_collega_intussen_iets_veranderde():
@@ -278,16 +387,65 @@ def test_de_controle_tegen_de_nepdienst_ziet_dat_een_collega_intussen_iets_veran
     lichaam = (
         b'{"area":{"kind":"shape","geometry":{"type":"Polygon","coordinates":[[[5,52],[5.1,52],[5.1,52.1],[5,52]]]}}}'
     )
+    vast = ga.haal_basis(api, PID)
     getoond = catalog.area_preview(api, PID, lichaam)
     assert getoond.verdwijnt == ()  # project B houdt Utrecht voor perceel
     dienst.projecten[1]["entities"] = []
     with pytest.raises(ga.StandVeranderd):
-        ga.opslaan(api, PID, lichaam, getoond)
+        ga.opslaan(api, PID, lichaam, getoond, vast)
     assert dienst.patch_lichamen == []
     # Zonder verandering gaat precies het voorvertoonde lichaam weg.
     getoond = catalog.area_preview(api, PID, lichaam)
-    ga.opslaan(api, PID, lichaam, getoond)
+    ga.opslaan(api, PID, lichaam, getoond, vast)
     assert dienst.patch_lichamen == [lichaam]
+
+
+def nep_api(dienst):
+    dienst.access_tokens["tok"] = {"data:read", "catalog:write"}
+
+    class Tokens:
+        def access_token(self):
+            return "tok"
+
+        def refresh(self):
+            return False
+
+    return ApiClient(dienst, Tokens())
+
+
+def test_wijzigt_een_collega_het_gebied_na_het_openen_dan_draait_de_plugin_dat_niet_terug():
+    """K1: het venster opende op A; een collega maakte er A + Zeist van. De plugin stuurt A + Binnenstad (wat de
+    gebruiker zag en koos) niet: Zeist zou verdwijnen terwijl het nergens in het venster stond."""
+    dienst = NepDienst()
+    dienst.gebieden = [UTRECHT, ZEIST, {k: v for k, v in BUURT.items() if k != "vintage"}]
+    dienst.projecten = [
+        {
+            "id": PID,
+            "name": "A",
+            "area": {"kind": "areas", "areas": [UTRECHT]},
+            "entities": ["pand"],
+            "level": "wijzigen",
+        },
+    ]
+    api = nep_api(dienst)
+    vast = ga.haal_basis(api, PID)
+    lichaam = ga.lichaam(Gebied({"kind": "areas", "areas": [UTRECHT, BUURT]}, "lijst"))
+    getoond = catalog.area_preview(api, PID, lichaam)
+    dienst.wijzig_gebied(PID, {"kind": "areas", "areas": [UTRECHT, ZEIST]})
+    with pytest.raises(ga.StandVeranderd) as fout:
+        ga.opslaan(api, PID, lichaam, getoond, vast)
+    assert dienst.patch_lichamen == []
+    assert fout.value.basis.project.area == {"kind": "areas", "areas": [UTRECHT, ZEIST]}
+
+
+def test_de_nepdienst_geeft_area_empty_op_een_lege_vorm():
+    dienst = NepDienst()
+    dienst.projecten = [{"id": PID, "name": "A", "area": {"kind": "none"}, "entities": [], "level": "wijzigen"}]
+    api = nep_api(dienst)
+    with pytest.raises(ApiError) as fout:
+        catalog.area_preview(api, PID, b'{"area":{"kind":"shape","geometry":{"type":"Polygon","coordinates":[]}}}')
+    assert (fout.value.status, fout.value.code) == (400, "AREA_EMPTY")
+    assert "leeg" in ga.proef_mislukt(fout.value)
 
 
 # -- de zinnen -------------------------------------------------------------------------------------------------------
@@ -329,7 +487,7 @@ def test_weigeringen_van_het_opslaan():
     )
     assert ga.weigering(ApiError(402, None, "Payment Required")).tekst.startswith(ga.EIGEN_ZIN[402])
     w = ga.weigering(ApiError(409, "AREA_CHANGED", "Het gebied van dit project is intussen …"))
-    assert w.vervallen and not w.onzeker and w.tekst == ga.VERANDERD
+    assert w.vervallen and w.herbouw and not w.onzeker and w.tekst == ga.ANDER_GEWIJZIGD
     w = ga.weigering(ga.StandVeranderd())
     assert w.vervallen and w.tekst == ga.VERANDERD
     w = ga.weigering(ga.ControleMislukt(ApiError(0, None, "Geen verbinding met motomo.")))
@@ -369,12 +527,19 @@ def test_niet_uitgevoerd_en_niet_ingelogd_zijn_zeker_niets():
         assert not ga.bereikte_de_dienst(fout)
 
 
-def test_gelukt():
-    gebied = Gebied({"kind": "none"}, "het kaartbeeld", 3.2)
-    assert ga.gelukt_tekst(project(), gebied) == (
-        "Het gebied van Alpha is nu het kaartbeeld (ongeveer 3,2 km²). "
-        "Hoe ver de levering is, zie je in Mijn projecten."
+def test_gelukt_noemt_wat_de_dienst_teruggaf():
+    opgeslagen = project({"kind": "areas", "areas": [BUURT]})
+    assert ga.gelukt_tekst(project(), opgeslagen) == (
+        "Het gebied van Alpha is nu Binnenstad (buurt, Utrecht). Hoe ver de levering is, zie je in Mijn projecten."
     )
+    vorm = project({"kind": "shape"}, km2=3.2)
+    assert ga.gelukt_tekst(project(), vorm).startswith("Het gebied van Alpha is nu een eigen vorm (ongeveer 3,2 km²)")
+    for onleesbaar in (None, {"kind": "raar"}, {"kind": "areas", "areas": [{"x": 1}]}):
+        assert ga.gelukt_tekst(project(), project(onleesbaar)) == ga.OPGESLAGEN.format(project="Alpha")
+
+
+def test_past_zegt_niet_dat_het_in_de_database_past():
+    assert ga.PAST == "Je abonnement houdt dit opslaan niet tegen."
 
 
 # -- de lijst met een opgeslagen gebied boven de 500 ---------------------------------------------------------------

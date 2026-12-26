@@ -27,7 +27,7 @@ from qgis.PyQt import sip
 from qgis.PyQt.QtCore import Qt
 from qgis.PyQt.QtWidgets import QDialog, QHBoxLayout, QLabel, QMessageBox, QPushButton, QVBoxLayout, QWidget
 
-from ..api.catalog import Proefstand, Project
+from ..api.catalog import Proefstand
 from ..core import gebied_aanpassen as ga
 from ..core.nieuw_project import Gebied, GebiedFout
 from .gebied_zoeker import ZoekBron, Zoeken
@@ -54,12 +54,15 @@ ROOD = "color: #c62828; font-weight: bold;"
 
 @dataclass(frozen=True)
 class Vastgelegd:
-    """Wat de proefstand kreeg en gaf: het lichaam (de bytes die ook het opslaan stuurt), het gebied (voor de zin na
-    het opslaan) en de proefstand (voor de controle vlak voor het opslaan)."""
+    """Wat de proefstand kreeg en gaf: het lichaam (de bytes die ook het opslaan stuurt), het gebied, wat de gebruiker
+    daarmee weghaalt of vervangt, de proefstand en het project zoals het bij het openen was (die twee voor de controle
+    vlak voor het opslaan)."""
 
     lichaam: bytes
     gebied: Gebied
     proefstand: Proefstand
+    wijziging: ga.Wijziging
+    basis: ga.Basis
 
 
 def _waarde(x):
@@ -98,6 +101,11 @@ def bevestig_venster(parent: QWidget | None, tekst: str) -> tuple[QMessageBox, Q
     box.setWindowTitle("motomo")
     box.setTextFormat(Qt.TextFormat.PlainText)
     box.setText(tekst)
+    # Geen native venster (NSAlert op macOS met Qt 6): daar is niet zeker dat Return op Annuleren uitkomt. De optie
+    # bestaat vanaf Qt 6.6; Qt 5 gebruikt voor QMessageBox geen native venster.
+    optie = getattr(getattr(QMessageBox, "Option", None), "DontUseNativeDialog", None)
+    if optie is not None:
+        box.setOption(optie, True)
     toch = box.addButton(TOCH_OPSLAAN, QMessageBox.ButtonRole.DestructiveRole)
     annuleren = box.addButton(ANNULEREN, QMessageBox.ButtonRole.RejectRole)
     toch.setAutoDefault(False)
@@ -115,8 +123,7 @@ class GebiedVenster(QDialog):
 
     def __init__(
         self,
-        project: Project,
-        huidig: ga.Huidig,
+        basis: ga.Basis,
         bekijk: Callable[[bytes, Callable[[BaseException | None, object], None]], None],
         opslaan: Callable[[Vastgelegd], None],
         open_url: Callable[[str], None],
@@ -127,8 +134,12 @@ class GebiedVenster(QDialog):
         titels: Callable[[], Mapping[str, str]] = dict,
     ):
         super().__init__(parent)
+        project = basis.project
+        huidig = ga.huidig(project)
         self.setWindowTitle(TITEL.format(project=project.name))
         self.project = project
+        self.basis = basis  # het project vers bij het openen: waartegen gekozen en vlak voor het opslaan gecontroleerd
+        self.huidig = huidig
         self._bekijk = bekijk
         self._opslaan = opslaan
         self._titels = titels
@@ -236,6 +247,10 @@ class GebiedVenster(QDialog):
         self.bekijk.setEnabled(not bezig)
         self.annuleren.setEnabled(not bezig)
 
+    def zeg(self, tekst: str) -> None:
+        """Een melding onder in het venster, bijvoorbeeld na het opnieuw opbouwen met een vers gebied."""
+        self._zeg(tekst)
+
     def _zeg(self, tekst: str) -> None:
         self.melding.setText(tekst)
         self.melding.setVisible(bool(tekst))
@@ -264,19 +279,28 @@ class GebiedVenster(QDialog):
             self._ongeldig(ga.BEKIJK_EERST)
             self._zeg(fout.message)
             return
+        wat = ga.wijziging(self.huidig, gebied)
+        if wat.ongewijzigd:
+            # Dezelfde vlakken als nu: zonder nieuwe keuze gaat er niets weg, ook geen proefstand.
+            self._ongeldig(ga.GEEN_VERANDERING)
+            self._zeg("")
+            return
         self._ongeldig(ga.BEKIJKEN)
         self._zeg("")
         self.stand = "bekijken"
         nummer = self._volgnummer
         try:
             self._bekijk(
-                data, lambda fout, uitkomst: self._afgeschermd(self._na_proef, nummer, gebied, data, fout, uitkomst)
+                data,
+                lambda fout, uitkomst: self._afgeschermd(self._na_proef, nummer, gebied, data, wat, fout, uitkomst),
             )
         except Exception:
             self.stand = "kiezen"
             raise
 
-    def _na_proef(self, nummer: int, gebied: Gebied, data: bytes, fout: BaseException | None, uitkomst) -> None:
+    def _na_proef(
+        self, nummer: int, gebied: Gebied, data: bytes, wat: ga.Wijziging, fout: BaseException | None, uitkomst
+    ) -> None:
         if sip.isdeleted(self) or self._dicht or nummer != self._volgnummer or self.stand != "bekijken":
             return  # een antwoord op een oudere proefstand, of het venster is dicht
         try:
@@ -292,9 +316,9 @@ class GebiedVenster(QDialog):
                 zin = ga.proef_mislukt(fout) if fout is not None else f"{ga.PROEF_ONBRUIKBAAR} {ga.ZONDER_PROEFSTAND}"
                 self._ongeldig(zin)
                 return
-            gevolgen = ga.gevolgen(stand, self._titels())
+            gevolgen = ga.gevolgen(stand, self._titels(), wat)
             self.stand = "klaar" if gevolgen.kan_opslaan else "kiezen"
-            self.vastgelegd = Vastgelegd(data, gebied, stand) if gevolgen.kan_opslaan else None
+            self.vastgelegd = Vastgelegd(data, gebied, stand, wat, self.basis) if gevolgen.kan_opslaan else None
             self.gevolgen.setText(gevolgen.tekst)
             self.waarschuwing.setText(gevolgen.waarschuwing)
             self.waarschuwing.setVisible(bool(gevolgen.waarschuwing))
@@ -326,11 +350,12 @@ class GebiedVenster(QDialog):
             self._ongeldig(ga.BEKIJK_EERST)
             self._zeg(VERANDERD_NA_PROEF)
             return
-        if not vast.proefstand.loses:
+        if not vast.proefstand.loses and not vast.wijziging.zin:
             self._verstuur(vast)
             return
         self.stand = "bevestigen"
-        box, toch = bevestig_venster(self, ga.bevestiging(self.project, vast.proefstand, self._titels()))
+        tekst = ga.bevestiging(self.project, vast.proefstand, self._titels(), vast.wijziging)
+        box, toch = bevestig_venster(self, tekst)
         self.bevestig_box = box
 
         def gesloten(_code: int = 0) -> None:
@@ -408,7 +433,7 @@ class GebiedVenster(QDialog):
 
 
 def open_venster(
-    project: Project,
+    basis: ga.Basis,
     bekijk: Callable[[bytes, Callable[[BaseException | None, object], None]], None],
     opslaan: Callable[[Vastgelegd], None],
     open_url: Callable[[str], None],
@@ -421,9 +446,7 @@ def open_venster(
 ) -> GebiedVenster:
     """Maakt en toont het venster zonder eigen lus; `gesloten(venster)` loopt als het dichtgaat. Niet modaal, zoals
     "Nieuw project…": met het venster open kan de gebruiker zoomen en selecteren."""
-    venster = GebiedVenster(
-        project, ga.huidig(project), bekijk, opslaan, open_url, abonnement_url, kaart, parent, zoeken, titels
-    )
+    venster = GebiedVenster(basis, bekijk, opslaan, open_url, abonnement_url, kaart, parent, zoeken, titels)
     venster.setModal(False)
     venster.finished.connect(lambda _code=0: gesloten(venster))
     venster.show()

@@ -91,6 +91,9 @@ class Project:
     # vastgelegde vorm (`ProjectShapeDto.areaKm2`) alleen voor de weergave: niet in de vergelijking.
     area: dict | None = field(default=None, compare=False, repr=False)
     shape_km2: float | None = field(default=None, compare=False)
+    # `CatalogProjectDto.updatedAt` (stack/lib/dataset/src/dto/org-catalog.ts:48): verandert bij elke wijziging van de
+    # projectrij (`project.entity.ts:37`, onUpdate). Het versiekenmerk voor gebied aanpassen; niet in de vergelijking.
+    updated_at: str | None = field(default=None, compare=False)
 
     @property
     def mag_wijzigen(self) -> bool:
@@ -290,6 +293,21 @@ def _project_pad(project_id: str) -> str:
     return f"{config.API_URL}/org-catalog/projects/{project_id}"
 
 
+def project(client: ApiClient, project_id: str) -> Project:
+    """Eén project, vers (`GET /org-catalog/projects/:id`, scope `data:read`, org-catalog.controller.ts:76-81). Alleen
+    een antwoord met dit project telt; anders een ApiError met code GEEN_BEVESTIGING."""
+    try:
+        data = client.get_json(_project_pad(project_id))
+    except ApiError as fout:
+        if 200 <= fout.status < 400 and fout.code is None:
+            raise ApiError(fout.status, GEEN_BEVESTIGING, onverwacht_antwoord(fout.status)) from None
+        raise
+    gevonden = _project(data)
+    if gevonden is None or gevonden.id != project_id:
+        raise ApiError(200, GEEN_BEVESTIGING, onverwacht_antwoord(200))
+    return gevonden
+
+
 def area_preview(client: ApiClient, project_id: str, lichaam: bytes) -> Proefstand:
     """De proefstand van een gebiedswijziging (`POST /org-catalog/projects/:id/area-preview`, scope `data:read`,
     niveau wijzigen; schrijft niets). `lichaam` is het lichaam van het opslaan, al als JSON vastgelegd: precies die
@@ -426,6 +444,7 @@ def _project(item: Any) -> Project | None:
         level=item["level"] if item.get("level") in NIVEAUS else None,
         area=gebied if isinstance(gebied, dict) else None,
         shape_km2=float(km2) if isinstance(km2, (int, float)) and not isinstance(km2, bool) else None,
+        updated_at=_tekst(item.get("updatedAt")),
     )
 
 
