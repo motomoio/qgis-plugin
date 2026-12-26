@@ -29,6 +29,7 @@ from qgis.core import (
     QgsTask,
     QgsVectorLayer,
 )
+from qgis.PyQt import sip
 from qgis.PyQt.QtCore import Qt, QTimer
 from qgis.PyQt.QtGui import QBrush, QColor
 from qgis.PyQt.QtWidgets import (
@@ -50,12 +51,15 @@ from ..api.client import ApiClient
 from ..api.errors import ApiError, NotLoggedIn
 from ..api.raster import Cutout
 from ..auth.schrijfrecht import ACTIE_AFGEBROKEN, NietUitgevoerd, Schrijfrecht
+from ..core import gebied_aanpassen as ga
 from ..core import layers, loskoppelen
 from ..core import nieuw_project as np
 from ..core.fill_state import fill_label, klare_tabellen
 from ..core.geometry import geojson_to_wkt
 from ..tasks.ahn import MAP_ONTBREEKT, AhnTask, UitsnedeFout, laagnaam
 from .ahn_dialog import KAARTBEELD_ONBEKEND, AhnDialog, AhnKeuze, ahn_foutmelding, standaard_map
+from .gebied_aanpassen_venster import GebiedVenster, Vastgelegd
+from .gebied_aanpassen_venster import open_venster as open_gebied_venster
 from .gebied_zoeker import Zoeken
 from .login_panel import open_url_in_browser
 from .nieuw_project_venster import NieuwProjectVenster, open_venster
@@ -190,6 +194,13 @@ NIEUW_PROJECT_TIP = "Maak een project met als gebied het kaartbeeld of de gesele
 NIEUW_NA_VERSTUREN_MISLUKT = (
     "Er ging iets mis in de plugin (zie het logboek). Mijn projecten wordt ververst; kijk daar of het project er is."
 )
+GEBIED_AANPASSEN = "Gebied aanpassen…"
+GEBIED_OP_WEB = "Gebied aanpassen op motomo.nl"
+GEBIED_TIP = (
+    "Kies een nieuw gebied voor dit project. Vóór het opslaan zie je welke entiteiten het raakt, of het past en of er "
+    "data verdwijnt."
+)
+WERKGEBIED_TIP = "Het werkgebied pas je aan op motomo.nl, als eigenaar of beheerder van je organisatie."
 BEVESTIG_LOS = "Loskoppelen"
 ANNULEER_LOS = "Annuleren"
 HERSTEL_TIP = (
@@ -455,6 +466,10 @@ class ProjectsTab(QWidget):
         self.nieuw_venster: NieuwProjectVenster | None = None
         self._kies_na_laden: str | None = None  # het id dat na het verversen gekozen moet staan
         self._beheer.bij_annuleren(self._sluit_nieuw_venster)
+        # Gebied aanpassen: "rust", "invullen" (venster open) of "schrijven" (het opslaan loopt); hoogstens één.
+        self.gebied_stand = "rust"
+        self.gebied_venster: GebiedVenster | None = None
+        self._beheer.bij_annuleren(self._sluit_gebied_venster)
 
         self.uitleg = QLabel(UITLEG, self)
         self.uitleg.setWordWrap(True)
@@ -476,7 +491,7 @@ class ProjectsTab(QWidget):
         kop.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         self.vernieuwen_knop = QPushButton("Vernieuwen", self)
         self.toon_gebied = QPushButton("Toon gebied", self)
-        self.gebied_aanpassen = QPushButton("Gebied aanpassen op motomo.nl", self)
+        self.gebied_aanpassen = QPushButton(GEBIED_OP_WEB, self)
         self.ahn = QPushButton(AHN, self)
         self.zet_op = QPushButton(ZET_OP, self)
         self.nieuw = QLabel(self)
@@ -619,6 +634,9 @@ class ProjectsTab(QWidget):
         if self.nieuw_stand == "schrijven":
             self._ververs_bij_tonen = True  # misschien is het project er al: bij het volgende tonen verversen
         self.nieuw_stand = "rust"
+        if self.gebied_stand == "schrijven":
+            self._ververs_bij_tonen = True  # misschien is het gebied al aangepast: bij het volgende tonen verversen
+        self.gebied_stand = "rust"
         if not self._projecten:
             self._geladen = False
         self._zet_status("")
@@ -783,8 +801,19 @@ class ProjectsTab(QWidget):
         geen_gebied = project.area_kind == "none"
         self.toon_gebied.setEnabled(not geen_gebied and not self.gebied_bezig)
         self.toon_gebied.setToolTip(GEEN_GEBIED_TIP if geen_gebied else "")
-        self.gebied_aanpassen.setEnabled(True)
-        self.gebied_aanpassen.setToolTip("")
+        if self._gebied_op_web(project):
+            # Zonder schrijfrecht, of het werkgebied (dat de dienst als project weigert): de pagina op motomo.nl.
+            self.gebied_aanpassen.setText(GEBIED_OP_WEB)
+            self.gebied_aanpassen.setEnabled(True)
+            self.gebied_aanpassen.setToolTip(WERKGEBIED_TIP if project.work_area else "")
+            return
+        # De dienst beslist; de plugin toont de knop alleen bruikbaar waar `level` wijzigen zegt.
+        self.gebied_aanpassen.setText(GEBIED_AANPASSEN)
+        self.gebied_aanpassen.setEnabled(project.mag_wijzigen and self.gebied_stand == "rust")
+        self.gebied_aanpassen.setToolTip(GEBIED_TIP if project.mag_wijzigen else NIET_WIJZIGEN_TIP)
+
+    def _gebied_op_web(self, project: Project) -> bool:
+        return self._schrijven is None or project.work_area
 
     def _lagen_gewijzigd(self, *_) -> None:
         """Alleen de timer starten: het werk volgt één keer na deze ronde van de event loop."""
@@ -1461,8 +1490,141 @@ class ProjectsTab(QWidget):
 
     def _gebied_aanpassen(self) -> None:
         project = self._gekozen_project()
-        if project is not None:
+        if project is None:
+            return
+        if self._gebied_op_web(project):
             self._open_url(project_url(project.id))
+            return
+        self._gebied_afgeschermd(self._gebied_venster_openen, project)
+
+    # -- gebied aanpassen --------------------------------------------------------------------------------------
+
+    def _gebied_afgeschermd(self, stap: Callable[..., None], *args) -> None:
+        """Een stap van het gebied aanpassen. Gooit hij een fout, dan blijft niets hangen: het venster dicht, de knop
+        weer aan, een melding en (het opslaan kan weg zijn) verversen. Gelogd als typenaam."""
+        try:
+            stap(*args)
+        except Exception as fout:
+            QgsMessageLog.logMessage(
+                f"gebied aanpassen mislukt: {type(fout).__name__}", "motomo", Qgis.MessageLevel.Warning
+            )
+            verstuurd = self.gebied_stand == "schrijven"
+            self._sluit_gebied_venster()
+            self.gebied_stand = "rust"
+            afgeschermd(self._knoppen_bijwerken)
+            afgeschermd(self._melding, ga.NA_VERSTUREN_MISLUKT if verstuurd else ga.MISLUKT_IN_PLUGIN)
+            if verstuurd:
+                afgeschermd(self.vernieuwen)
+
+    def _gebied_venster_openen(self, project: Project) -> None:
+        if self._schrijven is None or self.gebied_stand != "rust" or not self._ingelogd():
+            return
+        if not project.mag_wijzigen or project.work_area:
+            return
+        self.gebied_stand = "invullen"
+        self._knoppen_bijwerken()
+        client, pid = self._client, project.id
+        # De proefstand en het zoeken op naam zijn leesroutes: rechtstreeks met de client, zonder toestemmingsvenster.
+        zoeken = Zoeken(self._beheer, lambda term, soort: gebieden.zoek(client, term, soort))
+
+        def bekijk(data: bytes, klaar: Callable[[BaseException | None, object], None]) -> None:
+            self._beheer.start(
+                "motomo: gevolgen van het gebied bekijken",
+                # In een tupel: QgsTask.fromFunction geeft een onwaar resultaat niet door.
+                lambda _taak: (catalog.area_preview(client, pid, data),),
+                klaar,
+            )
+
+        self.gebied_venster = open_gebied_venster(
+            project,
+            bekijk,
+            lambda vast: self._gebied_afgeschermd(self._gebied_opslaan, project, vast),
+            self._open_url,
+            links.abonnement_url(),
+            self._kaart,
+            self,
+            self._gebied_venster_dicht,
+            zoeken,
+            self._titels,
+        )
+
+    def _gebied_venster_dicht(self, venster: GebiedVenster) -> None:
+        if self.gebied_venster is not venster:
+            return
+        self.gebied_venster = None
+        venster.deleteLater()
+        if self.gebied_stand == "invullen":
+            self.gebied_stand = "rust"
+        self._knoppen_bijwerken()
+
+    def _sluit_gebied_venster(self) -> None:
+        """Het tabblad annuleert (dock dicht, uitgelogd, unload): het venster gaat dicht en er gaat niets weg."""
+        venster, self.gebied_venster = self.gebied_venster, None
+        if venster is not None and not sip.isdeleted(venster):
+            venster.sluit_zonder_antwoord()
+
+    def _gebied_opslaan(self, project: Project, vast: Vastgelegd) -> None:
+        """Het venster legde lichaam en proefstand vast; nu de controle en het opslaan in één taak, via de
+        schrijfactie (toestemming, één herhaling na toestemming)."""
+        venster = self.gebied_venster
+        if self._schrijven is None or self.gebied_stand != "invullen" or venster is None or not self._ingelogd():
+            if venster is not None:
+                venster.fout(ga.MISLUKT_IN_PLUGIN)
+            return
+        try:
+            client, pid, data, getoond = self._client, project.id, vast.lichaam, vast.proefstand
+            # Pas vlak vóór `start`: een fout hiervoor laat geen stand "schrijven" achter zonder aanvraag.
+            self.gebied_stand = "schrijven"
+            self._schrijven.start(
+                "motomo: gebied aanpassen",
+                lambda: ga.opslaan(client, pid, data, getoond),
+                lambda fout, uitkomst: self._gebied_afgeschermd(self._gebied_opgeslagen, project, vast, fout, uitkomst),
+            )
+        except Exception as fout:
+            # De aanroep is niet gestart: er is niets verstuurd, het venster blijft open.
+            QgsMessageLog.logMessage(
+                f"gebied aanpassen niet gestart: {type(fout).__name__}", "motomo", Qgis.MessageLevel.Warning
+            )
+            self.gebied_stand = "invullen"
+            afgeschermd(self._knoppen_bijwerken)
+            afgeschermd(venster.fout, ga.MISLUKT_IN_PLUGIN)
+            return
+        afgeschermd(self._knoppen_bijwerken)  # de aanvraag loopt al: een fout hier mag haar niet stoppen
+
+    def _gebied_opgeslagen(self, project: Project, vast: Vastgelegd, fout: BaseException | None, uitkomst) -> None:
+        if self.gebied_stand != "schrijven":
+            return
+        venster = self.gebied_venster
+        if not self._ingelogd():
+            self._sluit_gebied_venster()
+            self.gebied_stand = "rust"
+            self._knoppen_bijwerken()
+            return  # intussen uitgelogd: niets melden, niets verversen
+        if fout is None and not (isinstance(uitkomst, Project) and uitkomst.id == project.id):
+            fout = NietUitgevoerd(ACTIE_AFGEBROKEN)  # geen uitkomst: misschien is het gebied aangepast
+        if fout is None:
+            self._sluit_gebied_venster()
+            self.gebied_stand = "rust"
+            self._knoppen_bijwerken()
+            afgeschermd(self._succes, ga.gelukt_tekst(project, vast.gebied))
+            self._kies_na_laden = project.id
+            self.vernieuwen()
+            return
+        weigering = ga.weigering(fout)
+        if weigering.onzeker or venster is None:
+            self._sluit_gebied_venster()
+            self.gebied_stand = "rust"
+            self._knoppen_bijwerken()
+            afgeschermd(self._melding, weigering.tekst)
+            if ga.bereikte_de_dienst(fout):
+                self.vernieuwen()
+            return
+        # Een duidelijke weigering: er is niets opgeslagen; het venster blijft open, de proefstand vervalt.
+        self.gebied_stand = "invullen"
+        self._knoppen_bijwerken()
+        venster.fout(weigering.tekst, abonnement=weigering.abonnement)
+        if ga.bereikte_de_dienst(fout):
+            self.vernieuwen()  # de stand veranderde: Mijn projecten toont die
 
     def _toon_gebied(self) -> None:
         project = self._gekozen_project()
