@@ -60,15 +60,64 @@ def _waarde(x):
     return getattr(x, "value", x)
 
 
+def _is_enter(event) -> bool:
+    """Return of Enter (het numerieke blok)."""
+    return _waarde(event.key()) in (_waarde(Qt.Key.Key_Return), _waarde(Qt.Key.Key_Enter))
+
+
+# Een lijst, een gesloten keuzelijst en een knop zonder autoDefault laten Enter door naar het venster, en dat klikt dan
+# op zijn standaardknop Aanmaken. Elk widget in de zoeker vangt Enter dus zelf af en geeft het signaal `enter`.
+
+
 class _Zoekveld(QLineEdit):
-    """Enter zoekt meteen en gaat niet naar de standaardknop van het venster (Aanmaken)."""
+    """Enter zoekt meteen."""
 
     enter = pyqtSignal()
 
     def keyPressEvent(self, event) -> None:
-        if _waarde(event.key()) in (_waarde(Qt.Key.Key_Return), _waarde(Qt.Key.Key_Enter)):
+        if _is_enter(event):
             event.accept()
             self.enter.emit()
+            return
+        super().keyPressEvent(event)
+
+
+class _Lijst(QListWidget):
+    """Enter op de lijst: `enter`, nooit naar het venster."""
+
+    enter = pyqtSignal()
+
+    def keyPressEvent(self, event) -> None:
+        if _is_enter(event):
+            event.accept()
+            self.enter.emit()
+            return
+        super().keyPressEvent(event)
+
+
+class _Soort(QComboBox):
+    """Enter op de gesloten keuzelijst doet niets (de open lijst handelt Enter zelf af)."""
+
+    def keyPressEvent(self, event) -> None:
+        if _is_enter(event):
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
+class _Knop(QPushButton):
+    """Geen autoDefault (de knop wordt nooit de standaardknop van het venster); Enter klikt op de knop zelf."""
+
+    def __init__(self, tekst: str, parent: QWidget | None = None):
+        super().__init__(tekst, parent)
+        self.setAutoDefault(False)
+        self.setDefault(False)
+
+    def keyPressEvent(self, event) -> None:
+        if _is_enter(event):
+            event.accept()
+            if self.isEnabled():
+                self.click()
             return
         super().keyPressEvent(event)
 
@@ -87,26 +136,30 @@ class GebiedZoeker(QWidget):
         self._gekozen: list[Treffer] = []
         self._getoond: list[Treffer] = []
         self._vullen = False
+        # Gebieden die ooit naast een gelijknamige stonden: die houden hun code in de tekst, ook als de andere weg is.
+        self._dubbel: set[tuple[str, str]] = set()
+        self._laatst: tuple[tuple[str, str | None], int] | None = None  # (term, soort) en nummer van de laatste start
+        self._laatst_gelukt = False
 
         self.veld = _Zoekveld(self)
         self.veld.setMaxLength(gz.MAX_TEKENS)  # Qt telt in UTF-16, net als de dienst
         self.veld.setPlaceholderText(PLAATSHOUDER)
         self.veld.setClearButtonEnabled(True)
-        self.soort = QComboBox(self)
+        self.soort = _Soort(self)
         self.soort.addItem(ALLE_SOORTEN, None)
         for soort in SOORTEN:
             self.soort.addItem(gz.soort_tekst(soort), soort)
         self.status = QLabel(self)
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setWordWrap(True)
-        self.treffers = QListWidget(self)
+        self.treffers = _Lijst(self)
         self.treffers.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         self.treffers.setFixedHeight(120)
         self.gekozen_kop = QLabel(GEKOZEN, self)
-        self.gekozen_lijst = QListWidget(self)
+        self.gekozen_lijst = _Lijst(self)
         self.gekozen_lijst.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.gekozen_lijst.setFixedHeight(72)
-        self.verwijderen = QPushButton(VERWIJDEREN, self)
+        self.verwijderen = _Knop(VERWIJDEREN, self)
         self.verwijderen.setEnabled(False)
 
         boven = QHBoxLayout()
@@ -132,7 +185,10 @@ class GebiedZoeker(QWidget):
         self.veld.enter.connect(lambda: afgeschermd(self._nu_zoeken))
         self.soort.currentIndexChanged.connect(lambda *_: afgeschermd(self._term_veranderd))
         self.treffers.itemChanged.connect(lambda item: afgeschermd(self._aangevinkt, item))
-        self.treffers.itemActivated.connect(lambda item: afgeschermd(self._omdraaien, item))
+        # Dubbelklikken draait om, niet `itemActivated`: op een platform dat met één klik activeert, zou die klik het
+        # vinkje anders twee keer omzetten. Enter regelt `enter` zelf.
+        self.treffers.itemDoubleClicked.connect(lambda item: afgeschermd(self._omdraaien, item))
+        self.treffers.enter.connect(lambda: afgeschermd(self._huidige_omdraaien))
         self.gekozen_lijst.itemSelectionChanged.connect(
             lambda: self.verwijderen.setEnabled(bool(self.gekozen_lijst.selectedItems()))
         )
@@ -167,7 +223,7 @@ class GebiedZoeker(QWidget):
     def _gekozen_tonen(self) -> None:
         self.gekozen_lijst.clear()
         for treffer in self._gekozen:
-            self.gekozen_lijst.addItem(QListWidgetItem(gz.treffer_tekst(treffer)))
+            self.gekozen_lijst.addItem(QListWidgetItem(gz.treffer_tekst(treffer, self._dubbel)))
         self.verwijderen.setEnabled(False)
 
     def _vinkjes_bijwerken(self) -> None:
@@ -194,6 +250,15 @@ class GebiedZoeker(QWidget):
                 self._vinkjes_bijwerken()  # vol: het vinkje gaat weer uit
         else:
             self.verwijder(treffer)
+
+    def dubbel(self) -> set[tuple[str, str]]:
+        """De gebieden die hun code in de tekst krijgen (core/gebied_zoeken.py, `dubbele`)."""
+        return set(self._dubbel)
+
+    def _huidige_omdraaien(self) -> None:
+        item = self.treffers.currentItem()
+        if item is not None:
+            self._omdraaien(item)
 
     def _omdraaien(self, item: QListWidgetItem) -> None:
         """Dubbelklikken of Enter op een treffer: aan- of uitvinken."""
@@ -223,6 +288,9 @@ class GebiedZoeker(QWidget):
         self._pauze.start(max(PAUZE_MS, rust_ms))
 
     def _nu_zoeken(self) -> None:
+        sleutel = self._term()
+        if self._laatst == (sleutel, self._volgnummer) and (self.bezig or self._laatst_gelukt):
+            return  # dezelfde term en soort lopen nog of zijn net beantwoord: niet nog eens (de throttle telt elke)
         self._pauze.stop()
         if time.monotonic() < self._rust_tot:
             self._pauze.start(int((self._rust_tot - time.monotonic()) * 1000) + 1)
@@ -243,6 +311,7 @@ class GebiedZoeker(QWidget):
         self._volgnummer += 1
         nummer = self._volgnummer
         zoek = self._zoeken.zoek
+        self._laatst, self._laatst_gelukt = ((term, soort), nummer), False
         self.bezig = True
         self.status.setText(gz.ZOEKEN)
         try:
@@ -257,8 +326,13 @@ class GebiedZoeker(QWidget):
             self._fout(fout)
 
     def _klaar(self, nummer: int, fout: BaseException | None, uitkomst) -> None:
-        if sip.isdeleted(self) or nummer != self._volgnummer:
-            return  # een antwoord op een oudere term, of het venster is weg
+        if sip.isdeleted(self):
+            return  # het venster is weg
+        rust = gz.rust_s(fout) if fout is not None else 0
+        if rust:
+            self._rust_tot = max(self._rust_tot, time.monotonic() + rust)  # ook na een 429 op een oudere term
+        if nummer != self._volgnummer:
+            return  # een antwoord op een oudere term
         self.bezig = False
         treffers = uitkomst[0] if isinstance(uitkomst, tuple) and len(uitkomst) == 1 else None
         if fout is None and treffers is None:
@@ -272,6 +346,7 @@ class GebiedZoeker(QWidget):
         except Exception as onverwacht:
             self._fout(onverwacht)
             return
+        self._laatst_gelukt = True
         if not treffers:
             self.status.setText(gz.NIETS_GEVONDEN)
         else:
@@ -283,20 +358,22 @@ class GebiedZoeker(QWidget):
             soort += f" {fout.status}"
         # Alleen het soort fout: geen zoekterm, geen tekst (die kan een token of de term bevatten).
         QgsMessageLog.logMessage(f"gebied zoeken mislukt: {soort}", "motomo", Qgis.MessageLevel.Warning)
-        rust = gz.rust_s(fout) if fout is not None else 0
-        if rust:
-            self._rust_tot = time.monotonic() + rust
         self._toon_treffers(())
         self.status.setText(gz.zoekfout_tekst(fout) if fout is not None else gz.ONVERWACHT)
 
     def _toon_treffers(self, treffers: tuple[Treffer, ...]) -> None:
+        dubbel = self._dubbel | gz.dubbele([*treffers, *self._gekozen])
+        if dubbel != self._dubbel:
+            self._dubbel = dubbel
+            self._gekozen_tonen()
+            self.veranderd.emit()  # de regel "Gebied: …" krijgt de codes erbij
         self._vullen = True
         try:
             self.treffers.clear()
             self._getoond = []
             gekozen = {t.sleutel for t in self._gekozen}
             for treffer in treffers:
-                item = QListWidgetItem(gz.treffer_tekst(treffer))
+                item = QListWidgetItem(gz.treffer_tekst(treffer, self._dubbel))
                 item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
                 staat = Qt.CheckState.Checked if treffer.sleutel in gekozen else Qt.CheckState.Unchecked
                 item.setCheckState(staat)
@@ -331,8 +408,8 @@ class ZoekBron(QObject):
         return 0 < len(self.zoeker.gekozen()) <= gz.MAX_GEBIEDEN
 
     def samenvatting(self) -> str:
-        return gz.samenvatting(self.zoeker.gekozen())
+        return gz.samenvatting(self.zoeker.gekozen(), self.zoeker.dubbel())
 
     def gebied(self) -> Gebied:
-        return gz.gebied(self.zoeker.gekozen())
+        return gz.gebied(self.zoeker.gekozen(), self.zoeker.dubbel())
 

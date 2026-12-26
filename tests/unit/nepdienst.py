@@ -41,7 +41,7 @@ Gedraagt zich zoals de code van motomo (core, origin/main, december 2026) en bet
 - Gebieden zoeken (#4429): `GET /area-features?q=&type=` (`catalog:read`, `area-features.controller.ts:63-72`): `q`
   getrimd, leeg is 400 "Invalid query" zonder code, meer dan 100 tekens of een onbekend `type` ook; het antwoord is
   een lijst `{type, ref, label, context}` uit `gebieden` waarvan het label de term bevat, per type gesorteerd,
-  hoogstens 8 (20 met `type`). Per gebruiker 30 per 10 s, daarboven 429 `{"statusCode": 429, "message": ...}`
+  hoogstens 8 per type (20 met `type`). Per gebruiker 30 per 10 s, daarboven 429 `{"statusCode": 429, "message": ...}`
   (`area-features.service.ts:48-51,102-115`). `zoek_antwoord` vervangt het antwoord; `zoek_vertraging_s` houdt per
   term het antwoord op; `zoekopdrachten` legt elke term vast. `GET /area-features/geometry` is voor een bearer dicht.
 
@@ -448,11 +448,17 @@ class NepDienst:
         soort = params.get("type")
         if not term or len(term) > 100 or (soort is not None and soort not in SOORTEN):
             return _json(400, {"statusCode": 400, "message": "Invalid query", "error": "Bad Request"})
-        gevonden = sorted(
-            (g for g in self.gebieden if term.lower() in g["label"].lower() and (soort is None or g["type"] == soort)),
-            key=lambda g: (SOORTEN.index(g["type"]) if g["type"] in SOORTEN else 99, g["label"]),
-        )  # per type in de volgorde van AREA_TYPES, daarbinnen op naam (`mapSearchData`, area-types.ts:161-176)
-        return _json(200, gevonden[: 20 if soort else 8])
+        # Per type in de volgorde van AREA_TYPES, daarbinnen op naam, en per type afgekapt: 8 zonder `type`, 20 met
+        # (`searchPlan`, area-features.service.ts:66-73; `mapSearchData`, area-types.ts:160-176).
+        limiet = 20 if soort else 8
+        gevonden = []
+        for t in SOORTEN if soort is None else (soort,):
+            van_type = sorted(
+                (g for g in self.gebieden if g["type"] == t and term.lower() in g["label"].lower()),
+                key=lambda g: g["label"],
+            )
+            gevonden += van_type[:limiet]
+        return _json(200, gevonden)
 
     def _weigering(self, status: int, error: str, code: str, message: str) -> Response:
         if self.zonder_codes:

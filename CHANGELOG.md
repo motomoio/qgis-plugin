@@ -7,8 +7,11 @@ Het formaat volgt [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/); vers
 - "Nieuw project…" kan als gebied ook gebieden uit de lijst van motomo nemen: zoek op naam naar een gemeente,
   provincie, wijk, buurt, postcodegebied of een andere soort (eventueel alleen die soort) en vink een of meer treffers
   aan. Elke treffer toont de soort en, waar dat helpt, de gemeente of de provincie, zodat gelijknamige gebieden te
-  onderscheiden zijn. Gekozen gebieden blijven staan als je opnieuw zoekt en zijn weer weg te halen; de regel "Gebied:
-  …" noemt ze. Ze gaan naar motomo zoals motomo ze noemde, hoogstens 500.
+  onderscheiden zijn; hebben twee gebieden ook dan dezelfde tekst (twee woonplaatsen Hengelo), dan staat de code van
+  motomo erbij. Zonder soort geeft motomo hoogstens 8 treffers per soort, met een soort 20. Enter in de lijsten of de
+  soortkeuze maakt nooit het project: op een treffer vinkt Enter aan of uit. Gekozen gebieden blijven staan als je
+  opnieuw zoekt en zijn weer weg te halen; de regel "Gebied: …" noemt ze. Ze gaan naar motomo zoals motomo ze noemde,
+  hoogstens 500.
 - Zoeken begint na een korte pauze in het typen, vanaf twee tekens, buiten de hoofdthread; een laat antwoord op een
   oudere zoekterm wordt genegeerd. Zoeken leest alleen en vraagt dus nooit toestemming om je catalogus te wijzigen.
   Krijgt motomo te veel zoekopdrachten, dan vraagt de plugin even te wachten en zoekt hij niet vanzelf opnieuw; bij geen

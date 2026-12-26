@@ -1005,28 +1005,53 @@ def test_een_fout_bij_zoeken_geeft_een_zin_en_het_venster_blijft_bruikbaar(antwo
     assert o.dienst.aangemaakt[0]["area"]["kind"] == "shape"
 
 
-def test_429_een_rustige_melding_en_geen_herhaling():
+TE_VEEL_ANTWOORD = Response(
+    429, {}, b'{"statusCode":429,"message":"Te veel zoekopdrachten, probeer het over een paar seconden opnieuw"}'
+)
+
+
+def test_429_een_rustige_melding_en_na_de_rust_niet_vanzelf_opnieuw(monkeypatch):
+    monkeypatch.setattr(gz, "RUST_S", 1)
     o = zoek_opzet()
-    o.dienst.zoek_antwoord = Response(
-        429, {}, b'{"statusCode":429,"message":"Te veel zoekopdrachten, probeer het over een paar seconden opnieuw"}'
-    )
+    o.dienst.zoek_antwoord = TE_VEEL_ANTWOORD
     z = zoeker(o.vul_in(bron=LIJST))
     typ(o, z, "Centrum")
     gezocht(o, z, "Centrum", 1)
     assert z.status.text() == gz.EVEN_WACHTEN
-    wacht(1.0)
-    assert zoeken(o) == ["Centrum"]  # niet vanzelf opnieuw
-    # Typen tijdens de rust stuurt niets; na de rust één zoekopdracht voor wat er dan staat.
+    wacht(2.0)  # ruim voorbij de rust
+    assert zoeken(o) == ["Centrum"]  # niets vanzelf herhaald
+
+
+def test_429_typen_tijdens_de_rust_gaat_na_de_rust_een_keer_weg(monkeypatch):
+    monkeypatch.setattr(gz, "RUST_S", 2)
+    o = zoek_opzet()
+    o.dienst.zoek_antwoord = TE_VEEL_ANTWOORD
+    z = zoeker(o.vul_in(bron=LIJST))
+    typ(o, z, "Centrum")
+    gezocht(o, z, "Centrum", 1)
+    begin = time.monotonic()
     o.dienst.zoek_antwoord = None
-    z._rust_tot = time.monotonic() + 2.0
     for tekst in ("Utr", "Utre", "Utrecht"):
         typ(o, z, tekst)
-        wacht(0.4)
-    assert zoeken(o) == ["Centrum"]
+        wacht(0.1)
     o.voor_typen = 1
-    gezocht(o, z, "Utrecht", 2)
     wacht(1.0)
-    assert zoeken(o) == ["Centrum", "Utrecht"]
+    assert zoeken(o) == ["Centrum"]  # tijdens de rust gaat niets weg
+    gezocht(o, z, "Utrecht", 2)
+    assert time.monotonic() - begin >= 1.9
+    assert getoond(z) == ["Utrecht (provincie)", "Utrecht (gemeente, Utrecht)"]
+    wacht(1.5)
+    assert zoeken(o) == ["Centrum", "Utrecht"]  # één keer, geen herhaling
+
+
+def test_een_429_op_een_oude_zoekopdracht_zet_ook_rust():
+    from motomo.api.errors import ApiError as Fout
+
+    o = zoek_opzet()
+    z = zoeker(o.vul_in(bron=LIJST))
+    z._klaar(z._volgnummer - 1, Fout(429, None, "te veel"), None)  # een verouderd antwoord
+    assert z._rust_tot > time.monotonic()
+    assert z.status.text() == ""  # maar het toont niets van een oude term
 
 
 def test_429_van_de_nagebootste_dienst_na_30_zoekopdrachten():
@@ -1155,3 +1180,146 @@ def test_een_fout_in_de_zoekfunctie_laat_het_venster_niet_hangen(monkeypatch):
     pomp(lambda: "Centrum" in o.dienst.zoekopdrachten and not z.bezig)
     assert z.status.text() == gz.MISLUKT_IN_PLUGIN
     assert v.stand == "invullen" and z.isEnabled()
+
+
+# -- reviewronde #4429 ---------------------------------------------------------------------------------------------
+
+
+def druk(widget, toets=Qt.Key.Key_Return):
+    from qgis.PyQt.QtGui import QKeyEvent
+
+    for soort in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
+        QCoreApplication.sendEvent(widget, QKeyEvent(soort, toets, Qt.KeyboardModifier.NoModifier))
+
+
+@pytest.mark.parametrize("toets", [Qt.Key.Key_Return, Qt.Key.Key_Enter])
+def test_enter_in_de_lijsten_en_de_soort_maakt_geen_project(toets):
+    o = zoek_opzet()
+    v = o.vul_in("Stad", bron=LIJST)
+    z = zoeker(v)
+    typ(o, z, "Centrum")
+    gezocht(o, z, "Centrum")
+    vink(z, "Centrum (wijk, Utrecht)")
+    # Enter op een treffer draait hem om
+    z.treffers.setCurrentRow(1)
+    z.treffers.setFocus()
+    druk(z.treffers, toets)
+    assert gekozen_teksten(z) == ["Centrum (wijk, Utrecht)", "Centrum (wijk, Zwolle)"]
+    druk(z.treffers, toets)
+    assert gekozen_teksten(z) == ["Centrum (wijk, Utrecht)"]
+    z.gekozen_lijst.setCurrentRow(0)
+    z.gekozen_lijst.setFocus()
+    druk(z.gekozen_lijst, toets)
+    z.soort.setFocus()
+    druk(z.soort, toets)
+    z.gekozen_lijst.item(0).setSelected(True)
+    z.verwijderen.setFocus()
+    druk(z.verwijderen, toets)  # Enter op Verwijderen verwijdert, en gaat niet naar Aanmaken
+    assert gekozen_teksten(z) == []
+    wacht(0.3)
+    assert o.posts() == [] and v.stand == "invullen" and v.isVisible()
+
+
+def test_geen_knop_in_de_zoeker_is_autodefault():
+    from qgis.PyQt.QtWidgets import QPushButton
+
+    o = zoek_opzet()
+    z = zoeker(o.vul_in(bron=LIJST))
+    knoppen = z.findChildren(QPushButton)
+    assert knoppen and not any(k.autoDefault() or k.isDefault() for k in knoppen)
+
+
+def test_activeren_met_een_klik_draait_niet_om():
+    o = zoek_opzet()
+    z = zoeker(o.vul_in(bron=LIJST))
+    typ(o, z, "Centrum")
+    gezocht(o, z, "Centrum")
+    item = z.treffers.item(0)
+    z.treffers.itemActivated.emit(item)  # zoals een platform dat met één klik activeert
+    assert gekozen_teksten(z) == []
+    z.treffers.itemDoubleClicked.emit(item)
+    assert gekozen_teksten(z) == ["Centrum (wijk, Utrecht)"]
+
+
+def test_enter_herhaalt_geen_zoekopdracht_die_loopt_of_al_beantwoord_is():
+    o = zoek_opzet()
+    o.dienst.zoek_vertraging_s = {"Centrum": 0.5}
+    z = zoeker(o.vul_in(bron=LIJST))
+    typ(o, z, "Centrum")
+    pomp(lambda: z.bezig)
+    druk(z.veld)  # loopt nog
+    gezocht(o, z, "Centrum", 1)
+    druk(z.veld)  # al beantwoord
+    druk(z.veld)
+    wacht(0.8)
+    assert zoeken(o) == ["Centrum"]
+    assert getoond(z) == ["Centrum (wijk, Utrecht)", "Centrum (wijk, Zwolle)"]
+    z.soort.setCurrentIndex(z.soort.findData("wijk"))
+    druk(z.veld)  # een andere soort is een nieuwe zoekopdracht
+    gezocht(o, z, "Centrum", 2)
+
+
+def test_gelijknamige_woonplaatsen_zijn_te_onderscheiden():
+    o = zoek_opzet()
+    o.dienst.gebieden = [
+        {"type": "woonplaats", "ref": "1735", "label": "Hengelo", "context": None},
+        {"type": "woonplaats", "ref": "1093", "label": "Hengelo", "context": None},
+    ]
+    v = o.vul_in("Stad", bron=LIJST)
+    z = zoeker(v)
+    typ(o, z, "Hengelo")
+    gezocht(o, z, "Hengelo")
+    assert getoond(z) == ["Hengelo (woonplaats, 1735)", "Hengelo (woonplaats, 1093)"]
+    vink(z, "Hengelo (woonplaats, 1735)")
+    assert gekozen_teksten(z) == ["Hengelo (woonplaats, 1735)"]
+    assert v.samenvatting.text() == "Gebied: Hengelo (woonplaats, 1735)"
+    typ(o, z, "Xyzzy")  # de andere Hengelo staat niet meer in de lijst: de keuze blijft te herkennen
+    gezocht(o, z, "Xyzzy")
+    assert v.samenvatting.text() == "Gebied: Hengelo (woonplaats, 1735)"
+    v.aanmaken.click()
+    klaar(o)
+    assert o.dienst.aangemaakt[0]["area"]["areas"] == [{"type": "woonplaats", "ref": "1735", "label": "Hengelo"}]
+    assert "Hengelo (woonplaats, 1735)" in o.successen[0]
+
+
+def test_een_lange_gemengde_lijst_zonder_soort():
+    o = zoek_opzet()
+    o.dienst.gebieden = [
+        {"type": soort, "ref": f"{soort}{i:02d}", "label": f"Aa {i:02d}", "context": ctx}
+        for soort, ctx in (("gemeente", "P"), ("wijk", "G"))
+        for i in range(10)
+    ]
+    z = zoeker(o.vul_in(bron=LIJST))
+    typ(o, z, "Aa")
+    gezocht(o, z, "Aa")
+    assert z.treffers.count() == 16 and z.status.text() == "16 gevonden"
+    assert getoond(z)[0] == "Aa 00 (gemeente, P)" and getoond(z)[8] == "Aa 00 (wijk, G)"
+
+
+def test_bron_wisselen_met_gekozen_gebieden_verstuurt_wat_de_regel_toont():
+    o = zoek_opzet()
+    v = o.vul_in("Stad", bron=LIJST)
+    z = zoeker(v)
+    typ(o, z, "Centrum")
+    gezocht(o, z, "Centrum")
+    vink(z, "Centrum (wijk, Zwolle)")
+    v.kies_bron(0)
+    assert v.samenvatting.text().startswith("Gebied: het kaartbeeld")
+    v.kies_bron(LIJST)
+    assert v.samenvatting.text() == "Gebied: Centrum (wijk, Zwolle)"
+    v.aanmaken.click()
+    klaar(o)
+    assert o.dienst.aangemaakt[-1]["area"] == {
+        "kind": "areas",
+        "areas": [{"type": "wijk", "ref": "WK019300", "label": "Centrum", "context": "Zwolle"}],
+    }
+    o2 = zoek_opzet()
+    v2 = o2.vul_in("Kaart", bron=LIJST)
+    z2 = zoeker(v2)
+    typ(o2, z2, "Centrum")
+    gezocht(o2, z2, "Centrum")
+    vink(z2, "Centrum (wijk, Zwolle)")
+    v2.kies_bron(0)
+    v2.aanmaken.click()
+    klaar(o2)
+    assert o2.dienst.aangemaakt[-1]["area"]["kind"] == "shape"

@@ -7,8 +7,9 @@ Het contract (motomoio/core, origin/main, 2026-12-26):
   tekens zijn; leeg (zonder `within`) is 400 `{"message": "Invalid query", "issues": [...]}` zonder code (r. 10-20).
   `type` is een van `AREA_TYPES` (`stack/lib/dataset/src/base.ts:6`).
 - Het antwoord is een lijst `AreaFeature` `{type, ref, label, context}` (`stack/lib/dataset/src/dto/areas.ts:3-9`),
-  `context` een string of null; hoogstens 8 treffers over alle typen, 20 voor één type
-  (`area-features.service.ts:34-35`). Een ref of label kan een lege string zijn (`area-types.ts:140-143`).
+  `context` een string of null; zonder `type` hoogstens 8 treffers per type (tot 80 in totaal), met `type` 20
+  (`area-features.service.ts:34-35`, per type afgekapt in `mapSearchData`, `area-types.ts:160-176`).
+  Een ref of label kan een lege string zijn (`area-types.ts:140-143`).
 - 30 zoekopdrachten per 10 s per gebruiker, daarboven 429 met `{"statusCode": 429, "message": ...}`
   (`area-features.service.ts:48-51,102-115`); de query-API weg is 503 (`query-api.ts:69-89`).
 - Een treffer gaat zo in het gebied van een project: `{"kind": "areas", "areas": [{type, ref, label, context?}]}`;
@@ -364,3 +365,42 @@ def test_een_project_met_gebieden_uit_de_lijst_via_de_bestaande_route(dienst):
     }
     tekst = np.gelukt_tekst(invoer.naam, invoer.gebied)
     assert tekst.startswith("Project Stad is aangemaakt, met als gebied 2 gebieden")
+
+
+# -- reviewronde --------------------------------------------------------------------------------------------------
+
+
+HENGELO_GLD = Treffer("woonplaats", "1735", "Hengelo", None)
+HENGELO_OV = Treffer("woonplaats", "1093", "Hengelo", None)
+
+
+def test_gelijknamige_gebieden_zonder_context_krijgen_hun_code_erbij():
+    dubbel = gz.dubbele((HENGELO_GLD, HENGELO_OV, Treffer("woonplaats", "3594", "Hengevelde", None)))
+    assert dubbel == {HENGELO_GLD.sleutel, HENGELO_OV.sleutel}
+    assert gz.treffer_tekst(HENGELO_GLD, dubbel) == "Hengelo (woonplaats, 1735)"
+    assert gz.treffer_tekst(HENGELO_GLD) == "Hengelo (woonplaats)"
+    assert gz.samenvatting((HENGELO_GLD, HENGELO_OV), dubbel) == (
+        "2 gebieden: Hengelo (woonplaats, 1735) en Hengelo (woonplaats, 1093)"
+    )
+    assert gz.gebied((HENGELO_OV,), dubbel).tekst == "Hengelo (woonplaats, 1093)"
+
+
+def test_verschillende_context_of_soort_is_geen_dubbel():
+    assert gz.dubbele((
+        Treffer("wijk", "WK034400", "Centrum", "Utrecht"),
+        Treffer("wijk", "WK019300", "Centrum", "Zwolle"),
+        Treffer("buurt", "BU03440000", "Centrum", "Utrecht"),
+    )) == set()
+
+
+def test_zonder_soort_hoogstens_8_per_soort_en_met_soort_20(dienst):
+    dienst.gebieden = [
+        {"type": soort, "ref": f"{soort}{i:02d}", "label": f"Aa {i:02d}", "context": "X"}
+        for soort, aantal in (("gemeente", 12), ("wijk", 25))
+        for i in range(aantal)
+    ]
+    c = met_token(dienst)
+    alle = gebieden.zoek(c, "Aa")
+    assert [t.type for t in alle] == ["gemeente"] * 8 + ["wijk"] * 8
+    assert len(gebieden.zoek(c, "Aa", "wijk")) == 20
+    assert len(gebieden.zoek(c, "Aa", "gemeente")) == 12

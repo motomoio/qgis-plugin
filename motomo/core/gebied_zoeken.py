@@ -10,7 +10,7 @@ soorten, `stack/lib/dataset/src/base.ts:49-60`).
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Collection, Iterable, Sequence
 
 from ..api.errors import ApiError, NotLoggedIn
 from ..api.gebieden import GEEN_BEVESTIGING, Treffer
@@ -76,21 +76,36 @@ def soort_tekst(soort: str) -> str:
     return SOORTEN.get(soort, soort)
 
 
-def treffer_tekst(treffer: Treffer) -> str:
-    """Naam, soort en context: "Centrum (wijk, Utrecht)". Zo zijn gelijknamige gebieden te onderscheiden."""
+Sleutel = tuple[str, str]
+
+
+def dubbele(treffers: Iterable[Treffer]) -> set[Sleutel]:
+    """De gebieden die met naam, soort en context alleen niet te onderscheiden zijn (twee woonplaatsen Hengelo: de
+    dienst geeft een woonplaats nooit een context, area-types.ts:171). Die krijgen hun code erbij."""
+    per_tekst: dict[tuple[str, str, str | None], set[Sleutel]] = {}
+    for t in treffers:
+        per_tekst.setdefault((t.label, t.type, t.context), set()).add(t.sleutel)
+    return {sleutel for sleutels in per_tekst.values() if len(sleutels) > 1 for sleutel in sleutels}
+
+
+def treffer_tekst(treffer: Treffer, dubbel: Collection[Sleutel] = ()) -> str:
+    """Naam, soort en context: "Centrum (wijk, Utrecht)"; voor een gebied in `dubbel` ook de code van de dienst:
+    "Hengelo (woonplaats, 1735)". Zo zijn gelijknamige gebieden te onderscheiden."""
     delen = [soort_tekst(treffer.type)]
     if treffer.context:
         delen.append(treffer.context)
+    if treffer.sleutel in dubbel and treffer.ref != treffer.label:
+        delen.append(treffer.ref)
     return f"{treffer.label} ({', '.join(delen)})"
 
 
-def samenvatting(gekozen: Sequence[Treffer]) -> str:
+def samenvatting(gekozen: Sequence[Treffer], dubbel: Collection[Sleutel] = ()) -> str:
     """Wat er bij Aanmaken weggaat, voor de regel "Gebied: …"."""
     if not gekozen:
         return NIETS_GEKOZEN
     if len(gekozen) == 1:
-        return treffer_tekst(gekozen[0])
-    namen = [treffer_tekst(t) for t in gekozen[:GENOEMD_MAX]]
+        return treffer_tekst(gekozen[0], dubbel)
+    namen = [treffer_tekst(t, dubbel) for t in gekozen[:GENOEMD_MAX]]
     rest = len(gekozen) - len(namen)
     if rest > 0:
         lijst = ", ".join(namen) + " " + EN_ANDERE.format(aantal=rest)
@@ -99,14 +114,14 @@ def samenvatting(gekozen: Sequence[Treffer]) -> str:
     return GEBIEDEN.format(aantal=len(gekozen), lijst=lijst)
 
 
-def gebied(gekozen: Sequence[Treffer]) -> Gebied:
+def gebied(gekozen: Sequence[Treffer], dubbel: Collection[Sleutel] = ()) -> Gebied:
     """Het gebied van een keuze, met de refs van de dienst ongewijzigd. Gooit GebiedFout zonder keuze of met meer
     gebieden dan de dienst aanneemt."""
     if not gekozen:
         raise GebiedFout(NIETS_GEKOZEN_MELDING)
     if len(gekozen) > MAX_GEBIEDEN:
         raise GebiedFout(TE_VEEL_GEKOZEN)
-    return Gebied({"kind": "areas", "areas": [t.als_ref() for t in gekozen]}, samenvatting(gekozen))
+    return Gebied({"kind": "areas", "areas": [t.als_ref() for t in gekozen]}, samenvatting(gekozen, dubbel))
 
 
 def zoekfout_tekst(fout: BaseException) -> str:
