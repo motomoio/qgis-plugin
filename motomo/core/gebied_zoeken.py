@@ -94,7 +94,7 @@ def treffer_tekst(treffer: Treffer, dubbel: Collection[Sleutel] = ()) -> str:
     delen = [soort_tekst(treffer.type)]
     if treffer.context:
         delen.append(treffer.context)
-    if treffer.sleutel in dubbel and treffer.ref != treffer.label:
+    if treffer.sleutel in dubbel and treffer.ref.strip() and treffer.ref != treffer.label:
         delen.append(treffer.ref)
     return f"{treffer.label} ({', '.join(delen)})"
 

@@ -106,18 +106,26 @@ class _Soort(QComboBox):
 
 
 class _Knop(QPushButton):
-    """Geen autoDefault (de knop wordt nooit de standaardknop van het venster); Enter klikt op de knop zelf."""
+    """Geen autoDefault (de knop wordt nooit de standaardknop van het venster); Enter klikt op de knop zelf.
 
-    def __init__(self, tekst: str, parent: QWidget | None = None):
+    Vóór de klik gaat de focus naar `focus_na` (de gekozen lijst, die Enter slikt): de klik kan de knop uitzetten, en
+    dan zet Qt de focus anders op het volgende widget in de tabvolgorde, buiten de zoeker, zodat een volgende of
+    vastgehouden Enter bij Aanmaken uitkomt. Een herhaalde Enter (autorepeat) klikt nooit."""
+
+    def __init__(self, tekst: str, parent: QWidget | None = None, focus_na: QWidget | None = None):
         super().__init__(tekst, parent)
         self.setAutoDefault(False)
         self.setDefault(False)
+        self._focus_na = focus_na
 
     def keyPressEvent(self, event) -> None:
         if _is_enter(event):
             event.accept()
-            if self.isEnabled():
-                self.click()
+            if event.isAutoRepeat() or not self.isEnabled():
+                return
+            if self._focus_na is not None:
+                self._focus_na.setFocus()
+            self.click()
             return
         super().keyPressEvent(event)
 
@@ -134,6 +142,7 @@ class GebiedZoeker(QWidget):
         self.bezig = False  # de laatste zoekopdracht loopt
         self._rust_tot = 0.0  # na een 429: tot dan (time.monotonic) geen zoekopdracht
         self._gekozen: list[Treffer] = []
+        self._gekozen_getoond: list[Treffer] = []  # wat de gekozen lijst nu toont, rij voor rij
         self._getoond: list[Treffer] = []
         self._vullen = False
         # Gebieden die ooit naast een gelijknamige stonden: die houden hun code in de tekst, ook als de andere weg is.
@@ -159,7 +168,7 @@ class GebiedZoeker(QWidget):
         self.gekozen_lijst = _Lijst(self)
         self.gekozen_lijst.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.gekozen_lijst.setFixedHeight(72)
-        self.verwijderen = _Knop(VERWIJDEREN, self)
+        self.verwijderen = _Knop(VERWIJDEREN, self, focus_na=self.gekozen_lijst)
         self.verwijderen.setEnabled(False)
 
         boven = QHBoxLayout()
@@ -221,10 +230,17 @@ class GebiedZoeker(QWidget):
         self.veranderd.emit()
 
     def _gekozen_tonen(self) -> None:
+        """Bouwt de gekozen lijst opnieuw op; wat geselecteerd was (en er nog is) blijft geselecteerd."""
+        rijen = {self.gekozen_lijst.row(item) for item in self.gekozen_lijst.selectedItems()}
+        geselecteerd = {t.sleutel for i, t in enumerate(self._gekozen_getoond) if i in rijen}
         self.gekozen_lijst.clear()
+        self._gekozen_getoond = list(self._gekozen)
         for treffer in self._gekozen:
-            self.gekozen_lijst.addItem(QListWidgetItem(gz.treffer_tekst(treffer, self._dubbel)))
-        self.verwijderen.setEnabled(False)
+            item = QListWidgetItem(gz.treffer_tekst(treffer, self._dubbel))
+            self.gekozen_lijst.addItem(item)
+            if treffer.sleutel in geselecteerd:
+                item.setSelected(True)
+        self.verwijderen.setEnabled(bool(self.gekozen_lijst.selectedItems()))
 
     def _vinkjes_bijwerken(self) -> None:
         gekozen = {t.sleutel for t in self._gekozen}

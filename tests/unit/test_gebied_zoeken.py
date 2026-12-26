@@ -404,3 +404,8 @@ def test_zonder_soort_hoogstens_8_per_soort_en_met_soort_20(dienst):
     assert [t.type for t in alle] == ["gemeente"] * 8 + ["wijk"] * 8
     assert len(gebieden.zoek(c, "Aa", "wijk")) == 20
     assert len(gebieden.zoek(c, "Aa", "gemeente")) == 12
+
+
+def test_zonder_code_geen_lege_haakjes():
+    leeg = Treffer("woonplaats", "", "Hengelo", None)
+    assert gz.treffer_tekst(leeg, {leeg.sleutel}) == "Hengelo (woonplaats)"

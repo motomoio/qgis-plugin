@@ -1323,3 +1323,58 @@ def test_bron_wisselen_met_gekozen_gebieden_verstuurt_wat_de_regel_toont():
     v2.aanmaken.click()
     klaar(o2)
     assert o2.dienst.aangemaakt[-1]["area"]["kind"] == "shape"
+
+
+# -- herreview #4429 ---------------------------------------------------------------------------------------------
+
+
+def enter_event(soort, herhaling=False):
+    from qgis.PyQt.QtGui import QKeyEvent
+
+    return QKeyEvent(soort, Qt.Key.Key_Return, Qt.KeyboardModifier.NoModifier, "\r", herhaling)
+
+
+def test_enter_op_verwijderen_en_daarna_nog_een_enter_maakt_geen_project():
+    from qgis.PyQt.QtWidgets import QApplication
+
+    o = zoek_opzet()
+    v = o.vul_in("Stad", bron=LIJST)
+    assert v.aanmaken.isDefault()  # het echte venster, met de standaardknop Aanmaken
+    z = zoeker(v)
+    typ(o, z, "Centrum")
+    gezocht(o, z, "Centrum")
+    vink(z, "Centrum (wijk, Utrecht)")
+    vink(z, "Centrum (wijk, Zwolle)")
+    v.activateWindow()
+    z.gekozen_lijst.item(1).setSelected(True)
+    z.verwijderen.setFocus()
+    pomp(lambda: QApplication.focusWidget() is z.verwijderen)
+    QCoreApplication.sendEvent(z.verwijderen, enter_event(QEvent.Type.KeyPress))
+    assert gekozen_teksten(z) == ["Centrum (wijk, Utrecht)"]
+    # een vastgehouden Enter (autorepeat) en een snelle tweede Enter, naar waar de focus nu is
+    for herhaling in (True, False):
+        doel = QApplication.focusWidget()
+        assert doel is not None and (doel is z or z.isAncestorOf(doel)), doel
+        QCoreApplication.sendEvent(doel, enter_event(QEvent.Type.KeyPress, herhaling))
+        QCoreApplication.sendEvent(doel, enter_event(QEvent.Type.KeyRelease, herhaling))
+    # ook een autorepeat die nog op de knop zelf binnenkomt, doet niets
+    z.gekozen_lijst.item(0).setSelected(True)
+    QCoreApplication.sendEvent(z.verwijderen, enter_event(QEvent.Type.KeyPress, True))
+    assert gekozen_teksten(z) == ["Centrum (wijk, Utrecht)"]
+    wacht(0.3)
+    assert o.posts() == [] and v.stand == "invullen" and v.isVisible()
+
+
+def test_de_selectie_in_de_gekozen_lijst_blijft_bij_opnieuw_opbouwen():
+    o = zoek_opzet()
+    z = zoeker(o.vul_in(bron=LIJST))
+    typ(o, z, "Centrum")
+    gezocht(o, z, "Centrum")
+    vink(z, "Centrum (wijk, Utrecht)")
+    vink(z, "Centrum (wijk, Zwolle)")
+    z.gekozen_lijst.item(1).setSelected(True)
+    typ(o, z, "Utrecht")
+    gezocht(o, z, "Utrecht")
+    vink(z, "Utrecht (provincie)")  # bouwt de gekozen lijst opnieuw op
+    assert [z.gekozen_lijst.item(i).isSelected() for i in range(3)] == [False, True, False]
+    assert z.verwijderen.isEnabled()
