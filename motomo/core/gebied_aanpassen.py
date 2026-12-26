@@ -104,10 +104,16 @@ PROEF_ONBRUIKBAAR = "De gevolgen bekijken is mislukt: motomo gaf geen bruikbaar 
 PROEF_STORING = "motomo kon de gevolgen nu niet nagaan. Probeer het straks opnieuw."
 PROEF_TE_VEEL = "motomo krijgt nu te veel verzoeken. Wacht even en bekijk de gevolgen opnieuw."
 PROEF_IN_PLUGIN = "De gevolgen bekijken is mislukt door een fout in de plugin (zie het logboek)."
+NIETS_OPGESLAGEN = "Er is niets opgeslagen."
 ANDER_GEWIJZIGD = (
-    "Iemand anders heeft het gebied van dit project intussen gewijzigd. Er is niets opgeslagen. Hierboven staat het "
-    "gebied zoals het nu is: kies opnieuw en bekijk de gevolgen."
+    "Iemand anders heeft dit project intussen gewijzigd. Er is niets opgeslagen. Hierboven staat het gebied zoals het "
+    "nu is: kies opnieuw en bekijk de gevolgen."
 )
+LEES_GEEN_VERBINDING = "er is geen verbinding met motomo."
+LEES_ONBRUIKBAAR = "motomo gaf geen bruikbaar antwoord."
+LEES_STORING = "motomo heeft nu een storing."
+LEES_TE_VEEL = "motomo krijgt nu te veel verzoeken."
+LEES_IN_PLUGIN = "er ging iets mis in de plugin (zie het logboek)."
 OPHALEN_MISLUKT = (
     "Het huidige gebied van dit project ophalen lukt nu niet: {reden} Zonder dat kan de plugin het niet aanpassen."
 )
@@ -452,6 +458,24 @@ def _proef_reden(fout: BaseException) -> str:
     return met_punt(dienst_tekst(fout, EIGEN_ZIN, GEWEIGERD))
 
 
+def _lees_reden(fout: BaseException) -> str:
+    """Waarom het ophalen van het project (of de controle vlak voor het opslaan) niet lukte: eigen redenen, zonder de
+    zin van de proefstand. De tekst van de dienst alleen met een vaste code."""
+    if isinstance(fout, (NotLoggedIn, OngeldigVerzoek)):
+        return met_punt(fout.message)
+    if not isinstance(fout, ApiError):
+        return LEES_IN_PLUGIN
+    if fout.status == 0:
+        return LEES_GEEN_VERBINDING
+    if fout.code == GEEN_BEVESTIGING or fout.status < 400:
+        return LEES_ONBRUIKBAAR
+    if fout.status == 429:
+        return LEES_TE_VEEL
+    if fout.status >= 500:
+        return met_punt(dienst_tekst(fout, {}, LEES_STORING)) if fout.code is not None else LEES_STORING
+    return met_punt(dienst_tekst(fout, EIGEN_ZIN, GEWEIGERD))
+
+
 def proef_mislukt(fout: BaseException) -> str:
     """De zin als de proefstand niet lukte; dan kan er niet worden opgeslagen. De tekst van de dienst alleen met een
     vaste code; nooit de tekst van een onverwachte uitzondering."""
@@ -469,7 +493,7 @@ def weigering(fout: BaseException) -> Uitkomst:
     if isinstance(fout, Afgebroken):
         return Uitkomst(NIETS_GEWIJZIGD)
     if isinstance(fout, ControleMislukt):
-        return Uitkomst(CONTROLE_MISLUKT.format(reden=_proef_reden(fout.oorzaak)), vervallen=True)
+        return Uitkomst(CONTROLE_MISLUKT.format(reden=_lees_reden(fout.oorzaak)), vervallen=True)
     if isinstance(fout, NietUitgevoerd):
         if fout.message == ACTIE_AFGEBROKEN:
             return Uitkomst(AFGEBROKEN, onzeker=True)
@@ -505,7 +529,7 @@ def bereikte_de_dienst(fout: BaseException | None) -> bool:
 
 
 def ophalen_mislukt(fout: BaseException) -> str:
-    return OPHALEN_MISLUKT.format(reden=_proef_reden(fout))
+    return OPHALEN_MISLUKT.format(reden=_lees_reden(fout))
 
 
 def gelukt_tekst(project: Project, opgeslagen: Project) -> str:

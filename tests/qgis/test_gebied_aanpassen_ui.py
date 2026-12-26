@@ -87,6 +87,7 @@ class TraagDienst(NepDienst):
         super().__init__()
         self.proef_vertraging_s = 0.0
         self.project_vertraging_s = 0.0
+        self.project_antwoord = None  # vervangt het antwoord op GET /projects/:id
         self.draden: list[tuple[str, threading.Thread]] = []
 
     def request(self, method, url, headers, body, timeout_s=30):
@@ -95,6 +96,9 @@ class TraagDienst(NepDienst):
             time.sleep(self.proef_vertraging_s)
         if method == "GET" and url.rsplit("/", 1)[-1] in (A, B) and self.project_vertraging_s:
             time.sleep(self.project_vertraging_s)
+        if method == "GET" and url.rsplit("/", 1)[-1] in (A, B) and self.project_antwoord is not None:
+            self.aanroepen.append((method, url))
+            return self.project_antwoord
         return super().request(method, url, headers, body, timeout_s)
 
 
@@ -680,9 +684,13 @@ def test_wijzigt_een_collega_het_gebied_na_het_openen_dan_geen_patch_en_een_nieu
     voeg_toe(v)
     bekeken(o, v)
     o.dienst.wijzig_gebied(A, {"kind": "areas", "areas": [UTRECHT, ZEIST, {**AMSTERDAM, "label": "Mokum"}]})
+    gets = len(o.project_gets())
     v.opslaan.click()
     klaar_met_opslaan(o)
     pomp(lambda: o.tab.gebied_venster is not None and o.tab.gebied_venster is not v)
+    wacht(0.2)
+    # Alleen de GET van de controle: het nieuwe venster komt uit dat verse project, zonder nog een GET.
+    assert len(o.project_gets()) == gets + 1
     assert o.dienst.patch_lichamen == [] and o.successen == []
     nieuw = o.tab.gebied_venster
     assert nieuw.melding.text() == ga.ANDER_GEWIJZIGD
@@ -1042,3 +1050,23 @@ def test_spatie_die_opslaan_vasthoudt_komt_in_de_bevestiging_op_annuleren():
     pomp(lambda: v.bevestig_box is None)
     wacht(0.2)
     assert o.patches() == []
+
+
+def test_mislukt_het_ophalen_na_area_changed_dan_hoort_de_gebruiker_dat_er_niets_is_opgeslagen():
+    o = Opzet()
+    o.dienst.gebied_veranderd = True
+    v = o.open()
+    verwijder(v, 1)
+    bekeken(o, v)
+    # Na de geweigerde PATCH lukt het ophalen van het project niet meer.
+    o.dienst.bij_patch = lambda: setattr(o.dienst, "project_antwoord", _json(500, {"statusCode": 500}))
+    voor = len(o.meldingen)
+    v.opslaan.click()
+    knop(doos(v), venster_mod.TOCH_OPSLAAN).click()
+    klaar_met_opslaan(o)
+    pomp(lambda: len(o.meldingen) > voor and o.tab.gebied_stand == "rust")
+    assert o.tab.gebied_venster is None
+    assert o.meldingen[-1].startswith(
+        "Er is niets opgeslagen. Het huidige gebied van dit project ophalen lukt nu niet: motomo heeft nu een storing."
+    )
+    assert "gevolgen" not in o.meldingen[-1]

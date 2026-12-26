@@ -555,3 +555,30 @@ def test_een_opgeslagen_gebied_boven_500_mag_terug_en_kleiner_maar_niet_groter()
         gz.gebied([*alle[:600], nieuw], opgeslagen=opgeslagen)
     with pytest.raises(GebiedFout):
         gz.gebied(alle)  # zonder opgeslagen gebied blijft de grens 500
+
+
+@pytest.mark.parametrize(
+    ("fout", "reden"),
+    [
+        (ApiError(0, None, "Geen verbinding met motomo."), "er is geen verbinding met motomo."),
+        (ApiError(200, catalog.GEEN_BEVESTIGING, "x"), "motomo gaf geen bruikbaar antwoord."),
+        (ApiError(500, None, "Internal server error"), "motomo heeft nu een storing."),
+        (ApiError(429, None, "Too Many Requests"), "motomo krijgt nu te veel verzoeken."),
+        (ApiError(404, "PROJECT_NOT_FOUND", "Dit project bestaat niet."), "Dit project bestaat niet."),
+        (ValueError("token abc"), "er ging iets mis in de plugin (zie het logboek)."),
+    ],
+)
+def test_ophalen_en_de_controle_hebben_eigen_redenen_zonder_de_zin_van_de_proefstand(fout, reden):
+    tekst = ga.ophalen_mislukt(fout)
+    assert tekst == f"Het huidige gebied van dit project ophalen lukt nu niet: {reden} " + (
+        "Zonder dat kan de plugin het niet aanpassen."
+    )
+    controle = ga.weigering(ga.ControleMislukt(fout)).tekst
+    for zin in (tekst, controle):
+        assert "gevolgen bekijken" not in zin.lower() and "token abc" not in zin
+    assert reden in controle
+
+
+def test_ander_gewijzigd_noemt_het_project_en_dat_er_niets_is_opgeslagen():
+    assert ga.ANDER_GEWIJZIGD.startswith("Iemand anders heeft dit project intussen gewijzigd.")
+    assert "Er is niets opgeslagen." in ga.ANDER_GEWIJZIGD

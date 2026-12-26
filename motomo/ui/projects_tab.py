@@ -198,8 +198,8 @@ NIEUW_NA_VERSTUREN_MISLUKT = (
 GEBIED_AANPASSEN = "Gebied aanpassen…"
 GEBIED_OP_WEB = "Gebied aanpassen op motomo.nl"
 GEBIED_TIP = (
-    "Kies een nieuw gebied voor dit project. Vóór het opslaan zie je welke entiteiten het raakt, of het past en of er "
-    "data verdwijnt."
+    "Kies een nieuw gebied voor dit project. Vóór het opslaan zie je welke gebieden je weghaalt, welke entiteiten het "
+    "raakt en of er data verdwijnt."
 )
 WERKGEBIED_TIP = "Het werkgebied pas je aan op motomo.nl, als eigenaar of beheerder van je organisatie."
 BEVESTIG_LOS = "Loskoppelen"
@@ -1555,10 +1555,12 @@ class ProjectsTab(QWidget):
                     "motomo",
                     Qgis.MessageLevel.Warning,
                 )
-            self._melding(ga.ophalen_mislukt(fout if fout is not None else ApiError(200, catalog.GEEN_BEVESTIGING, "")))
+            reden = ga.ophalen_mislukt(fout if fout is not None else ApiError(200, catalog.GEEN_BEVESTIGING, ""))
+            # Na een geweigerd opslaan (`zin`): de gebruiker moet ook dan horen dat er niets is opgeslagen.
+            self._melding(f"{ga.NIETS_OPGESLAGEN} {reden}" if zin else reden)
             return
         if not basis.project.mag_wijzigen or basis.project.work_area:
-            self._melding(ga.NIET_MEER_WIJZIGEN)
+            self._melding(f"{ga.NIETS_OPGESLAGEN} {ga.NIET_MEER_WIJZIGEN}" if zin else ga.NIET_MEER_WIJZIGEN)
             self.vernieuwen()
             return
         self._gebied_venster_tonen(basis, zin)
@@ -1672,11 +1674,19 @@ class ProjectsTab(QWidget):
                 self.vernieuwen()
             return
         if weigering.herbouw:
-            # Het gebied van het project veranderde: opnieuw opbouwen met het verse gebied, met de zin waarom.
+            # Het project veranderde: opnieuw opbouwen met het verse gebied, met de zin waarom. Na StandVeranderd is
+            # het verse project er al (de controle haalde het op); na AREA_CHANGED nog niet: dan eerst ophalen.
             self._sluit_gebied_venster()
             self.gebied_stand = "rust"
             self.vernieuwen()
-            self._gebied_venster_openen(project, weigering.tekst)
+            vers = fout.basis if isinstance(fout, ga.StandVeranderd) else None
+            if vers is None:
+                self._gebied_venster_openen(project, weigering.tekst)
+            elif not vers.project.mag_wijzigen or vers.project.work_area:
+                self._knoppen_bijwerken()
+                afgeschermd(self._melding, f"{ga.NIETS_OPGESLAGEN} {ga.NIET_MEER_WIJZIGEN}")
+            else:
+                self._gebied_venster_tonen(vers, weigering.tekst)
             return
         # Een duidelijke weigering: er is niets opgeslagen; het venster blijft open, de proefstand vervalt.
         self.gebied_stand = "invullen"
