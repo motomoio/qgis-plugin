@@ -44,7 +44,7 @@ from qgis.PyQt.QtWidgets import (
 )
 
 from .. import config
-from ..api import catalog, links
+from ..api import catalog, gebieden, links
 from ..api.catalog import Delivery, Entity, Project, kan_entiteit_zijn
 from ..api.client import ApiClient
 from ..api.errors import ApiError, NotLoggedIn
@@ -56,6 +56,7 @@ from ..core.fill_state import fill_label, klare_tabellen
 from ..core.geometry import geojson_to_wkt
 from ..tasks.ahn import MAP_ONTBREEKT, AhnTask, UitsnedeFout, laagnaam
 from .ahn_dialog import KAARTBEELD_ONBEKEND, AhnDialog, AhnKeuze, ahn_foutmelding, standaard_map
+from .gebied_zoeker import Zoeken
 from .login_panel import open_url_in_browser
 from .nieuw_project_venster import NieuwProjectVenster, open_venster
 from .schrijven import SchrijfActie, vraag_in_venster
@@ -1047,9 +1048,13 @@ class ProjectsTab(QWidget):
             return
         self.nieuw_stand = "invullen"
         self._knoppen_bijwerken()
+        client = self._client
+        # Zoeken op naam is een leesroute (catalog:read): rechtstreeks met de client, niet via de schrijfactie, dus
+        # zonder toestemmingsvenster; buiten de hoofdthread via het TaakBeheer van dit tabblad.
+        zoeken = Zoeken(self._beheer, lambda term, soort: gebieden.zoek(client, term, soort))
         self.nieuw_venster = open_venster(
             lambda invoer: self._nieuw_afgeschermd(self._maak_project, invoer),
-            self._open_url, links.abonnement_url(), self._kaart, self, self._nieuw_venster_dicht
+            self._open_url, links.abonnement_url(), self._kaart, self, self._nieuw_venster_dicht, zoeken
         )
 
     def _nieuw_venster_dicht(self, venster: NieuwProjectVenster) -> None:
