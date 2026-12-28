@@ -3,7 +3,11 @@
 en het gebied. Alleen met een sessie; zonder toont het de uitleg en de knoppen om in te loggen.
 
 Bij een gekozen entiteit staat "Loskoppelen…" (#4428): eerst de voorvertoning van wat de catalogus verlaat, dan een
-bevestiging met die lijst, dan het loskoppelen via `SchrijfActie` (schrijven.py), daarna ververst het tabblad."""
+bevestiging met die lijst, dan het loskoppelen via `SchrijfActie` (schrijven.py), daarna ververst het tabblad.
+
+"Nieuw project…" (#4426) opent het venster van nieuw_project_venster.py; dat legt bij Aanmaken naam, omschrijving en
+gebied vast. De POST loopt via `SchrijfActie`; daarna ververst het tabblad en staat het nieuwe project gekozen. Een
+onzeker antwoord sluit het venster en ververst, zonder tweede poging (die kan een tweede project maken)."""
 
 from __future__ import annotations
 
@@ -40,18 +44,20 @@ from qgis.PyQt.QtWidgets import (
 )
 
 from .. import config
-from ..api import catalog
+from ..api import catalog, links
 from ..api.catalog import Delivery, Entity, Project, kan_entiteit_zijn
 from ..api.client import ApiClient
 from ..api.errors import ApiError, NotLoggedIn
 from ..api.raster import Cutout
-from ..auth.schrijfrecht import Schrijfrecht
+from ..auth.schrijfrecht import ACTIE_AFGEBROKEN, NietUitgevoerd, Schrijfrecht
 from ..core import layers, loskoppelen
+from ..core import nieuw_project as np
 from ..core.fill_state import fill_label, klare_tabellen
 from ..core.geometry import geojson_to_wkt
 from ..tasks.ahn import MAP_ONTBREEKT, AhnTask, UitsnedeFout, laagnaam
 from .ahn_dialog import KAARTBEELD_ONBEKEND, AhnDialog, AhnKeuze, ahn_foutmelding, standaard_map
 from .login_panel import open_url_in_browser
+from .nieuw_project_venster import NieuwProjectVenster, open_venster
 from .schrijven import SchrijfActie, vraag_in_venster
 from .taken import TaakBeheer, afgeschermd
 
@@ -177,6 +183,12 @@ HERSTELLEN = "Herstellen"
 LOSKOPPELEN = "Loskoppelen…"
 LOSKOPPELEN_TIP = "Haal {entiteit} uit {project}. Eerst zie je wat er uit de catalogus van je organisatie verdwijnt."
 NIET_WIJZIGEN_TIP = "Je mag dit project niet wijzigen."
+NIEUW_PROJECT = "Nieuw project…"
+NIEUW_PROJECT_TIP = "Maak een project met als gebied het kaartbeeld of de geselecteerde vlakken van een laag."
+# Een fout in de plugin nadat de POST de deur uit kan zijn: dan is niet bekend of het project er is.
+NIEUW_NA_VERSTUREN_MISLUKT = (
+    "Er ging iets mis in de plugin (zie het logboek). Mijn projecten wordt ververst; kijk daar of het project er is."
+)
 BEVESTIG_LOS = "Loskoppelen"
 ANNULEER_LOS = "Annuleren"
 HERSTEL_TIP = (
@@ -396,8 +408,10 @@ class ProjectsTab(QWidget):
         kaartbrug: Callable[[], object | None] = lambda: None,
         parent: QWidget | None = None,
         schrijfrecht: Schrijfrecht | None = None,
+        kaart: Callable[[], object | None] = lambda: None,
     ):
         super().__init__(parent)
+        self._kaart = kaart  # de QgsMapCanvas van QGIS, of None; pas gelezen bij Aanmaken
         self._kaartbrug = kaartbrug  # de QgsLayerTreeMapCanvasBridge van QGIS, of None
         self._client = client
         self._melding = melding
@@ -435,6 +449,11 @@ class ProjectsTab(QWidget):
         self.los_venster: QMessageBox | None = None
         self._ververs_bij_tonen = False  # een loskoppeling werd afgebroken: de uitkomst is niet bekend
         self._beheer.bij_annuleren(self._sluit_los_venster)
+        # Nieuw project: "rust", "invullen" (venster open) of "schrijven" (de POST loopt); hoogstens één tegelijk.
+        self.nieuw_stand = "rust"
+        self.nieuw_venster: NieuwProjectVenster | None = None
+        self._kies_na_laden: str | None = None  # het id dat na het verversen gekozen moet staan
+        self._beheer.bij_annuleren(self._sluit_nieuw_venster)
 
         self.uitleg = QLabel(UITLEG, self)
         self.uitleg.setWordWrap(True)
@@ -442,6 +461,8 @@ class ProjectsTab(QWidget):
         self.toegang = QPushButton("Toegang aanvragen", self)
         self.levering = QLabel(self)
         self.levering.setWordWrap(True)
+        self.nieuw_project = QPushButton(NIEUW_PROJECT, self)
+        self.nieuw_project.setToolTip(NIEUW_PROJECT_TIP)
         self.status = QLabel(self)
         self.boom = QTreeWidget(self)
         self.boom.setColumnCount(2)
@@ -490,10 +511,17 @@ class ProjectsTab(QWidget):
         opzetten.addStretch(1)
         self._opzetten = QWidget(self)
         self._opzetten.setLayout(opzetten)
+        bovenaan = QHBoxLayout()
+        bovenaan.setContentsMargins(0, 0, 0, 0)
+        bovenaan.addWidget(self.nieuw_project)
+        bovenaan.addStretch(1)
+        self._bovenaan = QWidget(self)
+        self._bovenaan.setLayout(bovenaan)
         kolom = QVBoxLayout(self)
         kolom.addWidget(self.uitleg)
         kolom.addWidget(self._uit)
         kolom.addWidget(self.levering)
+        kolom.addWidget(self._bovenaan)
         kolom.addWidget(self.status)
         kolom.addWidget(self.boom, 1)
         kolom.addWidget(self.kies_regel)
@@ -511,6 +539,7 @@ class ProjectsTab(QWidget):
         self.toevoegen.clicked.connect(lambda: self._zet_op())
         self.terugzetten.clicked.connect(self._terugzetten)
         self.loskoppelen.clicked.connect(self._loskoppelen)
+        self.nieuw_project.clicked.connect(lambda: self._nieuw_afgeschermd(self._nieuw_project_openen))
         self.boom.itemSelectionChanged.connect(self._knoppen_bijwerken)
         self.boom.currentItemChanged.connect(lambda *_: self._knoppen_bijwerken())
         self.destroyed.connect(self._beheer.sluit)
@@ -586,6 +615,9 @@ class ProjectsTab(QWidget):
         if self.los_stand == "schrijven":
             self._ververs_bij_tonen = True  # misschien is ze al losgekoppeld: bij het volgende tonen verversen
         self.los_stand = "rust"
+        if self.nieuw_stand == "schrijven":
+            self._ververs_bij_tonen = True  # misschien is het project er al: bij het volgende tonen verversen
+        self.nieuw_stand = "rust"
         if not self._projecten:
             self._geladen = False
         self._zet_status("")
@@ -614,13 +646,14 @@ class ProjectsTab(QWidget):
         self.bezig = False
         self.vernieuwen_knop.setEnabled(True)
         self._zet_status("")
+        kies, self._kies_na_laden = self._kies_na_laden, None
         if fout is not None:
             self._melding(foutmelding(fout))
             return
         if resultaat is None:  # de taak is afgebroken
             return
         projecten, entiteiten, levering = resultaat
-        self._weergeven(projecten, entiteiten, levering)
+        self._weergeven(projecten, entiteiten, levering, kies)
         self._in_catalogus(frozenset(e.entity for e in entiteiten))
         self._controleer()
 
@@ -632,6 +665,9 @@ class ProjectsTab(QWidget):
             widget.setVisible(not ingelogd)
         for widget in (self.boom, self._knoppen, self._opzetten):
             widget.setVisible(ingelogd)
+        nieuw = ingelogd and self._schrijven is not None
+        self.nieuw_project.setVisible(nieuw)
+        self._bovenaan.setVisible(nieuw)
         # Een leeg label neemt geen ruimte in.
         self.status.setVisible(ingelogd and bool(self.status.text()))
         self.levering.setVisible(ingelogd and bool(self.levering.text()))
@@ -651,10 +687,12 @@ class ProjectsTab(QWidget):
         self.levering.setText("")
         self._zet_status("")
 
-    def _weergeven(self, projecten: Iterable[Project], entiteiten: Iterable[Entity], levering: Delivery) -> None:
+    def _weergeven(
+        self, projecten: Iterable[Project], entiteiten: Iterable[Entity], levering: Delivery, kies: str | None = None
+    ) -> None:
         entiteiten = tuple(entiteiten)
         per_naam = {e.entity: e for e in entiteiten}
-        gekozen = self._gekozen_id()
+        gekozen = kies or self._gekozen_id()
         nieuw, opnieuw, regel, bron = self._nieuw, self._opnieuw, self._regel, self._bron_sleutels
         self._wissen()
         self._entiteiten = entiteiten
@@ -731,6 +769,7 @@ class ProjectsTab(QWidget):
         self.regel.setText(regel)
         self.regel.setVisible(ingelogd and bool(regel))
         self.ahn.setEnabled(project is not None and not self.ahn_bezig)
+        self.nieuw_project.setEnabled(self.nieuw_stand == "rust")
         self.ahn.setToolTip(KIES_EERST if project is None else AHN_TIP)
         self._losknop_bijwerken(project)
         self._entiteitknoppen_bijwerken(project)
@@ -983,6 +1022,112 @@ class ProjectsTab(QWidget):
         if loskoppelen.bereikte_de_dienst(fout):
             self.vernieuwen()  # de stand van de dienst, ook als de uitkomst niet bekend is
         self._knoppen_bijwerken()
+
+    # -- nieuw project -----------------------------------------------------------------------------------------
+
+    def _nieuw_afgeschermd(self, stap: Callable[..., None], *args) -> None:
+        """Een stap van het aanmaken. Gooit hij een fout, dan blijft niets hangen: het venster dicht, de knop weer aan,
+        een melding en (de POST kan weg zijn) verversen. Gelogd als typenaam: een tekst kan een token bevatten."""
+        try:
+            stap(*args)
+        except Exception as fout:
+            QgsMessageLog.logMessage(
+                f"nieuw project mislukt: {type(fout).__name__}", "motomo", Qgis.MessageLevel.Warning
+            )
+            verstuurd = self.nieuw_stand == "schrijven"
+            self._sluit_nieuw_venster()
+            self.nieuw_stand = "rust"
+            afgeschermd(self._knoppen_bijwerken)
+            afgeschermd(self._melding, NIEUW_NA_VERSTUREN_MISLUKT if verstuurd else np.MISLUKT_IN_PLUGIN)
+            if verstuurd:
+                afgeschermd(self.vernieuwen)
+
+    def _nieuw_project_openen(self) -> None:
+        if self._schrijven is None or self.nieuw_stand != "rust" or not self._ingelogd():
+            return
+        self.nieuw_stand = "invullen"
+        self._knoppen_bijwerken()
+        self.nieuw_venster = open_venster(
+            lambda invoer: self._nieuw_afgeschermd(self._maak_project, invoer),
+            self._open_url, links.abonnement_url(), self._kaart, self, self._nieuw_venster_dicht
+        )
+
+    def _nieuw_venster_dicht(self, venster: NieuwProjectVenster) -> None:
+        """De gebruiker sloot het venster (Annuleren, Escape) of het tabblad deed dat na de uitkomst."""
+        if self.nieuw_venster is not venster:
+            return
+        self.nieuw_venster = None
+        venster.deleteLater()
+        if self.nieuw_stand == "invullen":
+            self.nieuw_stand = "rust"
+        self._knoppen_bijwerken()
+
+    def _sluit_nieuw_venster(self) -> None:
+        """Het tabblad annuleert (dock dicht, uitgelogd, unload): het venster gaat dicht en er gaat niets weg."""
+        venster, self.nieuw_venster = self.nieuw_venster, None
+        if venster is not None:
+            venster.sluit_zonder_antwoord()
+
+    def _maak_project(self, invoer: np.Invoer) -> None:
+        """Het venster legde de invoer vast en toetste hem; nu de POST, via de schrijfactie (toestemming, één
+        herhaling na toestemming)."""
+        venster = self.nieuw_venster
+        if self._schrijven is None or self.nieuw_stand != "invullen" or venster is None or not self._ingelogd():
+            if venster is not None:
+                venster.fout(np.MISLUKT_IN_PLUGIN)
+            return
+        try:
+            client, lichaam = self._client, np.lichaam(invoer)
+            # Pas vlak vóór `start`: een fout hiervoor laat geen stand "schrijven" achter zonder aanvraag.
+            self.nieuw_stand = "schrijven"
+            self._schrijven.start(
+                "motomo: project maken",
+                lambda: catalog.create_project(client, lichaam),
+                lambda fout, project: self._nieuw_afgeschermd(self._project_gemaakt, invoer, fout, project),
+            )
+        except Exception as fout:
+            # De aanroep is niet gestart: er is niets verstuurd, het venster blijft open en is weer te gebruiken.
+            QgsMessageLog.logMessage(
+                f"nieuw project niet gestart: {type(fout).__name__}", "motomo", Qgis.MessageLevel.Warning
+            )
+            self.nieuw_stand = "invullen"
+            afgeschermd(self._knoppen_bijwerken)
+            afgeschermd(venster.fout, np.MISLUKT_IN_PLUGIN)
+            return
+        afgeschermd(self._knoppen_bijwerken)  # de aanvraag loopt al: een fout hier mag haar niet stoppen
+
+    def _project_gemaakt(self, invoer: np.Invoer, fout: BaseException | None, project) -> None:
+        if self.nieuw_stand != "schrijven":
+            return
+        venster = self.nieuw_venster
+        if not self._ingelogd():
+            self._sluit_nieuw_venster()
+            self.nieuw_stand = "rust"
+            self._knoppen_bijwerken()
+            return  # intussen uitgelogd: niets melden, niets verversen
+        if fout is None and not isinstance(project, Project):
+            fout = NietUitgevoerd(ACTIE_AFGEBROKEN)  # geen uitkomst: misschien is het project er
+        if fout is None:
+            self._sluit_nieuw_venster()
+            self.nieuw_stand = "rust"
+            self._knoppen_bijwerken()
+            afgeschermd(self._succes, np.gelukt_tekst(invoer.naam, invoer.gebied))
+            self._kies_na_laden = project.id
+            self.vernieuwen()
+            return
+        uitkomst = np.weigering(fout)
+        if uitkomst.onzeker or venster is None:
+            self._sluit_nieuw_venster()
+            self.nieuw_stand = "rust"
+            self._knoppen_bijwerken()
+            afgeschermd(self._melding, uitkomst.tekst)
+            if np.bereikte_de_dienst(fout):
+                self.vernieuwen()
+            return
+        # Een duidelijke weigering: er is niets aangemaakt; het venster blijft open om het te verbeteren.
+        self.nieuw_stand = "invullen"
+        self._knoppen_bijwerken()
+        venster.fout(uitkomst.tekst, abonnement=uitkomst.abonnement)
 
     # -- zet op in QGIS en bijhouden ---------------------------------------------------------------------
 

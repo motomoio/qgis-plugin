@@ -202,6 +202,26 @@ def add_entity(client: ApiClient, project_id: str, entity: str) -> Entity | None
     return gekoppeld
 
 
+def create_project(client: ApiClient, body: dict) -> Project:
+    """Maakt een project (`POST /org-catalog/projects`, scope `catalog:write`; elk lid mag het, het gaat niet langs de
+    poorten van het abonnement). `body` heeft `name`, `area` en eventueel `description` (core/nieuw_project.py maakt
+    en toetst het). Een weigering komt als ApiError.
+
+    Alleen een 2xx met een project (een UUID als id en een naam) is een bevestiging. Een omleiding, een leeg of ander
+    lichaam is een ApiError met code GEEN_BEVESTIGING: misschien is het project er, misschien niet. Er is nooit een
+    tweede poging: die kan een tweede project maken."""
+    antwoord, data = client.post_naar_dienst(f"{config.API_URL}/org-catalog/projects", body)
+    gemaakt = _project(data) if 200 <= antwoord.status < 300 else None
+    if (
+        gemaakt is None
+        or UUID.fullmatch(gemaakt.id) is None
+        or not isinstance(data, dict)
+        or not isinstance(data.get("name"), str)
+    ):
+        raise ApiError(antwoord.status, GEEN_BEVESTIGING, onverwacht_antwoord(antwoord.status))
+    return gemaakt
+
+
 def leaving(client: ApiClient, project_id: str, entity: str) -> tuple[str, ...]:
     """Wat de catalogus van de organisatie zou verlaten als deze entiteit uit dit project gaat
     (`GET /org-catalog/projects/:id/entities/:entity/leaving`, scope `data:read`, niveau wijzigen; schrijft niets).
