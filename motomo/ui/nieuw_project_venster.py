@@ -13,6 +13,9 @@ zoekfunctie van het tabblad); hij zoekt vooraf in zijn widget, zodat `gebied()` 
 
 Onder de bronnen staat altijd een regel "Gebied: …" die zegt wat Aanmaken nu zou versturen, en die meeloopt met de
 selectie, het kaartbeeld en de keuze van de bron.
+
+De keuzerondjes, de widgets van de bronnen en die regel samen zijn het widget `GebiedKeuze`; "Gebied aanpassen…"
+(#4427, gebied_aanpassen_venster.py) gebruikt hetzelfde widget met dezelfde bronnen.
 """
 
 from __future__ import annotations
@@ -22,7 +25,7 @@ from typing import Protocol
 
 from qgis.core import Qgis, QgsMessageLog, QgsProject, QgsVectorLayer
 from qgis.gui import QgsMapLayerComboBox
-from qgis.PyQt.QtCore import QObject, Qt
+from qgis.PyQt.QtCore import QObject, Qt, pyqtSignal
 from qgis.PyQt.QtWidgets import (
     QButtonGroup,
     QDialog,
@@ -59,6 +62,7 @@ EEN_VLAK = "1 geselecteerd vlak uit {laag}"
 VLAKKEN = "{aantal} geselecteerde vlakken uit {laag}"
 LAAG_WEG = "de laag {laag} is uit het project gehaald; kies opnieuw een laag"
 LAAG_WEG_MELDING = "De laag {laag} is uit het project gehaald. Kies opnieuw een laag."
+GEEN_KEUZE = "nog niet gekozen; kies hieronder een gebied"
 
 
 class Gebiedsbron(Protocol):
@@ -265,6 +269,93 @@ def gebiedsbronnen(
     return bronnen
 
 
+class GebiedKeuze(QWidget):
+    """De gebiedskeuze: een keuzerondje per bron met zijn widget eronder, en de regel "Gebied: …". `veranderd` gaat af
+    als de keuze, de samenvatting of iets van een bron verandert (de selectie, het kaartbeeld, de lijst), vóór dit
+    widget zijn rondjes en widgets bijwerkt: wie op de keuze leunt (een knop Opslaan), zet zich eerst uit.
+
+    `gekozen`: het rondje dat bij het openen aan staat, of None voor geen (gebied aanpassen: zonder bewuste keuze gaat
+    er niets weg). `zet_bezig` zet alles uit zolang een aanvraag loopt; `sluit` maakt de bronnen los."""
+
+    veranderd = pyqtSignal()
+
+    def __init__(self, bronnen: list[Gebiedsbron], parent: QWidget | None = None, gekozen: int | None = 0):
+        super().__init__(parent)
+        self.bronnen = bronnen
+        self._bezig = False
+        self._rondjes = QButtonGroup(self)
+        self.samenvatting = QLabel(self)
+        self.samenvatting.setTextFormat(Qt.TextFormat.PlainText)  # een laagnaam: nooit als HTML
+        self.samenvatting.setWordWrap(True)
+        kolom = QVBoxLayout(self)
+        kolom.setContentsMargins(0, 0, 0, 0)
+        for i, bron in enumerate(self.bronnen):
+            rondje = QRadioButton(bron.titel, self)
+            self._rondjes.addButton(rondje, i)
+            kolom.addWidget(rondje)
+            extra = bron.widget()
+            if extra is not None:
+                extra.setParent(self)
+                rij = QHBoxLayout()
+                rij.setContentsMargins(20, 0, 0, 0)
+                rij.addWidget(extra, 1)
+                kolom.addLayout(rij)
+        kolom.addWidget(self.samenvatting)
+        if gekozen is not None:
+            self._rondjes.button(gekozen).setChecked(True)
+        self._rondjes.idToggled.connect(lambda *_: self._verandering())
+        for bron in self.bronnen:
+            bron.volg(self._verandering)
+        self.ververs()
+
+    def _verandering(self) -> None:
+        try:
+            self.veranderd.emit()
+        finally:
+            self.ververs()
+
+    def kies_bron(self, index: int) -> None:
+        self._rondjes.button(index).setChecked(True)
+        self._verandering()
+
+    def gekozen_index(self) -> int | None:
+        index = self._rondjes.checkedId()
+        return index if index >= 0 else None
+
+    def gekozen_bron(self) -> Gebiedsbron | None:
+        index = self.gekozen_index()
+        return None if index is None else self.bronnen[index]
+
+    def zet_bezig(self, bezig: bool) -> None:
+        self._bezig = bezig
+        self.ververs()
+
+    def ververs(self) -> None:
+        """De rondjes, de widgets van de bronnen en de regel "Gebied: …", naar de stand van nu. Loopt ook op signalen
+        van de kaart en de lagen: een fout hier mag het venster niet breken."""
+        try:
+            gekozen = self.gekozen_index()
+            for i, bron in enumerate(self.bronnen):
+                self._rondjes.button(i).setEnabled(not self._bezig)
+                extra = bron.widget()
+                if extra is not None:
+                    extra.setEnabled(not self._bezig and i == gekozen)
+            bron = self.gekozen_bron()
+            self.samenvatting.setText(GEBIED.format(bron.samenvatting() if bron is not None else GEEN_KEUZE))
+        except Exception as fout:
+            QgsMessageLog.logMessage(
+                f"gebiedskeuze: bijwerken mislukt: {type(fout).__name__}", "motomo", Qgis.MessageLevel.Warning
+            )
+
+    def sluit(self) -> None:
+        """Het venster gaat dicht: de bronnen roepen niet meer terug en de zoeker zoekt niets meer."""
+        for bron in self.bronnen:
+            bron.volg(lambda: None)
+            sluit = getattr(bron, "sluit", None)
+            if sluit is not None:
+                sluit()
+
+
 class NieuwProjectVenster(QDialog):
     """Standen: `invullen` en `bezig` (de aanvraag loopt; niets is te wijzigen en het venster gaat niet dicht). Het
     tabblad roept `fout` aan na een weigering (terug naar `invullen`) en `sluit_zonder_antwoord` als het dock sluit of
@@ -289,11 +380,11 @@ class NieuwProjectVenster(QDialog):
         self.omschrijving = QPlainTextEdit(self)
         self.omschrijving.setPlaceholderText(f"Optioneel, hooguit {np.OMSCHRIJVING_MAX} tekens")
         self.omschrijving.setFixedHeight(64)
-        self.bronnen = gebiedsbronnen(kaart, self, zoeken)
-        self._rondjes = QButtonGroup(self)
-        self.samenvatting = QLabel(self)
-        self.samenvatting.setTextFormat(Qt.TextFormat.PlainText)  # een laagnaam: nooit als HTML
-        self.samenvatting.setWordWrap(True)
+        bronnen = gebiedsbronnen(kaart, self, zoeken)
+        voorkeur = next((i for i, b in enumerate(bronnen) if b.voorkeur()), 0)
+        self.keuze = GebiedKeuze(bronnen, self, voorkeur)
+        self.bronnen = self.keuze.bronnen
+        self.samenvatting = self.keuze.samenvatting
         self.uitleg = QLabel(UITLEG, self)
         self.uitleg.setWordWrap(True)
         self.melding = QLabel(self)
@@ -306,23 +397,10 @@ class NieuwProjectVenster(QDialog):
         self.aanmaken.setDefault(True)
         self.annuleren = QPushButton(ANNULEREN, self)
 
-        gebied = QVBoxLayout()
-        for i, bron in enumerate(self.bronnen):
-            rondje = QRadioButton(bron.titel, self)
-            self._rondjes.addButton(rondje, i)
-            gebied.addWidget(rondje)
-            extra = bron.widget()
-            if extra is not None:
-                extra.setParent(self)
-                rij = QHBoxLayout()
-                rij.setContentsMargins(20, 0, 0, 0)
-                rij.addWidget(extra, 1)
-                gebied.addLayout(rij)
-        gebied.addWidget(self.samenvatting)
         formulier = QFormLayout()
         formulier.addRow("Naam", self.naam)
         formulier.addRow("Omschrijving", self.omschrijving)
-        formulier.addRow("Gebied", gebied)
+        formulier.addRow("Gebied", self.keuze)
         knoppen = QHBoxLayout()
         knoppen.addWidget(self.abonnement)
         knoppen.addStretch(1)
@@ -337,35 +415,25 @@ class NieuwProjectVenster(QDialog):
         self.aanmaken.clicked.connect(lambda: self._aanmaken())
         self.annuleren.clicked.connect(self.reject)
         self.abonnement.clicked.connect(lambda: open_url(abonnement_url))
-        self._rondjes.idToggled.connect(lambda *_: self._bijwerken())
-        for bron in self.bronnen:
-            bron.volg(self._bijwerken)
-        self.kies_bron(next((i for i, b in enumerate(self.bronnen) if b.voorkeur()), 0))
+        self.keuze.veranderd.connect(self._bijwerken)
+        self.finished.connect(lambda _code=0: self.keuze.sluit())
         self._toon("invullen")
 
     # -- standen ---------------------------------------------------------------------------------------------
 
     def kies_bron(self, index: int) -> None:
-        self._rondjes.button(index).setChecked(True)
-        self._bijwerken()
+        self.keuze.kies_bron(index)
 
     def gekozen_bron(self) -> Gebiedsbron:
-        return self.bronnen[max(self._rondjes.checkedId(), 0)]
+        return self.keuze.gekozen_bron() or self.bronnen[0]
 
     def _bijwerken(self) -> None:
-        """De rondjes, de widgets van de bronnen, de regel "Gebied: …" en Aanmaken, naar de stand van nu. Loopt ook
-        op signalen van de kaart en de lagen: een fout hier mag het venster niet breken."""
+        """De gebiedskeuze en Aanmaken, naar de stand van nu. Loopt ook op signalen van de kaart en de lagen: een fout
+        hier mag het venster niet breken."""
         try:
-            gekozen = self._rondjes.checkedId()
             bezig = self.stand == "bezig"
-            for i, bron in enumerate(self.bronnen):
-                self._rondjes.button(i).setEnabled(not bezig)
-                extra = bron.widget()
-                if extra is not None:
-                    extra.setEnabled(not bezig and i == gekozen)
-            bron = self.gekozen_bron()
-            self.samenvatting.setText(GEBIED.format(bron.samenvatting()))
-            self.aanmaken.setEnabled(not bezig and bron.bruikbaar())
+            self.keuze.zet_bezig(bezig)
+            self.aanmaken.setEnabled(not bezig and self.gekozen_bron().bruikbaar())
         except Exception as fout:
             QgsMessageLog.logMessage(
                 f"nieuw project: bijwerken mislukt: {type(fout).__name__}", "motomo", Qgis.MessageLevel.Warning

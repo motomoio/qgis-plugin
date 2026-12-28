@@ -86,6 +86,14 @@ class Project:
     # Het niveau van de aanroeper: `zien` of `wijzigen` (eigenaar en beheerder: `wijzigen` op elk project). None als de
     # dienst het niet (herkenbaar) meegaf; dan mag de gebruiker er volgens de plugin niets mee.
     level: str | None = None
+    # Het gebied zoals de dienst het gaf (`AreaOriginDto`, stack/lib/dataset/src/area-origin.ts:11: refs, een cirkel,
+    # heel Nederland, of `{"kind": "shape"}` zonder de vorm); None als het geen object is. Met het oppervlak van de
+    # vastgelegde vorm (`ProjectShapeDto.areaKm2`) alleen voor de weergave: niet in de vergelijking.
+    area: dict | None = field(default=None, compare=False, repr=False)
+    shape_km2: float | None = field(default=None, compare=False)
+    # `CatalogProjectDto.updatedAt` (stack/lib/dataset/src/dto/org-catalog.ts:48): verandert bij elke wijziging van de
+    # projectrij (`project.entity.ts:37`, onUpdate). Het versiekenmerk voor gebied aanpassen; niet in de vergelijking.
+    updated_at: str | None = field(default=None, compare=False)
 
     @property
     def mag_wijzigen(self) -> bool:
@@ -246,6 +254,140 @@ def remove_entity(client: ApiClient, project_id: str, entity: str, *, confirmed:
         raise ApiError(antwoord.status, GEEN_BEVESTIGING, onverwacht_antwoord(antwoord.status))
 
 
+@dataclass(frozen=True)
+class Gevolg:
+    """Eén entiteit in de proefstand (`AreaPreviewEntityDto`, stack/lib/dataset/src/dto/area-preview.ts:10-22):
+    `loses`: er kan data uit de database verdwijnen (bij twijfel waar); `gains`: er kan data bijkomen."""
+
+    entity: str
+    loses: bool
+    gains: bool
+
+
+@dataclass(frozen=True)
+class Proefstand:
+    """Wat opslaan met dit gebied zou doen (`ProjectAreaPreviewDto`, area-preview.ts:25-36). De entiteiten op naam,
+    zodat twee proefstanden van dezelfde stand gelijk zijn."""
+
+    changed: bool
+    fits: bool
+    refusal_code: str | None
+    refusal_message: str | None
+    loses: bool
+    entities: tuple[Gevolg, ...]
+
+    @property
+    def verdwijnt(self) -> tuple[str, ...]:
+        return tuple(g.entity for g in self.entities if g.loses)
+
+
+PROEF_VELDEN = frozenset({"changed", "fits", "refusal", "loses", "entities"})
+GEVOLG_VELDEN = frozenset({"entity", "loses", "gains"})
+WEIGERING_VELDEN = frozenset({"code", "message"})
+
+
+def _project_pad(project_id: str) -> str:
+    """`/org-catalog/projects/:id`, alleen met een UUID in het pad; anders OngeldigVerzoek, zonder aanroep."""
+    if UUID.fullmatch(project_id) is None:
+        raise OngeldigVerzoek(ONGELDIG_PROJECT)
+    return f"{config.API_URL}/org-catalog/projects/{project_id}"
+
+
+def project(client: ApiClient, project_id: str) -> Project:
+    """Eén project, vers (`GET /org-catalog/projects/:id`, scope `data:read`, org-catalog.controller.ts:76-81). Alleen
+    een antwoord met dit project telt; anders een ApiError met code GEEN_BEVESTIGING."""
+    try:
+        data = client.get_json(_project_pad(project_id))
+    except ApiError as fout:
+        if 200 <= fout.status < 400 and fout.code is None:
+            raise ApiError(fout.status, GEEN_BEVESTIGING, onverwacht_antwoord(fout.status)) from None
+        raise
+    gevonden = _project(data)
+    if gevonden is None or gevonden.id != project_id:
+        raise ApiError(200, GEEN_BEVESTIGING, onverwacht_antwoord(200))
+    return gevonden
+
+
+def area_preview(client: ApiClient, project_id: str, lichaam: bytes) -> Proefstand:
+    """De proefstand van een gebiedswijziging (`POST /org-catalog/projects/:id/area-preview`, scope `data:read`,
+    niveau wijzigen; schrijft niets). `lichaam` is het lichaam van het opslaan, al als JSON vastgelegd: precies die
+    bytes gaan weg. Alleen een 200 met precies de velden van de proefstand telt; een ontbrekend, onbekend of
+    tegenstrijdig veld is een ApiError met code GEEN_BEVESTIGING, en dan slaat de plugin niet op (nooit "er verdwijnt
+    niets")."""
+    url = _project_pad(project_id) + "/area-preview"
+    antwoord, data = _zonder_onleesbaar(client.post_bytes_naar_dienst, url, lichaam)
+    stand = _proefstand(data) if antwoord.status == 200 else None
+    if stand is None:
+        raise ApiError(antwoord.status, GEEN_BEVESTIGING, onverwacht_antwoord(antwoord.status))
+    return stand
+
+
+def patch_area(client: ApiClient, project_id: str, lichaam: bytes) -> Project:
+    """Slaat het gebied van een project op (`PATCH /org-catalog/projects/:id`, scope `catalog:write`) met precies het
+    lichaam van de proefstand. De dienst kent hier geen bevestiging: wat verdwijnt, verdwijnt meteen. Een weigering komt
+    als ApiError. Alleen een 2xx met dit project is een bevestiging; elk ander antwoord is een ApiError met code
+    GEEN_BEVESTIGING (de uitkomst is onbekend)."""
+    antwoord, data = _zonder_onleesbaar(client.patch_bytes_naar_dienst, _project_pad(project_id), lichaam)
+    project = _project(data) if 200 <= antwoord.status < 300 else None
+    if project is None or project.id != project_id or not isinstance(data.get("name"), str):
+        raise ApiError(antwoord.status, GEEN_BEVESTIGING, onverwacht_antwoord(antwoord.status))
+    return project
+
+
+def _zonder_onleesbaar(aanroep, url: str, lichaam: bytes):
+    """Een 2xx met een lichaam dat geen JSON is, is ook geen bevestiging: code GEEN_BEVESTIGING, zoals elk ander
+    onbruikbaar antwoord."""
+    try:
+        return aanroep(url, lichaam)
+    except ApiError as fout:
+        if 200 <= fout.status < 400 and fout.code is None:
+            raise ApiError(fout.status, GEEN_BEVESTIGING, onverwacht_antwoord(fout.status)) from None
+        raise
+
+
+def _waar_of_onwaar(waarde: Any) -> bool:
+    return isinstance(waarde, bool)
+
+
+def _gevolg(rauw: Any) -> Gevolg | None:
+    if not isinstance(rauw, dict) or set(rauw) != GEVOLG_VELDEN:
+        return None
+    naam, verlies, winst = rauw["entity"], rauw["loses"], rauw["gains"]
+    if not isinstance(naam, str) or not kan_entiteit_zijn(naam):
+        return None
+    if not (_waar_of_onwaar(verlies) and _waar_of_onwaar(winst)):
+        return None
+    return Gevolg(naam, verlies, winst)
+
+
+def _proefstand(data: Any) -> Proefstand | None:
+    """Streng: elk veld zoals de dienst het beschrijft, en onderling kloppend (`loses` is "een van de entiteiten
+    verliest", `refusal` staat er precies als het niet past); anders None."""
+    if not isinstance(data, dict) or set(data) != PROEF_VELDEN:
+        return None
+    if not all(_waar_of_onwaar(data[v]) for v in ("changed", "fits", "loses")):
+        return None
+    rauw = data["entities"]
+    if not isinstance(rauw, list):
+        return None
+    gevolgen = [_gevolg(r) for r in rauw]
+    if any(g is None for g in gevolgen) or len({g.entity for g in gevolgen}) != len(gevolgen):
+        return None
+    weigering = data["refusal"]
+    if weigering is None:
+        code = bericht = None
+    elif isinstance(weigering, dict) and set(weigering) == WEIGERING_VELDEN:
+        code, bericht = _tekst(weigering["code"]), _tekst(weigering["message"])
+        if code is None or bericht is None:
+            return None
+    else:
+        return None
+    if data["fits"] != (weigering is None) or data["loses"] != any(g.loses for g in gevolgen):
+        return None
+    entiteiten = tuple(sorted(gevolgen, key=lambda g: g.entity))  # type: ignore[arg-type, return-value]
+    return Proefstand(data["changed"], data["fits"], code, bericht, data["loses"], entiteiten)
+
+
 def _namen(antwoord) -> tuple[str, ...] | None:
     try:
         data = json.loads(antwoord.body.decode("utf-8"))
@@ -289,6 +431,8 @@ def _project(item: Any) -> Project | None:
     gebied = item.get("area")
     soort = gebied.get("kind") if isinstance(gebied, dict) else None
     naam = _tekst(item.get("name"))
+    vorm = item.get("shape")
+    km2 = vorm.get("areaKm2") if isinstance(vorm, dict) else None
     return Project(
         id=item["id"],
         name=naam if naam else item["id"],
@@ -298,6 +442,9 @@ def _project(item: Any) -> Project | None:
         work_area=item.get("workArea") is True,
         description=_tekst(item.get("description")),
         level=item["level"] if item.get("level") in NIVEAUS else None,
+        area=gebied if isinstance(gebied, dict) else None,
+        shape_km2=float(km2) if isinstance(km2, (int, float)) and not isinstance(km2, bool) else None,
+        updated_at=_tekst(item.get("updatedAt")),
     )
 
 

@@ -40,6 +40,15 @@ class Handler(BaseHTTPRequestHandler):
         lengte = int(self.headers.get("Content-Length", 0))
         self._antwoord(200, b"PUT:" + self.rfile.read(lengte) + b"|" + self.headers.get("Authorization", "").encode())
 
+    def do_PATCH(self):
+        if self.path == "/omleiding":
+            self._antwoord(307, b"", Location="/elders")
+            return
+        lengte = int(self.headers.get("Content-Length", 0))
+        lichaam = self.rfile.read(lengte)
+        soort = self.headers.get("Content-Type", "").encode()
+        self._antwoord(200, b"PATCH:" + lichaam + b"|" + soort + b"|" + self.headers.get("Authorization", "").encode())
+
     def do_DELETE(self):
         if self.path == "/omleiding":
             self._antwoord(307, b"", Location="/elders")
@@ -173,7 +182,21 @@ def test_delete_met_lichaam_wordt_niet_verstuurd(server):
         QgisTransport().request("DELETE", server + "/ding", {}, b"x")
 
 
+def test_patch_stuurt_precies_het_lichaam_en_de_headers(server):
+    """Qt heeft geen eigen PATCH (sendCustomRequest): het lichaam moet toch byte voor byte aankomen (#4427)."""
+    lichaam = '{"area":{"kind":"areas","areas":[{"type":"buurt","ref":"BU1","label":"Één"}]}}'.encode()
+    kop = {"Authorization": "Bearer t", "Content-Type": "application/json"}
+    antwoord = QgisTransport().request("PATCH", server + "/ding", kop, lichaam)
+    assert antwoord.status == 200
+    assert antwoord.body == b"PATCH:" + lichaam + b"|application/json|Bearer t"
+
+
+def test_patch_volgt_geen_omleiding(server):
+    antwoord = QgisTransport().request("PATCH", server + "/omleiding", {"Authorization": "Bearer t"}, b"{}")
+    assert antwoord.status == 307
+
+
 def test_andere_methoden_blijven_geweigerd(server):
-    for methode in ("PATCH", "HEAD"):
+    for methode in ("HEAD", "OPTIONS"):
         with pytest.raises(ValueError):
             QgisTransport().request(methode, server + "/ding", {}, None)

@@ -50,14 +50,24 @@ class ApiClient:
         400 is een ApiError; bij een omleiding komt het lichaam niet mee en beslist de aanroeper."""
         return self._schrijf("POST", url, body)
 
+    def post_bytes_naar_dienst(self, url: str, lichaam: bytes) -> tuple[Response, Any]:
+        """Als `post_naar_dienst`, met een lichaam dat de aanroeper al als JSON vastlegde: precies deze bytes gaan weg
+        (de proefstand van een gebiedswijziging en het opslaan daarna sturen hetzelfde lichaam)."""
+        return self._schrijf_bytes("POST", url, lichaam)
+
+    def patch_bytes_naar_dienst(self, url: str, lichaam: bytes) -> tuple[Response, Any]:
+        """Een PATCH met precies deze JSON-bytes, met token en alleen naar de dienst, zoals `put_json`."""
+        return self._schrijf_bytes("PATCH", url, lichaam)
+
     def _schrijf(self, method: str, url: str, body: dict | None) -> tuple[Response, Any]:
+        return self._schrijf_bytes(method, url, None if body is None else json_lichaam(body))
+
+    def _schrijf_bytes(self, method: str, url: str, lichaam: bytes | None) -> tuple[Response, Any]:
         if not _op_de_dienst(url):
             raise ValueError(f"{method} alleen naar de dienst van motomo")
         headers = {"Accept": "application/json"}
-        lichaam = None
-        if body is not None:
+        if lichaam is not None:
             headers["Content-Type"] = "application/json"
-            lichaam = json_lichaam(body)
         antwoord = self._send(method, url, headers, lichaam, True)
         if not 200 <= antwoord.status < 300:
             return antwoord, None  # een omleiding: het lichaam is niet van de dienst; de aanroeper beslist

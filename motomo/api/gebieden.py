@@ -46,6 +46,9 @@ class Treffer:
     ref: str
     label: str
     context: str | None
+    # De jaargang van een vlak dat het project al heeft (core/gebied_aanpassen.py); een treffer van de zoekroute heeft
+    # er nooit een.
+    vintage: str | None = None
 
     @property
     def sleutel(self) -> tuple[str, str]:
@@ -54,10 +57,13 @@ class Treffer:
 
     def als_ref(self) -> dict:
         """Het gebied in `{"kind": "areas", "areas": [...]}` (`areaRefSchema`, base.ts:40-46): zonder `context` als
-        die er niet is (null neemt het schema niet aan); `vintage` vult de dienst zelf in."""
+        die er niet is (null neemt het schema niet aan). `vintage` vult de dienst zelf in; alleen een vlak dat het
+        project al had, gaat terug met zijn jaargang, zoals de dienst het gaf."""
         ref = {"type": self.type, "ref": self.ref, "label": self.label}
         if self.context is not None:
             ref["context"] = self.context
+        if self.vintage is not None:
+            ref["vintage"] = self.vintage
         return ref
 
 
