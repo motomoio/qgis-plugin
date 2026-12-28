@@ -2,6 +2,13 @@
 
 Het formaat volgt [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/); versies volgen [SemVer](https://semver.org/lang/nl/).
 
+## 0.1.11
+
+- De bevestiging vóór loskoppelen en vóór een gebied opslaan waarbij data verdwijnt, verschijnt nu met de focus op
+  "Annuleren". Op macOS stond de focus op de knop die de actie uitvoert: spatie bevestigde dan, en bij loskoppelen
+  (sinds 0.1.7) bevestigden ook Return en Enter. Enter kiest nu in beide bevestigingen altijd "Annuleren"; wie met
+  het toetsenbord wil bevestigen, gaat zelf naar de knop en drukt op spatie.
+
 ## 0.1.10
 
 - "Gebied aanpassen…" in Mijn projecten, bij een project dat je mag wijzigen: de plugin haalt eerst het huidige gebied

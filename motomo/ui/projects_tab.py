@@ -59,6 +59,7 @@ from ..core.fill_state import fill_label, klare_tabellen
 from ..core.geometry import geojson_to_wkt
 from ..tasks.ahn import MAP_ONTBREEKT, AhnTask, UitsnedeFout, laagnaam
 from .ahn_dialog import KAARTBEELD_ONBEKEND, AhnDialog, AhnKeuze, ahn_foutmelding, standaard_map
+from .bevestigvraag import Bevestigvraag
 from .gebied_aanpassen_venster import GebiedVenster, Vastgelegd
 from .gebied_aanpassen_venster import open_venster as open_gebied_venster
 from .gebied_zoeker import Zoeken
@@ -144,20 +145,15 @@ def foutmelding(fout: BaseException) -> str:
 
 
 def los_venster(parent: QWidget | None, tekst: loskoppelen.Bevestiging) -> tuple[QMessageBox, object]:
-    """Het bevestigingsvenster met wat de voorvertoning gaf; Annuleren is de standaard (ook Escape en sluiten). De
-    namen komen van de dienst: de vraag als platte tekst, de uitleg ontsnapt (die zet Qt anders zelf als HTML)."""
-    box = QMessageBox(parent)
+    """Het bevestigingsvenster met wat de voorvertoning gaf; Annuleren is de standaard (ook Escape en sluiten) en
+    heeft de focus als de vraag verschijnt (`Bevestigvraag`). De namen komen van de dienst: de vraag als platte
+    tekst, de uitleg ontsnapt (die zet Qt anders zelf als HTML)."""
+    box = Bevestigvraag(parent)
     box.setIcon(QMessageBox.Icon.Warning if tekst.verlaat else QMessageBox.Icon.Question)
-    box.setWindowTitle("motomo")
-    box.setTextFormat(Qt.TextFormat.PlainText)
     box.setText(tekst.vraag)
     # Altijd met <p>, zodat Qt het als HTML leest en de ontsnapte tekens niet letterlijk toont.
     box.setInformativeText("<p>" + html.escape(tekst.uitleg, quote=False).replace("\n", "<br>") + "</p>")
-    los = box.addButton(BEVESTIG_LOS, QMessageBox.ButtonRole.DestructiveRole)
-    annuleren = box.addButton(ANNULEER_LOS, QMessageBox.ButtonRole.RejectRole)
-    box.setDefaultButton(annuleren)
-    box.setEscapeButton(annuleren)
-    return box, los
+    return box, box.zet_knoppen(BEVESTIG_LOS, ANNULEER_LOS)
 
 
 def zet_op_foutmelding(fout: BaseException) -> str:

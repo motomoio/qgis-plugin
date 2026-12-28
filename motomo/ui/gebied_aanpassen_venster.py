@@ -30,6 +30,7 @@ from qgis.PyQt.QtWidgets import QDialog, QHBoxLayout, QLabel, QMessageBox, QPush
 from ..api.catalog import Proefstand
 from ..core import gebied_aanpassen as ga
 from ..core.nieuw_project import Gebied, GebiedFout
+from .bevestigvraag import Bevestigvraag
 from .gebied_zoeker import ZoekBron, Zoeken
 from .nieuw_project_venster import GebiedKeuze, gebiedsbronnen
 from .taken import afgeschermd
@@ -95,24 +96,12 @@ class _Knop(QPushButton):
 
 def bevestig_venster(parent: QWidget | None, tekst: str) -> tuple[QMessageBox, QPushButton]:
     """De bevestiging als er data verdwijnt. Platte tekst (namen van de dienst); Annuleren is de standaard, ook voor
-    Escape en sluiten; "Toch opslaan" is geen autoDefault, zodat Enter met de focus erop Annuleren kiest."""
-    box = QMessageBox(parent)
+    Escape en sluiten, en heeft de focus als de vraag verschijnt (`Bevestigvraag`). "Toch opslaan" is geen
+    autoDefault, zodat Enter met de focus erop Annuleren kiest."""
+    box = Bevestigvraag(parent)
     box.setIcon(QMessageBox.Icon.Warning)
-    box.setWindowTitle("motomo")
-    box.setTextFormat(Qt.TextFormat.PlainText)
     box.setText(tekst)
-    # Geen native venster (NSAlert op macOS met Qt 6): daar is niet zeker dat Return op Annuleren uitkomt. De optie
-    # bestaat vanaf Qt 6.6; Qt 5 gebruikt voor QMessageBox geen native venster.
-    optie = getattr(getattr(QMessageBox, "Option", None), "DontUseNativeDialog", None)
-    if optie is not None:
-        box.setOption(optie, True)
-    toch = box.addButton(TOCH_OPSLAAN, QMessageBox.ButtonRole.DestructiveRole)
-    annuleren = box.addButton(ANNULEREN, QMessageBox.ButtonRole.RejectRole)
-    toch.setAutoDefault(False)
-    toch.setDefault(False)
-    box.setDefaultButton(annuleren)
-    box.setEscapeButton(annuleren)
-    return box, toch
+    return box, box.zet_knoppen(TOCH_OPSLAAN, ANNULEREN)
 
 
 class GebiedVenster(QDialog):
