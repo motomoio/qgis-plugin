@@ -6,9 +6,10 @@ schrijfactie lopen via het tabblad (projects_tab.py); dit venster legt bij Aanma
 Het gebied komt uit een **gebiedsbron** (`Gebiedsbron`): `titel` (de tekst bij het keuzerondje), `widget()` (wat erbij
 hoort om te kiezen, of None), `samenvatting()` (wat er nu weg zou gaan, goedkoop: zonder samenvoegen), `bruikbaar()`
 (of Aanmaken kan), `voorkeur()` (of de bron bij het openen gekozen moet staan), `volg(terug)` (roept `terug()` als de
-samenvatting verandert) en `gebied()` (het `Gebied` bij de klik, op de hoofdthread; gooit `GebiedFout`). Nu zijn er
-twee: het kaartbeeld en de geselecteerde vlakken van een laag. Een gebied kiezen uit een lijst op naam (#4429) is een
-derde bron in `gebiedsbronnen()`, zonder dat dit venster verandert.
+samenvatting verandert) en `gebied()` (het `Gebied` bij de klik, op de hoofdthread; gooit `GebiedFout`). Er zijn er
+drie: het kaartbeeld, de geselecteerde vlakken van een laag, en gebieden uit de lijst van motomo op naam (#4429,
+ui/gebied_zoeker.py). Die laatste heeft netwerk nodig en komt er alleen bij met een `Zoeken` (het TaakBeheer en de
+zoekfunctie van het tabblad); hij zoekt vooraf in zijn widget, zodat `gebied()` bij de klik synchroon blijft.
 
 Onder de bronnen staat altijd een regel "Gebied: …" die zegt wat Aanmaken nu zou versturen, en die meeloopt met de
 selectie, het kaartbeeld en de keuze van de bron.
@@ -39,6 +40,7 @@ from qgis.PyQt.QtWidgets import (
 from ..core import nieuw_project as np
 from ..core.nieuw_project import Gebied, GebiedFout, Invoer
 from ..core.vorm_uit_qgis import KAARTBEELD, uit_kaartbeeld, uit_selectie
+from .gebied_zoeker import ZoekBron, Zoeken
 
 TITEL = "Nieuw project"
 AANMAKEN = "Aanmaken"
@@ -46,8 +48,8 @@ BEZIG = "Bezig met aanmaken…"
 ANNULEREN = "Annuleren"
 ABONNEMENT = "Naar je abonnement"
 UITLEG = (
-    "Het project begint zonder entiteiten; die voeg je daarna toe vanuit het Register. Het gebied gaat als vorm naar "
-    "motomo, omgerekend naar WGS84."
+    "Het project begint zonder entiteiten; die voeg je daarna toe vanuit het Register. Een vorm uit QGIS gaat "
+    "omgerekend naar WGS84 naar motomo; gebieden uit de lijst gaan als de gebieden van motomo zelf."
 )
 GEBIED = "Gebied: {}"
 KIES_LAAG = "kies een laag met vlakken"
@@ -252,9 +254,15 @@ def _actieve_laag(kaart: Callable[[], object | None]):
         return None
 
 
-def gebiedsbronnen(kaart: Callable[[], object | None], parent: QWidget | None = None) -> list[Gebiedsbron]:
-    """De bronnen in de volgorde van het venster. Gekozen staat de eerste met `voorkeur()`, anders de eerste."""
-    return [KaartbeeldBron(kaart, parent), SelectieBron(parent, _actieve_laag(kaart))]
+def gebiedsbronnen(
+    kaart: Callable[[], object | None], parent: QWidget | None = None, zoeken: Zoeken | None = None
+) -> list[Gebiedsbron]:
+    """De bronnen in de volgorde van het venster. Gekozen staat de eerste met `voorkeur()`, anders de eerste. Zonder
+    `zoeken` geen lijst: die heeft het netwerk van het tabblad nodig."""
+    bronnen: list[Gebiedsbron] = [KaartbeeldBron(kaart, parent), SelectieBron(parent, _actieve_laag(kaart))]
+    if zoeken is not None:
+        bronnen.append(ZoekBron(zoeken, parent))
+    return bronnen
 
 
 class NieuwProjectVenster(QDialog):
@@ -269,6 +277,7 @@ class NieuwProjectVenster(QDialog):
         abonnement_url: str,
         kaart: Callable[[], object | None],
         parent: QWidget | None = None,
+        zoeken: Zoeken | None = None,
     ):
         super().__init__(parent)
         self.setWindowTitle(TITEL)
@@ -280,7 +289,7 @@ class NieuwProjectVenster(QDialog):
         self.omschrijving = QPlainTextEdit(self)
         self.omschrijving.setPlaceholderText(f"Optioneel, hooguit {np.OMSCHRIJVING_MAX} tekens")
         self.omschrijving.setFixedHeight(64)
-        self.bronnen = gebiedsbronnen(kaart, self)
+        self.bronnen = gebiedsbronnen(kaart, self, zoeken)
         self._rondjes = QButtonGroup(self)
         self.samenvatting = QLabel(self)
         self.samenvatting.setTextFormat(Qt.TextFormat.PlainText)  # een laagnaam: nooit als HTML
@@ -429,11 +438,12 @@ def open_venster(
     kaart: Callable[[], object | None],
     parent: QWidget | None,
     gesloten: Callable[[NieuwProjectVenster], None],
+    zoeken: Zoeken | None = None,
 ) -> NieuwProjectVenster:
     """Maakt en toont het venster zonder eigen lus; `gesloten(venster)` loopt als het dichtgaat. Niet modaal: met het
     venster open kan de gebruiker nog in- en uitzoomen en vlakken selecteren; de regel "Gebied: …" loopt mee, en wat
     geldt wordt bij Aanmaken gelezen."""
-    venster = NieuwProjectVenster(maak, open_url, abonnement_url, kaart, parent)
+    venster = NieuwProjectVenster(maak, open_url, abonnement_url, kaart, parent, zoeken)
     venster.setModal(False)
     venster.finished.connect(lambda _code=0: gesloten(venster))
     venster.show()
