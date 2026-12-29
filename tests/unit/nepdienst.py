@@ -194,6 +194,9 @@ class NepDienst:
         self.gebied_veranderd = False
         self.proef_antwoord: Response | Exception | None = None
         self.patch_antwoord: Response | Exception | None = None
+        # De toetsen onder het slot (motomoio/core#4698). Leeg: een dienst van vóór backend v0.259.4, die de velden
+        # weigert als onbekend (400).
+        self.toets_velden: tuple[str, ...] = ("expectedUpdatedAt", "confirmedLoss")
         self.bij_patch = None
         self.bij_proef = None
         self._versie = itertools.count(1)
@@ -402,7 +405,7 @@ class NepDienst:
         fout = self._bearer(headers, "catalog:write")
         if fout is not None:
             return fout
-        onbekend = sorted(set(data) - {"name", "description", "area"})
+        onbekend = sorted(set(data) - {"name", "description", "area", *self.toets_velden})
         if onbekend:
             berichten = [f"property {veld} should not exist" for veld in onbekend]
             return _json(400, {"statusCode": 400, "message": berichten, "error": "Bad Request"})
@@ -622,7 +625,7 @@ class NepDienst:
             data = None
         if not isinstance(data, dict):
             return None, None, _json(400, {"statusCode": 400, "message": "Bad Request", "error": "Bad Request"})
-        onbekend = sorted(set(data) - {"name", "description", "area"})
+        onbekend = sorted(set(data) - {"name", "description", "area", *self.toets_velden})
         if onbekend:
             berichten = [f"property {veld} should not exist" for veld in onbekend]
             return None, None, _json(400, {"statusCode": 400, "message": berichten, "error": "Bad Request"})
@@ -782,6 +785,9 @@ class NepDienst:
         if gebied is not None and self.vol:
             weigering = self._vol_weigering()
             return self._weigering(402, "Payment Required", weigering["code"], weigering["message"])
+        toets = self._toets(project, gebied, json.loads(body))
+        if toets is not None:
+            return toets
         if gebied is not None and self.gebied_veranderd:
             tekst = "Het gebied van dit project is intussen door iemand anders gewijzigd. Probeer het opnieuw."
             return _json(409, {"code": "AREA_CHANGED", "message": tekst})
@@ -796,6 +802,34 @@ class NepDienst:
         if project.get("entities"):
             antwoord["updatedEntities"] = len(project["entities"])
         return _json(200, antwoord)
+
+    def _toets(self, project: dict, gebied: dict | None, data: dict) -> Response | None:
+        """`expectedUpdatedAt` en `confirmedLoss` zoals de dienst ze toetst (`project-patch.dto.ts:34-48`,
+        `assertStandHolds` en `assertLossConfirmed` in `catalog-projects.service.ts`): `null`, een tijdstip zonder zone
+        of een lijst die geen lijst van namen is, is 400; een andere `updatedAt` 409 `PROJECT_CHANGED`; een entiteit
+        die verliest en niet in de lijst staat 409 `AREA_LOSES_DATA` met alles wat verliest. Het proefantwoord doet
+        niets met de velden."""
+        ongeldig = _json(400, {"statusCode": 400, "message": ["ongeldig veld"], "error": "Bad Request"})
+        if "expectedUpdatedAt" in data:
+            verwacht = data["expectedUpdatedAt"]
+            if not isinstance(verwacht, str) or not re.fullmatch(r"\d{4}-\d\d-\d\dT[\d:.]+(Z|[+-]\d\d:\d\d)", verwacht):
+                return ongeldig
+            if verwacht != self._antwoord(project)["updatedAt"]:
+                tekst = "Dit project is intussen gewijzigd. Er is niets opgeslagen. Laad het project opnieuw en probeer het dan nog eens."  # noqa: E501
+                return _json(409, {"code": "PROJECT_CHANGED", "message": tekst})
+        if "confirmedLoss" in data:
+            bevestigd = data["confirmedLoss"]
+            if not isinstance(bevestigd, list) or not all(isinstance(naam, str) for naam in bevestigd):
+                return ongeldig
+            if gebied is not None:
+                verliest = [e["entity"] for e in self._effect(project, gebied)["entities"] if e["loses"]]
+                if set(verliest) - set(bevestigd):
+                    tekst = (
+                        f"Door dit gebied kan data verdwijnen van: {', '.join(verliest)}. Er is niets opgeslagen. "
+                        "Bevestig het verlies om het gebied op te slaan."
+                    )
+                    return _json(409, {"code": "AREA_LOSES_DATA", "entities": verliest, "message": tekst})
+        return None
 
     # -- browser ----------------------------------------------------------------------------------------------
 

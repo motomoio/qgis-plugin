@@ -20,6 +20,7 @@ from motomo.auth.schrijfrecht import ACTIE_AFGEBROKEN, NietUitgevoerd
 from motomo.core import gebied_aanpassen as ga
 from motomo.core import gebied_zoeken as gz
 from motomo.core.nieuw_project import Gebied, GebiedFout
+from motomo.core.toevoegen import NIETS_GEWIJZIGD
 
 PID = "6f1c1d6a-0000-4000-8000-000000000001"
 UTRECHT = {"type": "gemeente", "ref": "GM0344", "label": "Utrecht", "context": "Utrecht"}
@@ -281,8 +282,24 @@ def test_opslaan_haalt_eerst_het_project_dan_dezelfde_proefstand_met_dezelfde_by
     assert [(c.method, c.body) for c in transport.calls] == [
         ("GET", None),
         ("POST", b'{"area":{"kind":"none"}}'),
-        ("PATCH", b'{"area":{"kind":"none"}}'),
+        ("PATCH", b'{"area":{"kind":"none"},"expectedUpdatedAt":"' + BASIS.updated_at.encode() + b'","confirmedLoss":'
+         + json.dumps(list(getoond.verdwijnt), separators=(",", ":")).encode() + b"}"),
     ]
+    assert getoond.verdwijnt  # de proefstand van deze test noemt verlies: dat gaat als bevestigd mee
+
+
+def test_het_opslaglichaam_houdt_het_gebied_byte_voor_byte_en_zet_de_twee_toetsen_erachter():
+    data = b'{"area":{"kind":"shape","geometry":{"type":"Polygon","coordinates":[[[5,52],[5.10,52],[5,52.0]]]}}}'
+    uit = ga.opslaan_lichaam(data, "2026-12-01T09:00:00.000Z", ("bag.pand", "perceel"))
+    assert uit == data[:-1] + b',"expectedUpdatedAt":"2026-12-01T09:00:00.000Z","confirmedLoss":["bag.pand","perceel"]}'
+    assert json.loads(uit)["area"] == json.loads(data)["area"]
+    # Zonder verlies een lege lijst, geen null en niet weggelaten: "er hoort niets te verdwijnen".
+    assert ga.opslaan_lichaam(b'{"area":{"kind":"none"}}', "2026-12-01T09:00:00.000Z", ()) == (
+        b'{"area":{"kind":"none"},"expectedUpdatedAt":"2026-12-01T09:00:00.000Z","confirmedLoss":[]}'
+    )
+    for geen_proeflichaam in (b"{}", b'{"name":"x"}', b'{"area":{"kind":"none"}} '):
+        with pytest.raises(ValueError):
+            ga.opslaan_lichaam(geen_proeflichaam, "2026-12-01T09:00:00.000Z", ())
 
 
 @pytest.mark.parametrize(
@@ -394,10 +411,11 @@ def test_de_controle_tegen_de_nepdienst_ziet_dat_een_collega_intussen_iets_veran
     with pytest.raises(ga.StandVeranderd):
         ga.opslaan(api, PID, lichaam, getoond, vast)
     assert dienst.patch_lichamen == []
-    # Zonder verandering gaat precies het voorvertoonde lichaam weg.
+    # Zonder verandering gaat het voorvertoonde gebied weg, met de stand en het bevestigde verlies erbij.
     getoond = catalog.area_preview(api, PID, lichaam)
+    assert getoond.verdwijnt == ("perceel",)
     ga.opslaan(api, PID, lichaam, getoond, vast)
-    assert dienst.patch_lichamen == [lichaam]
+    assert dienst.patch_lichamen == [ga.opslaan_lichaam(lichaam, vast.updated_at, ("perceel",))]
 
 
 def nep_api(dienst):
@@ -411,6 +429,91 @@ def nep_api(dienst):
             return False
 
     return ApiClient(dienst, Tokens())
+
+
+def twee_projecten(dienst):
+    """Project A (te wijzigen) en project B van een collega, beide met `perceel` in Utrecht: B houdt Utrecht vast."""
+    ander = "6f1c1d6a-0000-4000-8000-000000000002"
+    dienst.gebieden = [UTRECHT, ZEIST]
+    gebied = {"kind": "areas", "areas": [UTRECHT]}
+    dienst.projecten = [
+        {"id": PID, "name": "A", "area": gebied, "entities": ["perceel"], "level": "wijzigen"},
+        {"id": ander, "name": "B", "area": gebied, "entities": ["perceel"], "level": "zien"},
+    ]
+    return ga.lichaam(Gebied({"kind": "areas", "areas": [ZEIST]}, "lijst"))
+
+
+def test_wijzigt_een_collega_het_project_na_de_controle_dan_weigert_de_dienst_en_is_er_niets_opgeslagen():
+    """motomoio/core#4698: de controle van de plugin is geslaagd, en vlak voor het schrijven wijzigt een collega het
+    project. Zonder `expectedUpdatedAt` schreef de plugin daar stil overheen."""
+    dienst = NepDienst()
+    lichaam = twee_projecten(dienst)
+    api = nep_api(dienst)
+    vast = ga.haal_basis(api, PID)
+    getoond = catalog.area_preview(api, PID, lichaam)
+    dienst.bij_patch = lambda: dienst.wijzig_gebied(PID, {"kind": "areas", "areas": [UTRECHT, ZEIST]})
+    with pytest.raises(ApiError) as fout:
+        ga.opslaan(api, PID, lichaam, getoond, vast)
+    assert (fout.value.status, fout.value.code) == (409, "PROJECT_CHANGED")
+    assert dienst.patch_lichamen == []
+    assert dienst.projecten[0]["area"] == {"kind": "areas", "areas": [UTRECHT, ZEIST]}  # wat de collega opsloeg
+    w = ga.weigering(fout.value)
+    assert w.tekst == ga.ANDER_GEWIJZIGD and w.herbouw and w.vervallen and not w.onzeker
+    assert ga.bereikte_de_dienst(fout.value)
+
+
+def test_verliest_er_na_de_controle_meer_dan_bevestigd_dan_weigert_de_dienst_en_is_er_niets_opgeslagen():
+    """motomoio/core#4698: de gebruiker zag "er verdwijnt niets" (project B houdt Utrecht voor perceel). Vlak voor het
+    schrijven koppelt een collega perceel los uit B. Zonder `confirmedLoss` verdween de data zonder bevestiging."""
+    dienst = NepDienst()
+    lichaam = twee_projecten(dienst)
+    api = nep_api(dienst)
+    vast = ga.haal_basis(api, PID)
+    getoond = catalog.area_preview(api, PID, lichaam)
+    assert getoond.verdwijnt == ()
+    dienst.bij_patch = lambda: dienst.projecten[1].update(entities=[])
+    with pytest.raises(ApiError) as fout:
+        ga.opslaan(api, PID, lichaam, getoond, vast)
+    assert (fout.value.status, fout.value.code) == (409, "AREA_LOSES_DATA")
+    assert dienst.patch_lichamen == [] and dienst.projecten[0]["area"] == {"kind": "areas", "areas": [UTRECHT]}
+    w = ga.weigering(fout.value)
+    assert w.tekst == ga.VERANDERD and w.vervallen and not w.herbouw and not w.onzeker
+    # Opnieuw bekijken toont het verlies; na die bevestiging gaat het met de nieuwe lijst wel door.
+    getoond = catalog.area_preview(api, PID, lichaam)
+    assert getoond.verdwijnt == ("perceel",)
+    ga.opslaan(api, PID, lichaam, getoond, ga.haal_basis(api, PID))
+    assert dienst.patch_lichamen == [ga.opslaan_lichaam(lichaam, vast.updated_at, ("perceel",))]
+
+
+def test_een_dienst_die_de_toetsen_nog_niet_kent_weigert_het_opslaan_met_een_gewone_zin():
+    dienst = NepDienst()
+    dienst.toets_velden = ()  # vóór backend v0.259.4
+    lichaam = twee_projecten(dienst)
+    api = nep_api(dienst)
+    with pytest.raises(ApiError) as fout:
+        ga.opslaan(api, PID, lichaam, catalog.area_preview(api, PID, lichaam), ga.haal_basis(api, PID))
+    assert fout.value.status == 400 and dienst.patch_lichamen == []
+    w = ga.weigering(fout.value)
+    assert w.tekst == f"{ga.EIGEN_ZIN[400]} {NIETS_GEWIJZIGD}" and not w.onzeker
+
+
+@pytest.mark.parametrize(
+    "velden",
+    [
+        {"expectedUpdatedAt": None},
+        {"expectedUpdatedAt": "2026-12-01T09:00:00.000"},  # zonder zone
+        {"confirmedLoss": None},
+        {"confirmedLoss": "perceel"},
+    ],
+)
+def test_de_nepdienst_weigert_een_lege_of_ongeldige_toets_met_400(velden):
+    dienst = NepDienst()
+    twee_projecten(dienst)
+    api = nep_api(dienst)
+    data = json.dumps({"area": {"kind": "areas", "areas": [ZEIST]}, **velden}).encode()
+    with pytest.raises(ApiError) as fout:
+        catalog.patch_area(api, PID, data)
+    assert fout.value.status == 400 and dienst.patch_lichamen == []
 
 
 def test_wijzigt_een_collega_het_gebied_na_het_openen_dan_draait_de_plugin_dat_niet_terug():

@@ -36,6 +36,7 @@ B = "6f1c1d6a-0000-4000-8000-00000000000b"
 SCHRIJFSCOPES = LEESSCOPES + " catalog:write"
 UTRECHT = {"type": "gemeente", "ref": "GM0344", "label": "Utrecht", "context": "Utrecht"}
 ZEIST = {"type": "gemeente", "ref": "GM0355", "label": "Zeist", "context": "Utrecht"}
+VERSIE = "2026-12-01T09:00:00.000Z"  # de `updatedAt` die de nagebootste dienst geeft tot er iets wordt opgeslagen
 AMSTERDAM = {"type": "gemeente", "ref": "GM0363", "label": "Amsterdam", "context": "Noord-Holland"}
 KAART, SELECTIE, LIJST = 0, 1, 2
 
@@ -603,9 +604,10 @@ def test_bevestigen_slaat_precies_het_voorvertoonde_lichaam_op_en_ververst():
     knop(box, venster_mod.TOCH_OPSLAAN).click()
     klaar_met_opslaan(o)
     pomp(lambda: o.laden() > voor and not o.tab.bezig)
-    # De controle vlak voor het opslaan en het opslaan zelf: allebei precies de bytes van de proefstand.
+    # De controle vlak voor het opslaan krijgt precies de bytes van de proefstand; het opslaan die bytes voor het
+    # gebied, met de stand die de gebruiker zag en het verlies dat hij bevestigde (motomoio/core#4698).
     assert o.dienst.proef_lichamen[-1] == voorvertoond
-    assert o.dienst.patch_lichamen == [voorvertoond]
+    assert o.dienst.patch_lichamen == [ga.opslaan_lichaam(voorvertoond, VERSIE, ("pand",))]
     assert json.loads(voorvertoond) == {"area": {"kind": "areas", "areas": [UTRECHT]}}
     assert o.successen == [
         "Het gebied van Alpha is nu Utrecht (gemeente, Utrecht). Hoe ver de levering is, zie je in Mijn projecten."
@@ -642,6 +644,65 @@ def test_verandert_de_stand_tussen_proefstand_en_opslaan_dan_slaat_de_plugin_nie
     assert o.dienst.patch_lichamen == []
     assert v.isVisible() and v.stand == "kiezen" and not v.opslaan.isEnabled()
     assert v.melding.text() == ga.VERANDERD and o.successen == []
+
+
+def test_zonder_verlies_gaat_een_lege_lijst_mee_als_bevestiging():
+    o = Opzet()
+    v = o.open()
+    voeg_toe(v)
+    bekeken(o, v)
+    v.opslaan.click()
+    klaar_met_opslaan(o)
+    [verstuurd] = o.dienst.patch_lichamen
+    assert json.loads(verstuurd)["confirmedLoss"] == [] and json.loads(verstuurd)["expectedUpdatedAt"] == VERSIE
+
+
+def test_wijzigt_een_collega_het_project_vlak_voor_het_schrijven_dan_bouwt_het_venster_opnieuw_op():
+    """motomoio/core#4698: de controle van de plugin slaagde; de wijziging van de collega valt erna. De dienst weigert
+    met 409 `PROJECT_CHANGED` en de plugin schrijft er niet overheen."""
+    o = Opzet()
+    v = o.open()
+    verwijder(v, 1)
+    bekeken(o, v)
+    nu = {"kind": "areas", "areas": [UTRECHT, ZEIST]}
+    o.dienst.bij_patch = lambda: o.dienst.wijzig_gebied(A, nu)
+    v.opslaan.click()
+    knop(doos(v), venster_mod.TOCH_OPSLAAN).click()
+    klaar_met_opslaan(o)
+    pomp(lambda: o.tab.gebied_venster is not None and o.tab.gebied_venster is not v)
+    nieuw = o.tab.gebied_venster
+    assert nieuw.melding.text() == ga.ANDER_GEWIJZIGD and not nieuw.opslaan.isEnabled()
+    assert "Zeist" in nieuw.nu.text()  # het gebied van de collega, niet dat van de gebruiker
+    assert o.successen == [] and o.dienst.patch_lichamen == [] and o.dienst.projecten[0]["area"] == nu
+
+
+def test_verliest_er_vlak_voor_het_schrijven_meer_dan_bevestigd_dan_eerst_opnieuw_bekijken_en_bevestigen():
+    """motomoio/core#4698: de gebruiker zag dat er niets verdwijnt (project B houdt het gebied voor pand). Na de
+    controle haalt een collega pand uit B: de dienst weigert met 409 `AREA_LOSES_DATA`. De plugin herhaalt niet met de
+    lijst van de dienst; de gebruiker bekijkt de gevolgen opnieuw en bevestigt het verlies zelf."""
+    o = Opzet([project(), project(B, "Beta", level="zien")])
+    o.dienst.projecten[1]["entities"] = ["pand"]
+    v = o.open()
+    verwijder(v, 1)
+    bekeken(o, v)
+    assert "Let op" not in v.waarschuwing.text()
+    o.dienst.bij_patch = lambda: o.dienst.projecten[1].update(entities=[])
+    v.opslaan.click()
+    knop(doos(v), venster_mod.TOCH_OPSLAAN).click()
+    klaar_met_opslaan(o)
+    assert o.dienst.patch_lichamen == [] and o.successen == []
+    assert v.isVisible() and v.stand == "kiezen" and not v.opslaan.isEnabled()
+    assert v.melding.text() == ga.VERANDERD
+    bekeken(o, v)
+    assert "Let op" in v.waarschuwing.text() and "Pand (pand)" in v.waarschuwing.text()
+    v.opslaan.click()
+    box = doos(v)
+    assert "• Pand (pand)" in box.text()
+    knop(box, venster_mod.TOCH_OPSLAAN).click()
+    klaar_met_opslaan(o)
+    pomp(lambda: bool(o.successen))
+    [verstuurd] = o.dienst.patch_lichamen
+    assert json.loads(verstuurd)["confirmedLoss"] == ["pand"]
 
 
 def test_area_changed_bouwt_het_venster_opnieuw_op():
@@ -753,7 +814,8 @@ def test_na_toestemming_eerst_de_verse_controle_en_de_proefstand_dan_pas_het_ops
     pomp(lambda: o.tab.gebied_stand == "rust" and o.successen, seconden=20)
     na = o.volgorde()[voor:]
     assert na[-3:] == ["GET", "POST", "PATCH"] and na.count("PATCH") == 1
-    assert o.dienst.proef_lichamen[-1] == voorvertoond and o.dienst.patch_lichamen == [voorvertoond]
+    assert o.dienst.proef_lichamen[-1] == voorvertoond
+    assert o.dienst.patch_lichamen == [ga.opslaan_lichaam(voorvertoond, VERSIE, ("pand",))]
 
 
 def test_een_wijziging_tijdens_de_toestemming_houdt_het_opslaan_tegen():
