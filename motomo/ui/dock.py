@@ -6,6 +6,7 @@ from ..auth.schrijfrecht import Schrijfrecht
 from .login_panel import LoginPanel
 from .projects_tab import ProjectsTab
 from .register_tab import RegisterTab
+from .stijlen_tab import StijlenTab
 
 
 class MotomoDock(QgsDockWidget):
@@ -20,6 +21,7 @@ class MotomoDock(QgsDockWidget):
         succes=None,
         kaartbrug=lambda: None,
         kaart=lambda: None,
+        geselecteerde_lagen=lambda: [],
     ):
         super().__init__("motomo", parent)
         self.setObjectName("MotomoDock")
@@ -52,11 +54,24 @@ class MotomoDock(QgsDockWidget):
             kaart=kaart,  # de kaart van QGIS: het kaartbeeld als gebied van een nieuw project
         )
         self.tabs.addTab(self.projecten, "Mijn projecten")
+        self.stijlen = StijlenTab(
+            client,
+            melding,
+            ingelogd=ingelogd,
+            inloggen=self.login.inloggen.click,
+            succes=succes,
+            geselecteerde_lagen=geselecteerde_lagen,
+            parent=self,
+        )
+        self.tabs.addTab(self.stijlen, "Stijlen")
         self.login.sessie_gewijzigd.connect(self.projecten.sessie_bijgewerkt)
         self.login.sessie_verlopen.connect(lambda _: self.projecten.sessie_bijgewerkt())
         self.login.sessie_gewijzigd.connect(self.register.sessie_bijgewerkt)
         self.login.sessie_verlopen.connect(lambda _: self.register.sessie_bijgewerkt())
+        self.login.sessie_gewijzigd.connect(self.stijlen.sessie_bijgewerkt)
+        self.login.sessie_verlopen.connect(lambda _: self.stijlen.sessie_bijgewerkt())
         self.projecten.sessie_bijgewerkt()
+        self.stijlen.sessie_bijgewerkt()
         inhoud = QWidget(self)
         kolom = QVBoxLayout(inhoud)
         kolom.setContentsMargins(0, 0, 0, 0)
@@ -70,15 +85,18 @@ class MotomoDock(QgsDockWidget):
         # Mijn projecten.
         self.register.ververs_als_nodig()
         self.projecten.ververs_als_nodig()
+        self.stijlen.ververs_als_nodig()
 
     def closeEvent(self, event) -> None:
         # Een gesloten dock heeft geen lopende aanvragen meer; het tabblad laadt opnieuw bij het volgende tonen.
         self.register.annuleer()
         self.projecten.annuleer()
+        self.stijlen.annuleer()
         super().closeEvent(event)
 
     def shutdown(self) -> None:
         """Bij het uitladen van de plugin: alle lopende taken afbreken en niets meer terugkoppelen."""
         self.register.sluit()
         self.projecten.sluit()
+        self.stijlen.sluit()
         self.login.shutdown()

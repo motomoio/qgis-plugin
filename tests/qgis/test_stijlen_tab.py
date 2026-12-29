@@ -1,0 +1,352 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Het tabblad Stijlen: de stijlen per laag uit de database van de organisatie."""
+
+from __future__ import annotations
+
+import threading
+
+import pytest
+from fakes import FakeTokens, json_response
+from qgis.core import QgsApplication
+from qgis.PyQt.QtCore import QCoreApplication, Qt
+from test_projects_tab import (
+    OPEN_TABS,
+    pomp,
+    tabs_sluiten,  # noqa: F401 - autouse: de tabs na elke test sluiten
+)
+from test_zet_op import (
+    LOGIN,
+    WACHTWOORD,
+    ZetOpRoutes,
+    schoon_project,  # noqa: F401 - autouse: het hoofdwachtwoord en een leeg project
+)
+
+from motomo.api.client import ApiClient
+from motomo.core import layers, stijlen, stijlopslag
+from motomo.ui import projects_tab, stijlen_tab
+from motomo.ui.stijlen_tab import StijlenTab
+
+
+def rij(id_, tabel, kolom, naam, standaard, eigenaar, bijgewerkt, van_mij):
+    return [id_, tabel, kolom, naam, standaard, eigenaar, bijgewerkt, van_mij]
+
+
+RIJEN = [
+    rij(1, "pand_actueel", "geometrie", "motomo: standaard", True, "vuller", "2026-12-01 10:00:00", False),
+    rij(2, "pand_actueel", "geometrie", "bouwjaar", True, "ik", "2026-12-02 10:00:00", True),
+    rij(3, "perceel", "begrenzing", "rood", False, "zij", "2026-12-03 10:00:00", False),
+]
+
+
+def gelezen(monkeypatch, *rijen, beschikbaar=True):
+    """Laat `stijlopslag.lees` deze rijen geven; de lijst die terugkomt onthoudt op welke threads dat gebeurde."""
+    threads = []
+
+    def lees(verbinding):
+        threads.append(threading.current_thread())
+        return stijlopslag.Gelezen(stijlen.uit_rijen(rijen), beschikbaar)
+
+    monkeypatch.setattr(stijlopslag, "lees", lees)
+    return threads
+
+
+class StijlOpzet:
+    def __init__(self, routes=None, ingelogd=True):
+        self.routes = routes or ZetOpRoutes()
+        self.ingelogd = ingelogd
+        self.meldingen = []
+        self.succes = []
+        self.geselecteerd = []
+        self.inlogklikken = 0
+        self.tab = StijlenTab(
+            ApiClient(self.routes, FakeTokens("t")),
+            melding=self.meldingen.append,
+            ingelogd=lambda: self.ingelogd,
+            inloggen=self._inloggen,
+            succes=self.succes.append,
+            geselecteerde_lagen=lambda: self.geselecteerd,
+        )
+        OPEN_TABS.append(self.tab)
+
+    def _inloggen(self):
+        self.inlogklikken += 1
+
+    def laad(self):
+        self.tab.sessie_bijgewerkt()
+        self.tab.vernieuwen()
+        pomp(lambda: not self.tab.bezig)
+
+    def stijlregels(self):
+        boom = self.tab.boom
+        lagen = [boom.topLevelItem(i) for i in range(boom.topLevelItemCount())]
+        return [laag.child(i) for laag in lagen for i in range(laag.childCount())]
+
+    def kies(self, stijl_id):
+        [regel] = [r for r in self.stijlregels() if r.data(0, stijlen_tab.STIJL_ID) == stijl_id]
+        self.tab.boom.setCurrentItem(regel)
+
+
+def regels(o):
+    """[(laagtitel, [(stijl, van, standaard), ...]), ...] zoals de boom ze toont."""
+    boom = o.tab.boom
+    lagen = [boom.topLevelItem(i) for i in range(boom.topLevelItemCount())]
+    return [
+        (laag.text(0), [tuple(laag.child(i).text(k) for k in range(3)) for i in range(laag.childCount())])
+        for laag in lagen
+    ]
+
+
+def test_de_lijst_toont_per_laag_de_stijlen_met_herkomst_en_standaard(monkeypatch):
+    threads = gelezen(monkeypatch, *RIJEN)
+    o = StijlOpzet()
+    o.laad()
+    assert regels(o) == [
+        ("pand_actueel", [("motomo: standaard", "motomo", ""), ("bouwjaar", "eigen", "●")]),
+        ("perceel", [("rood", "collega", "")]),
+    ]
+    assert o.meldingen == [] and o.tab.status.text() == ""
+    assert threads and all(t is not threading.main_thread() for t in threads)
+    assert all(t is not threading.main_thread() for t in o.routes.threads)
+    assert o.tab.vernieuw.isEnabled() and not o.tab.toepassen.isEnabled()
+
+
+def test_een_laag_staat_uitgeklapt_en_is_niet_te_kiezen_en_het_teken_heeft_uitleg(monkeypatch):
+    gelezen(monkeypatch, *RIJEN)
+    o = StijlOpzet()
+    o.laad()
+    laag = o.tab.boom.topLevelItem(0)
+    assert laag.isExpanded() and not laag.flags() & Qt.ItemFlag.ItemIsSelectable
+    assert laag.data(0, stijlen_tab.STIJL_ID) is None
+    assert [r.data(0, stijlen_tab.STIJL_ID) for r in o.stijlregels()] == [1, 2, 3]
+    assert [r.toolTip(2) for r in o.stijlregels()] == ["", stijlen_tab.STANDAARD_TIP, ""]
+
+
+def test_niet_ingelogd_vraagt_het_tabblad_om_in_te_loggen(monkeypatch):
+    gelezen(monkeypatch, *RIJEN)
+    o = StijlOpzet(ingelogd=False)
+    o.tab.sessie_bijgewerkt()
+    o.tab.show()
+    assert o.tab.uitleg.text() == stijlen_tab.UITLEG and o.tab.uitleg.isVisibleTo(o.tab)
+    assert not o.tab.boom.isVisibleTo(o.tab) and o.routes.calls == []
+    assert not o.tab.vernieuw.isVisibleTo(o.tab) and not o.tab.toepassen.isVisibleTo(o.tab)
+    assert o.tab.inloggen.isVisibleTo(o.tab)
+    o.tab.inloggen.click()
+    assert o.inlogklikken == 1
+
+
+def test_het_tabblad_laadt_pas_bij_het_tonen(monkeypatch):
+    gelezen(monkeypatch, *RIJEN)
+    o = StijlOpzet()
+    o.tab.sessie_bijgewerkt()
+    assert o.routes.calls == []
+    o.tab.show()
+    pomp(lambda: not o.tab.bezig and o.tab.boom.topLevelItemCount() == 2)
+    aantal = len(o.routes.calls)
+    o.tab.hide()
+    o.tab.show()
+    assert not o.tab.bezig and len(o.routes.calls) == aantal  # alleen het eerste tonen laadt
+
+
+def test_inloggen_terwijl_het_tabblad_open_staat_laadt_meteen(monkeypatch):
+    gelezen(monkeypatch, *RIJEN)
+    o = StijlOpzet(ingelogd=False)
+    o.tab.sessie_bijgewerkt()
+    o.tab.show()
+    o.ingelogd = True
+    o.tab.sessie_bijgewerkt()
+    pomp(lambda: not o.tab.bezig and o.tab.boom.topLevelItemCount() == 2)
+    assert o.tab.boom.isVisibleTo(o.tab) and not o.tab.uitleg.isVisibleTo(o.tab)
+
+
+def test_tijdens_het_laden_staat_vernieuwen_uit(monkeypatch):
+    gelezen(monkeypatch, *RIJEN)
+    o = StijlOpzet()
+    o.tab.sessie_bijgewerkt()
+    o.tab.vernieuwen()
+    assert o.tab.bezig and o.tab.status.text() == stijlen_tab.BEZIG and not o.tab.vernieuw.isEnabled()
+    pomp(lambda: not o.tab.bezig)
+    assert o.tab.status.text() == "" and o.tab.vernieuw.isEnabled()
+
+
+@pytest.mark.parametrize("beschikbaar", [False, True])
+def test_een_database_zonder_stijlen_is_geen_fout(monkeypatch, beschikbaar):
+    gelezen(monkeypatch, beschikbaar=beschikbaar)
+    o = StijlOpzet()
+    o.laad()
+    assert o.tab.status.text() == stijlen_tab.GEEN_STIJLEN and o.meldingen == []
+
+
+def test_een_onbereikbare_database_is_een_melding_en_vernieuwen_werkt_daarna(monkeypatch):
+    def kapot(verbinding):
+        raise stijlopslag.Onbereikbaar()
+
+    monkeypatch.setattr(stijlopslag, "lees", kapot)
+    o = StijlOpzet()
+    o.laad()
+    assert o.meldingen == [stijlen_tab.ONBEREIKBAAR] and o.tab.vernieuw.isEnabled()
+    assert o.tab.status.text() == stijlen_tab.ONBEREIKBAAR
+    gelezen(monkeypatch, *RIJEN)
+    o.laad()
+    assert len(regels(o)) == 2 and o.tab.status.text() == ""
+
+
+def test_een_organisatie_die_niet_levert_ziet_de_tekst_van_mijn_projecten(monkeypatch):
+    gelezen(monkeypatch, *RIJEN)
+    o = StijlOpzet(ZetOpRoutes(delivery=json_response(200, {"state": "not-delivering", "reason": "no-database"})))
+    o.laad()
+    assert o.tab.status.text() == projects_tab.LEVERING["no-database"] and o.meldingen == []
+
+
+def test_een_levering_die_stopt_haalt_de_oude_lijst_weg(monkeypatch):
+    gelezen(monkeypatch, *RIJEN)
+    o = StijlOpzet()
+    o.laad()
+    assert o.tab._verbinding and len(o.tab._lagen) == 2
+    o.routes.antwoorden["/delivery"] = json_response(200, {"state": "waiting"})
+    o.laad()
+    assert regels(o) == [] and o.tab._lagen == () and o.tab._verbinding is None
+    assert o.tab.status.text() == projects_tab.LEVERING_WACHT and o.meldingen == []
+
+
+def test_een_fout_van_de_dienst_geeft_de_melding_van_zet_op(monkeypatch):
+    threads = gelezen(monkeypatch, *RIJEN)
+    o = StijlOpzet(ZetOpRoutes(login=json_response(500, {"statusCode": 500, "message": "stuk"})))
+    o.laad()
+    assert len(o.meldingen) == 1 and o.meldingen[0] not in ("", stijlen_tab.LADEN_MISLUKT)
+    assert o.meldingen != [projects_tab.ZET_OP_MISLUKT]
+    assert threads == [] and o.tab.vernieuw.isEnabled() and o.tab.status.text() == ""
+
+
+def test_een_login_die_niet_te_bewaren_is_geeft_haar_eigen_tekst(monkeypatch):
+    threads = gelezen(monkeypatch, *RIJEN)
+
+    def weigert(login, database_id):
+        raise layers.AuthStoreError("De login kon niet worden bewaard.")
+
+    monkeypatch.setattr(layers, "ensure_db_authcfg", weigert)
+    o = StijlOpzet()
+    o.laad()
+    assert o.meldingen == ["De login kon niet worden bewaard."] and threads == []
+    assert o.tab.vernieuw.isEnabled() and o.tab.status.text() == ""
+
+
+def logboek_volgen():
+    logboek = []
+    QgsApplication.messageLog().messageReceived[str, str, "Qgis::MessageLevel"].connect(
+        lambda tekst, tag, niveau: logboek.append(tekst)
+    )
+    return logboek
+
+
+def test_een_onverwachte_fout_noemt_alleen_het_type_in_het_logboek(monkeypatch):
+    def kapot(verbinding):
+        raise RuntimeError("geheim")
+
+    monkeypatch.setattr(stijlopslag, "lees", kapot)
+    logboek = logboek_volgen()
+    o = StijlOpzet()
+    o.laad()
+    assert o.meldingen == [stijlen_tab.LADEN_MISLUKT]
+    assert "Stijlen laden: RuntimeError" in logboek and not any("geheim" in t for t in logboek)
+
+
+def test_een_onverwachte_fout_tussen_de_twee_taken_laat_het_tabblad_niet_bezig(monkeypatch):
+    def kapot(login, database_id):
+        raise ValueError(f"{login.username} {login.password}")
+
+    monkeypatch.setattr(layers, "ensure_db_authcfg", kapot)
+    logboek = logboek_volgen()
+    o = StijlOpzet()
+    o.laad()
+    assert o.meldingen == [stijlen_tab.LADEN_MISLUKT] and o.tab.vernieuw.isEnabled()
+    assert "Stijlen laden: ValueError" in logboek
+    assert not any(LOGIN["username"] in t or WACHTWOORD in t for t in logboek)
+
+
+def test_uitloggen_tijdens_het_laden_laat_een_lege_lijst_en_geen_late_vulling(monkeypatch):
+    wacht, begonnen, klaar = threading.Event(), threading.Event(), threading.Event()
+
+    def traag(verbinding):
+        begonnen.set()
+        wacht.wait(5)
+        klaar.set()
+        return stijlopslag.Gelezen(stijlen.uit_rijen(RIJEN), True)
+
+    monkeypatch.setattr(stijlopslag, "lees", traag)
+    o = StijlOpzet()
+    o.tab.sessie_bijgewerkt()
+    o.tab.vernieuwen()
+    pomp(begonnen.is_set)
+    o.ingelogd = False
+    o.tab.sessie_bijgewerkt()
+    wacht.set()
+    pomp(lambda: klaar.is_set() and not o.tab._beheer.taken)
+    for _ in range(50):
+        QCoreApplication.processEvents()
+    assert o.tab.boom.topLevelItemCount() == 0 and o.meldingen == [] and not o.tab.bezig
+    assert o.tab._verbinding is None and o.tab._lagen == ()
+
+
+def test_uitloggen_haalt_de_lijst_weg_en_opnieuw_inloggen_laadt_weer(monkeypatch):
+    gelezen(monkeypatch, *RIJEN)
+    o = StijlOpzet()
+    o.laad()
+    o.ingelogd = False
+    o.tab.sessie_bijgewerkt()
+    assert regels(o) == [] and o.tab._lagen == () and o.tab._verbinding is None
+    o.ingelogd = True
+    o.tab.sessie_bijgewerkt()
+    o.tab.show()
+    pomp(lambda: not o.tab.bezig and o.tab.boom.topLevelItemCount() == 2)
+
+
+def test_een_ingehaalde_aanvraag_doet_niets_meer(monkeypatch):
+    wacht, begonnen = threading.Event(), threading.Event()
+
+    def traag(verbinding):
+        begonnen.set()
+        wacht.wait(5)
+        raise RuntimeError("te laat")
+
+    monkeypatch.setattr(stijlopslag, "lees", traag)
+    o = StijlOpzet()
+    o.tab.sessie_bijgewerkt()
+    o.tab.vernieuwen()
+    pomp(begonnen.is_set)
+    gelezen(monkeypatch, *RIJEN)
+    o.tab.vernieuwen()
+    wacht.set()
+    pomp(lambda: not o.tab.bezig and not o.tab._beheer.taken)
+    assert len(regels(o)) == 2 and o.meldingen == []
+
+
+def test_afbreken_tijdens_het_laden_laadt_opnieuw_bij_het_volgende_tonen(monkeypatch):
+    gelezen(monkeypatch, *RIJEN)
+    o = StijlOpzet()
+    o.tab.sessie_bijgewerkt()
+    o.tab.show()
+    assert o.tab.bezig
+    o.tab.annuleer()
+    assert not o.tab.bezig and o.tab.status.text() == "" and o.tab.vernieuw.isEnabled()
+    o.tab.hide()
+    o.tab.show()
+    pomp(lambda: not o.tab.bezig and o.tab.boom.topLevelItemCount() == 2)
+
+
+def test_de_gekozen_stijl_blijft_gekozen_na_vernieuwen(monkeypatch):
+    gelezen(monkeypatch, *RIJEN)
+    o = StijlOpzet()
+    o.laad()
+    o.kies(2)
+    o.laad()
+    assert o.tab.boom.currentItem().data(0, stijlen_tab.STIJL_ID) == 2
+
+
+def test_een_gekozen_stijl_die_weg_is_laat_niets_gekozen(monkeypatch):
+    gelezen(monkeypatch, *RIJEN)
+    o = StijlOpzet()
+    o.laad()
+    o.kies(2)
+    gelezen(monkeypatch, RIJEN[0], RIJEN[2])
+    o.laad()
+    assert o.tab.boom.selectedItems() == []

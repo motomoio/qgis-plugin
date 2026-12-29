@@ -42,6 +42,7 @@ class MotomoPlugin:
             succes=self._succes,
             kaartbrug=self.iface.layerTreeCanvasBridge,
             kaart=self._kaart,
+            geselecteerde_lagen=lambda: self.iface.layerTreeView().selectedLayers(),
         )
         self.iface.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.dock)
         QgsProject.instance().readProject.connect(self._project_geopend)

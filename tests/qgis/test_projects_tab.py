@@ -582,7 +582,7 @@ def dock_opzet(iface, routes=None, sessie=None):
 
 def test_het_tabblad_staat_na_het_register_en_zet_het_label_in_je_catalogus_aan_en_uit(iface):
     dock, sessie, routes = dock_opzet(iface)
-    assert [dock.tabs.tabText(i) for i in range(dock.tabs.count())] == ["Register", "Mijn projecten"]
+    assert [dock.tabs.tabText(i) for i in range(dock.tabs.count())] == ["Register", "Mijn projecten", "Stijlen"]
     # Een register met één entiteit "pand", zonder netwerk.
     from motomo.api.records import Record
 
@@ -607,16 +607,21 @@ def test_het_tabblad_staat_na_het_register_en_zet_het_label_in_je_catalogus_aan_
     iface.mainWindow().hide()
 
 
-def test_het_sluiten_van_het_dock_annuleert_de_taken_van_beide_tabbladen(iface):
+def test_het_sluiten_van_het_dock_annuleert_de_taken_van_de_tabbladen(iface):
     from qgis.PyQt.QtGui import QCloseEvent
 
     dock, sessie, routes = dock_opzet(iface)
     nummers = (dock.register._volgnummer, dock.projecten._volgnummer)
+    sessie.huidig = Session("t", time.time() + 3600, "Gemeente Utrecht", "Mila")
+    dock.stijlen.vernieuwen()
+    assert dock.stijlen.bezig and dock.stijlen._beheer.taken
     dock.closeEvent(QCloseEvent())
     assert dock.register._volgnummer == nummers[0] + 1
     assert dock.projecten._volgnummer == nummers[1] + 1
+    assert not dock.stijlen.bezig
+    pomp(lambda: not dock.stijlen._beheer.taken)
     dock.shutdown()
-    assert dock.register._beheer.gesloten and dock.projecten._beheer.gesloten
+    assert dock.register._beheer.gesloten and dock.projecten._beheer.gesloten and dock.stijlen._beheer.gesloten
 
 
 def _register_met_twee_records(dock):
