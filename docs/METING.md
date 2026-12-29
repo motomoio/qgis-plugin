@@ -405,8 +405,14 @@ Wat de meting verder liet zien:
 - Een QML voor punten op een vlakkenlaag weigert `importNamedStyle` (`False`); de laag houdt dan de stijl van motomo.
 - `QgsMapLayerStyleManager.styles()` geeft de namen op alfabet, niet in de volgorde van toevoegen.
 
-Niet gemeten: QGIS-desktop tegen een echte klantdatabase, en wat het stijlmenu van de laag in het venster laat zien
-(de images draaien zonder QGIS-venster).
+In QGIS-desktop (3.44.8 op macOS, 2026-12-29), met de code van deze wijziging geladen naast de geïnstalleerde plugin
+en dezelfde testdatabase op een poort van de eigen machine (`sslmode=require`): Perceel komt geldig in een project
+dat al lagen had, met `rood` als actieve stijl en getekend in `#ff0000`; terugschakelen naar `standaard` tekent
+`#c80000` en laat `motomo/key` en `motomo/project` staan; een tweede Zet op voegt dan niets toe. De lagen die er al
+stonden zijn niet geraakt.
+
+Niet gemeten: een echte klantdatabase, het tabblad "Mijn projecten" in het venster (de meting riep `import_layers`
+rechtstreeks aan), en wat het stijlmenu van de laag laat zien.
 
 ## Open
 
