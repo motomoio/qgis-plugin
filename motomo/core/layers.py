@@ -510,15 +510,22 @@ def import_layers(
     try:
         groep = _projectgroep(project, project_id, project_name)
         for b, laag in zip(nieuw, nieuwe_lagen):
-            # De eigen stijl eerst: een QML neemt de eigenschappen mee van de laag waarop hij gemaakt is, ook
-            # `motomo/project` en `motomo/key`, en QGIS zet die bij het inlezen op de laag (gemeten in 3.44 en 4.4,
-            # ook als de stijlsoort "eigenschappen" is uitgesloten). Daarna zetten we de onze.
+            eigenschappen = {
+                PROJECT_PROPERTY: project_id,
+                KEY_PROPERTY: b.source.key,
+                ENTITY_PROPERTY: entiteit_van.get(b.source.table, ""),
+            }
+            # Vóór de eigen stijl: de stijl van motomo wordt bewaard zodra de eigen stijl de actieve wordt, en QGIS zet
+            # bij terugschakelen de eigenschappen uit die bewaarde stijl op de laag. En erna: een QML neemt de
+            # eigenschappen mee van de laag waarop hij gemaakt is, ook `motomo/project` en `motomo/key`, en QGIS zet
+            # die bij het inlezen op de laag (gemeten in 3.44 en 4.4, docs/METING.md).
+            for naam, waarde in eigenschappen.items():
+                laag.setCustomProperty(naam, waarde)
             eigen = _eigen_standaard(b, own_styles)
             if eigen is not None:
                 (met_eigen if _eigen_stijl(laag, eigen) else zonder_eigen).append(b.source.key)
-            laag.setCustomProperty(PROJECT_PROPERTY, project_id)
-            laag.setCustomProperty(KEY_PROPERTY, b.source.key)
-            laag.setCustomProperty(ENTITY_PROPERTY, entiteit_van.get(b.source.table, ""))
+                for naam, waarde in eigenschappen.items():
+                    laag.setCustomProperty(naam, waarde)
         # De eigen tekenvolgorde van QGIS zet de plugin nooit zelf aan. Staat hij aan, dan volgt de boom het
         # bronproject en krijgen de nieuwe lagen hun plek in die volgorde; staat hij uit, dan tekent QGIS in de
         # volgorde van de boom en zetten we de lagen daar in de tekenvolgorde van het bronproject.
@@ -572,7 +579,8 @@ def _eigen_stijl(laag: QgsMapLayer, stijl: OwnStyle) -> bool:
     """Zet de eigen stijl als benoemde stijl op de laag en maakt hem de actieve; de stijl van motomo blijft staan,
     zodat terugschakelen in QGIS één klik is. Heet de eigen stijl zoals een stijl die er al staat, dan krijgt hij
     "(eigen)" achter zijn naam: er wordt nooit een stijl overschreven. De QML zet ook eigenschappen op de laag, tot en
-    met `motomo/key` van de laag waarop de stijl gemaakt is: de aanroeper zet de eigenschappen van motomo hierna.
+    met `motomo/key` van de laag waarop de stijl gemaakt is: de aanroeper zet de eigenschappen van motomo ervoor (zo
+    zitten ze in de bewaarde stijl van motomo) en erna.
     False als de QML niet te lezen is of niet op deze laag past (QGIS weigert een stijl voor een ander soort
     geometrie); de laag is dan zoals hij was."""
     doc = QDomDocument()

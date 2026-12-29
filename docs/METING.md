@@ -397,7 +397,11 @@ Wat de meting verder liet zien:
 - `importNamedStyle` zet de eigenschappen uit de QML op de laag, ook als de stijlsoort "eigenschappen"
   (`CustomProperties`) is uitgesloten. QGIS schrijft de eigenschappen van de laag mee in de QML die het in
   `layer_styles` bewaart, dus een stijl die op een laag van motomo is gemaakt, draagt `motomo/project` en `motomo/key`
-  van die laag. De plugin zet daarom eerst de eigen stijl en daarna zijn eigen eigenschappen.
+  van die laag. De plugin zet zijn eigenschappen daarom na de eigen stijl opnieuw.
+- De stijlbeheerder bewaart de stijl van motomo op het moment dat de eigen stijl de actieve wordt, met de
+  eigenschappen die de laag dan heeft, en zet die bij terugschakelen op de laag. Stonden `motomo/project` en
+  `motomo/key` er toen nog niet op, dan zijn ze na terugschakelen weg en zet de volgende Zet op een tweede laag neer.
+  De plugin zet ze daarom ook vóór de eigen stijl.
 - Een QML voor punten op een vlakkenlaag weigert `importNamedStyle` (`False`); de laag houdt dan de stijl van motomo.
 - `QgsMapLayerStyleManager.styles()` geeft de namen op alfabet, niet in de volgorde van toevoegen.
 

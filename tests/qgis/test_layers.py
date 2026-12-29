@@ -323,6 +323,19 @@ def test_de_eigenschappen_van_motomo_komen_niet_uit_de_qml(project):
     assert per_sleutel(project)[PAND] is pand and per_sleutel(project, ANDER) == {}
 
 
+def test_terugschakelen_naar_de_stijl_van_motomo_houdt_de_eigenschappen_van_motomo(project):
+    # De stijl van motomo wordt bewaard op het moment dat de eigen stijl de actieve wordt; QGIS zet bij terugschakelen
+    # de eigenschappen uit die bewaarde stijl op de laag. Zonder `motomo/key` zou de volgende Zet op een tweede laag
+    # neerzetten.
+    zet_op(project, own_styles={("pand_actueel", "geometrie"): rood()})
+    pand = per_sleutel(project)[PAND]
+    pand.styleManager().setCurrentStyle("Pand standaard")
+    assert pand.customProperty(layers.KEY_PROPERTY) == PAND
+    assert pand.customProperty(layers.PROJECT_PROPERTY) == PID
+    assert zet_op(project, own_styles={("pand_actueel", "geometrie"): rood()}).added == ()
+    assert len(motomo_lagen(project)) == len(VERWACHT)
+
+
 @pytest.mark.parametrize(
     "qml",
     ["<geen qml", "", "<a/>", qml_met_kleur("#ff0000", "Point")],
