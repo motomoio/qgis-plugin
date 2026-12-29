@@ -927,7 +927,7 @@ def test_kiezen_blijft_bij_een_nieuwe_term_en_is_weer_te_verwijderen_en_gaat_ong
     o = zoek_opzet()
     v = o.vul_in("Stad", bron=LIJST)
     z = zoeker(v)
-    assert not v.aanmaken.isEnabled()
+    assert v.aanmaken.isEnabled()  # zonder keuze geeft de klik de melding (core#4742)
     assert v.samenvatting.text() == "Gebied: " + gz.NIETS_GEKOZEN
     typ(o, z, "Centrum")
     gezocht(o, z, "Centrum")
@@ -1522,3 +1522,131 @@ def test_verwijderen_zonder_selectie_doet_niets_en_staat_aan():
     assert gekozen_teksten(z) == ["Centrum (wijk, Utrecht)"] and z.verwijderen.isEnabled()
     wacht(0.3)
     assert o.posts() == []
+
+
+# -- core#4742: knop, meldingen en zoekstatus kloppen met de stand ------------------------------------------------
+
+
+def test_zonder_gekozen_gebied_uit_de_lijst_staat_aanmaken_aan_en_geeft_de_klik_de_melding():
+    o = zoek_opzet()
+    v = o.vul_in("Stad", bron=LIJST)
+    assert v.aanmaken.isEnabled()
+    v.aanmaken.click()
+    assert v.melding.text() == gz.NIETS_GEKOZEN_MELDING and zichtbaar(v.melding)
+    assert o.posts() == [] and v.stand == "invullen"
+
+
+def test_de_melding_over_het_gebied_gaat_weg_als_de_selectie_verandert():
+    gemeenten = laag(wkts=[vierkant(150000, 460000), vierkant(160000, 470000)], selecteer=False)
+    o = Opzet()
+    v = o.vul_in(bron=1)
+    v.aanmaken.click()
+    assert v.melding.text() == vorm_uit_qgis.GEEN_SELECTIE.format(laag="Gemeenten")
+    gemeenten.selectAll()
+    assert v.samenvatting.text() == "Gebied: 2 geselecteerde vlakken uit Gemeenten"
+    assert v.melding.text() == "" and not zichtbaar(v.melding)
+
+
+def test_de_melding_over_het_gebied_gaat_weg_als_er_een_gebied_gekozen_wordt():
+    o = zoek_opzet()
+    v = o.vul_in("Stad", bron=LIJST)
+    z = zoeker(v)
+    v.aanmaken.click()
+    assert v.melding.text() == gz.NIETS_GEKOZEN_MELDING
+    typ(o, z, "Centrum")
+    gezocht(o, z, "Centrum")
+    assert v.melding.text() == gz.NIETS_GEKOZEN_MELDING  # zoeken alleen verandert het gebied niet
+    vink(z, "Centrum (wijk, Zwolle)")
+    assert v.melding.text() == "" and not zichtbaar(v.melding)
+
+
+def test_een_melding_over_de_naam_of_van_de_dienst_blijft_staan_als_het_gebied_verandert():
+    gemeenten = laag(wkts=[vierkant(150000, 460000)], selecteer=False)
+    o = Opzet()
+    v = o.vul_in(naam="", bron=0)
+    v.aanmaken.click()
+    assert v.melding.text() == np.NAAM_ONTBREEKT
+    gemeenten.selectAll()
+    v.kies_bron(1)
+    assert v.melding.text() == np.NAAM_ONTBREEKT
+    v.fout("De dienst weigert dit.")
+    gemeenten.removeSelection()
+    assert v.melding.text() == "De dienst weigert dit."
+
+
+def test_bij_een_term_die_lang_genoeg_is_staat_er_meteen_zoeken():
+    o = zoek_opzet()
+    z = zoeker(o.vul_in(bron=LIJST))
+    typ(o, z, "U")
+    assert z.status.text() == gz.TYP_VERDER
+    typ(o, z, "Utrecht")
+    assert z.status.text() == gz.ZOEKEN and zoeken(o) == []  # tijdens de pauze: nog niets verstuurd
+    gezocht(o, z, "Utrecht", 1)
+    assert z.status.text() == "2 gevonden"
+
+
+def test_een_andere_soort_kiezen_haalt_de_oude_telling_meteen_weg():
+    o = zoek_opzet()
+    z = zoeker(o.vul_in(bron=LIJST))
+    typ(o, z, "Utrecht")
+    gezocht(o, z, "Utrecht", 1)
+    assert z.status.text() == "2 gevonden"
+    o.voor_typen = 1
+    z.soort.setCurrentIndex(z.soort.findData("gemeente"))
+    assert z.status.text() == gz.ZOEKEN  # de oude telling is weg; de treffers blijven tot het antwoord er is
+    gezocht(o, z, "Utrecht", 2)
+    assert getoond(z) == ["Utrecht (gemeente, Utrecht)"] and z.status.text() == "1 gevonden"
+
+
+def test_tijdens_de_rust_na_een_429_blijft_de_melding_even_wachten_staan(monkeypatch):
+    monkeypatch.setattr(gz, "RUST_S", 2)
+    o = zoek_opzet()
+    o.dienst.zoek_antwoord = TE_VEEL_ANTWOORD
+    z = zoeker(o.vul_in(bron=LIJST))
+    typ(o, z, "Centrum")
+    gezocht(o, z, "Centrum", 1)
+    assert z.status.text() == gz.EVEN_WACHTEN
+    o.dienst.zoek_antwoord = None
+    typ(o, z, "Utrecht")
+    assert z.status.text() == gz.EVEN_WACHTEN  # er wordt nu niet gezocht: "Zoeken…" zou niet kloppen
+    gezocht(o, z, "Utrecht", 2)
+    assert z.status.text() == "2 gevonden"
+
+
+def test_na_een_weggehaalde_laag_toont_de_keuzelijst_geen_laag_tot_de_gebruiker_kiest():
+    gemeenten = laag(wkts=[vierkant(150000, 460000)])
+    andere = laag(wkts=[vierkant(160000, 470000)], naam="Andere")
+    o = Opzet()
+    v = o.vul_in(bron=1)
+    bron = v.bronnen[1]
+    bron.kies_laag(gemeenten)
+    QgsProject.instance().removeMapLayer(gemeenten.id())
+    QCoreApplication.processEvents()
+    assert bron.laag() is None and bron._lijst.currentText() == ""
+    assert v.samenvatting.text() == "Gebied: " + venster_mod.LAAG_WEG.format(laag="Gemeenten")
+    assert not v.aanmaken.isEnabled()
+    andere.removeSelection()
+    andere.selectAll()  # een selectie elders kiest niet stil een laag: de gebruiker kiest zelf opnieuw
+    assert bron.laag() is None and not v.aanmaken.isEnabled()
+    # De gebruiker kiest in de lijst: de lege regel verdwijnt en de laag geldt.
+    lijst = bron._lijst
+    lijst.setCurrentIndex(lijst.findText("Andere"))
+    lijst.activated.emit(lijst.currentIndex())
+    assert bron.laag() is andere and v.aanmaken.isEnabled()
+    assert v.samenvatting.text() == "Gebied: 1 geselecteerd vlak uit Andere"
+    assert lijst.findText("") == -1  # geen lege regel meer
+
+
+def test_de_lege_regel_kiezen_na_een_weggehaalde_laag_houdt_aanmaken_uit():
+    gemeenten = laag(wkts=[vierkant(150000, 460000)])
+    laag(wkts=[vierkant(160000, 470000)], naam="Andere")
+    o = Opzet()
+    v = o.vul_in(bron=1)
+    bron = v.bronnen[1]
+    bron.kies_laag(gemeenten)
+    QgsProject.instance().removeMapLayer(gemeenten.id())
+    QCoreApplication.processEvents()
+    lijst = bron._lijst
+    lijst.activated.emit(lijst.currentIndex())  # de lege regel nog eens aanklikken
+    assert bron.laag() is None and not v.aanmaken.isEnabled()
+    assert v.samenvatting.text() == "Gebied: " + venster_mod.LAAG_WEG.format(laag="Gemeenten")

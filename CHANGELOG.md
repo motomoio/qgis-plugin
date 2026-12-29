@@ -2,6 +2,20 @@
 
 Het formaat volgt [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/); versies volgen [SemVer](https://semver.org/lang/nl/).
 
+## 0.1.12
+
+- "Nieuw project…": met "Gebieden uit de lijst van motomo" zonder gekozen gebied staat "Aanmaken" nu aan en zegt een
+  klik "Kies eerst een gebied uit de lijst: zoek op naam en vink het aan.", net als bij een laag zonder selectie. De
+  knop stond uit, zonder melding.
+- Een melding over het gebied ("Selecteer eerst een of meer vlakken in …") verdwijnt zodra de selectie, het
+  kaartbeeld of de gebiedskeuze verandert. Hij bleef staan tot de volgende klik op "Aanmaken".
+- Gebieden zoeken: bij een zoekterm van twee tekens of meer staat er meteen "Zoeken…", ook na het kiezen van een
+  andere soort. Tijdens de korte pauze na het typen stond er nog "Typ minstens 2 tekens om te zoeken." of de telling
+  van de vorige zoekopdracht.
+- Haal je de laag weg die bij "De geselecteerde vlakken van een laag" gekozen staat, dan toont de keuzelijst een lege
+  regel tot je zelf een laag kiest. De lijst toonde al de volgende laag, die je nog eens moest aanklikken. Dit geldt
+  ook in "Gebied aanpassen…".
+
 ## 0.1.11
 
 - De bevestiging vóór loskoppelen en vóór een gebied opslaan waarbij data verdwijnt, verschijnt nu met de focus op
