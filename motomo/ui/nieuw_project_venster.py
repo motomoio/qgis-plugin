@@ -25,6 +25,7 @@ from typing import Protocol
 
 from qgis.core import Qgis, QgsMessageLog, QgsProject, QgsVectorLayer
 from qgis.gui import QgsMapLayerComboBox
+from qgis.PyQt import sip
 from qgis.PyQt.QtCore import QObject, Qt, pyqtSignal
 from qgis.PyQt.QtWidgets import (
     QButtonGroup,
@@ -136,7 +137,8 @@ class SelectieBron(QObject):
 
     Zolang de gebruiker niet zelf een laag koos, volgt de lijst de laag waarin hij vlakken selecteert. Verdwijnt de
     gekozen laag uit het project, dan springt de keuze niet stil naar een andere: de samenvatting zegt dat de laag weg
-    is en Aanmaken staat uit tot hij opnieuw kiest."""
+    is en Aanmaken staat uit tot hij opnieuw kiest. De lijst toont zolang een lege regel: stond daar al de volgende
+    laag, dan leek die gekozen terwijl hij niet gold."""
 
     titel = "De geselecteerde vlakken van een laag"
 
@@ -158,6 +160,7 @@ class SelectieBron(QObject):
         self._lijst.activated.connect(self._door_gebruiker)
         self._lijst.layerChanged.connect(self._veranderd)
         project.layersAdded.connect(self._lagen_erbij)
+        project.layersRemoved.connect(self._lagen_zijn_weg)
         for laag in project.mapLayers().values():
             self._volg_laag(laag)
 
@@ -190,7 +193,22 @@ class SelectieBron(QObject):
             self._weg = huidig.name()
         self._terug()
 
+    def _lagen_zijn_weg(self, *_) -> None:
+        """Na het weghalen heeft de lijst zelf een andere laag gekozen; ging de gekozen laag weg, dan komt daar de lege
+        regel voor in de plaats."""
+        if self._weg is not None and not sip.isdeleted(self._lijst):
+            self._lijst.setAllowEmptyLayer(True)
+            self._lijst.setLayer(None)
+            self._terug()
+
     def _door_gebruiker(self, *_) -> None:
+        if self._weg is not None:
+            laag = self._lijst.currentLayer()
+            if laag is None:
+                return  # de lege regel: nog steeds geen laag gekozen
+            self._lijst.setAllowEmptyLayer(False)
+            if self._lijst.currentLayer() is not laag:
+                self._lijst.setLayer(laag)
         self._zelf_gekozen = True
         self._weg = None
         self._terug()
@@ -374,6 +392,7 @@ class NieuwProjectVenster(QDialog):
         self.setWindowTitle(TITEL)
         self._maak = maak
         self.stand = "invullen"
+        self._melding_bij: tuple[int | None, str] | None = None  # zie `_zet_melding`
         self.naam = QLineEdit(self)
         self.naam.setMaxLength(np.NAAM_MAX)  # Qt telt in UTF-16, net als de dienst
         self.naam.setPlaceholderText("Bijvoorbeeld: Wijk Noord")
@@ -415,7 +434,7 @@ class NieuwProjectVenster(QDialog):
         self.aanmaken.clicked.connect(lambda: self._aanmaken())
         self.annuleren.clicked.connect(self.reject)
         self.abonnement.clicked.connect(lambda: open_url(abonnement_url))
-        self.keuze.veranderd.connect(self._bijwerken)
+        self.keuze.veranderd.connect(self._gebied_veranderd)
         self.finished.connect(lambda _code=0: self.keuze.sluit())
         self._toon("invullen")
 
@@ -426,6 +445,28 @@ class NieuwProjectVenster(QDialog):
 
     def gekozen_bron(self) -> Gebiedsbron:
         return self.keuze.gekozen_bron() or self.bronnen[0]
+
+    def _gebied_nu(self) -> tuple[int | None, str]:
+        """De gekozen bron en wat die nu zou versturen, in woorden: waaraan te zien is of het gebied veranderde."""
+        bron = self.keuze.gekozen_bron()
+        return self.keuze.gekozen_index(), bron.samenvatting() if bron is not None else ""
+
+    def _zet_melding(self, tekst: str, *, over_gebied: bool = False) -> None:
+        # Bij een melding over het gebied: het gebied van dat moment, of None als de melding daar niet over gaat.
+        self._melding_bij = self._gebied_nu() if tekst and over_gebied else None
+        self.melding.setText(tekst)
+        self.melding.setVisible(bool(tekst))
+
+    def _gebied_veranderd(self) -> None:
+        """De bron, de selectie, het kaartbeeld of de lijst gaf een signaal. Een melding over het gebied van de vorige
+        klik ("Selecteer eerst…") geldt niet meer zodra dat gebied anders is; een melding over de naam of van de dienst
+        blijft staan. Een signaal zonder ander gebied (een zoekresultaat, een selectie in een andere laag) laat de
+        melding staan."""
+        try:
+            if self._melding_bij is not None and self.stand == "invullen" and self._gebied_nu() != self._melding_bij:
+                self._zet_melding("")
+        finally:
+            self._bijwerken()
 
     def _bijwerken(self) -> None:
         """De gebiedskeuze en Aanmaken, naar de stand van nu. Loopt ook op signalen van de kaart en de lagen: een fout
@@ -439,14 +480,13 @@ class NieuwProjectVenster(QDialog):
                 f"nieuw project: bijwerken mislukt: {type(fout).__name__}", "motomo", Qgis.MessageLevel.Warning
             )
 
-    def _toon(self, stand: str, tekst: str = "", *, abonnement: bool = False) -> None:
+    def _toon(self, stand: str, tekst: str = "", *, abonnement: bool = False, over_gebied: bool = False) -> None:
         self.stand = stand
         bezig = stand == "bezig"
         for widget in (self.naam, self.omschrijving, self.annuleren):
             widget.setEnabled(not bezig)
         self.aanmaken.setText(BEZIG if bezig else AANMAKEN)
-        self.melding.setText(tekst)
-        self.melding.setVisible(bool(tekst))
+        self._zet_melding(tekst, over_gebied=over_gebied)
         self.abonnement.setVisible(abonnement)
         self._bijwerken()
 
@@ -468,9 +508,16 @@ class NieuwProjectVenster(QDialog):
         bron = self.gekozen_bron()
         try:
             gebied = bron.gebied()
+        except GebiedFout as fout:
+            self._toon("invullen", fout.message, over_gebied=True)
+            return
+        except Exception as fout:
+            self._mislukt(fout)
+            return
+        try:
             invoer = np.invoer(self.naam.text(), self.omschrijving.toPlainText(), gebied)
         except GebiedFout as fout:
-            self._toon("invullen", fout.message)
+            self._toon("invullen", fout.message, over_gebied=fout.message == np.TE_GROOT)
             return
         except Exception as fout:
             self._mislukt(fout)

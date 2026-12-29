@@ -334,6 +334,10 @@ class GebiedZoeker(QWidget):
             self.status.setText(gz.TYP_VERDER if self.veld.text().strip() else "")
             return
         rust_ms = int((self._rust_tot - time.monotonic()) * 1000)
+        if rust_ms <= 0:
+            # Meteen, niet pas na de pauze: anders blijft de tekst van de vorige stand staan ("Typ minstens…" of een
+            # telling van de vorige term of soort). Tijdens de rust na een 429 blijft die melding staan.
+            self.status.setText(gz.ZOEKEN)
         self._pauze.start(max(PAUZE_MS, rust_ms))
 
     def _nu_zoeken(self) -> None:
@@ -463,8 +467,8 @@ class ZoekBron(QObject):
         self.zoeker.sluit()
 
     def bruikbaar(self) -> bool:
-        gekozen = self.zoeker.gekozen()
-        return bool(gekozen) and gz.past(gekozen, self.zoeker.opgeslagen())
+        # Ook zonder gekozen gebied: de klik geeft dan de melding van `gebied()`, net als een laag zonder selectie.
+        return gz.past(self.zoeker.gekozen(), self.zoeker.opgeslagen())
 
     def samenvatting(self) -> str:
         return gz.samenvatting(self.zoeker.gekozen(), self.zoeker.dubbel())
