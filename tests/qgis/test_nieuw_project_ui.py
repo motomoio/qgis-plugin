@@ -1650,3 +1650,23 @@ def test_de_lege_regel_kiezen_na_een_weggehaalde_laag_houdt_aanmaken_uit():
     lijst.activated.emit(lijst.currentIndex())  # de lege regel nog eens aanklikken
     assert bron.laag() is None and not v.aanmaken.isEnabled()
     assert v.samenvatting.text() == "Gebied: " + venster_mod.LAAG_WEG.format(laag="Gemeenten")
+
+
+def test_een_zoekresultaat_met_gelijknamige_gebieden_laat_de_melding_staan():
+    """Gezien in QGIS 3.44 op macOS: treffers met dezelfde naam geven een signaal (de regel "Gebied:" kan er codes
+    bij krijgen), maar zonder gekozen gebied verandert er niets aan wat Aanmaken zou versturen."""
+    o = zoek_opzet()
+    o.dienst.gebieden = [
+        {"type": "woonplaats", "ref": "1735", "label": "Hengelo", "context": None},
+        {"type": "woonplaats", "ref": "1093", "label": "Hengelo", "context": None},
+    ]
+    v = o.vul_in("Stad", bron=LIJST)
+    z = zoeker(v)
+    v.aanmaken.click()
+    assert v.melding.text() == gz.NIETS_GEKOZEN_MELDING
+    typ(o, z, "Hengelo")
+    gezocht(o, z, "Hengelo")
+    assert getoond(z) == ["Hengelo (woonplaats, 1735)", "Hengelo (woonplaats, 1093)"]
+    assert v.melding.text() == gz.NIETS_GEKOZEN_MELDING and zichtbaar(v.melding)
+    vink(z, "Hengelo (woonplaats, 1735)")
+    assert v.melding.text() == ""
