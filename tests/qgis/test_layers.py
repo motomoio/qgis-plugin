@@ -12,13 +12,17 @@ from qgis.core import (
     QgsApplication,
     QgsAuthMethodConfig,
     QgsCoordinateReferenceSystem,
+    QgsFillSymbol,
     QgsLayerTreeGroup,
     QgsLayerTreeLayer,
+    QgsMarkerSymbol,
     QgsProject,
     QgsSingleSymbolRenderer,
     QgsSymbol,
+    QgsVectorLayer,
 )
 from qgis.PyQt.QtGui import QColor
+from qgis.PyQt.QtXml import QDomDocument
 
 from motomo.api.catalog import Aspect, Entity
 from motomo.core import layers
@@ -264,6 +268,126 @@ def bron_kleur_van_wijk() -> str:
     blok = blok[: blok.index("</maplayer>")]
     rgba = re.search(r'<Option type="QString" name="color" value="(\d+),(\d+),(\d+),\d+', blok)
     return QColor(*(int(x) for x in rgba.groups())).name()
+
+
+# -- de eigen standaardstijl (motomoio/core#4780) -----------------------------------------------------------
+
+PAND = "pand_actueel|geometrie|"
+PAND_STIJLEN = ["Pand standaard", "Pand status"]  # wat het project van motomo op de laag zet; de eerste is actief
+
+
+def qml_met_kleur(kleur: str, vorm: str = "Polygon") -> str:
+    """De QML van een laag met één symbool in deze kleur, zoals QGIS hem in `layer_styles` bewaart. Met de eigenschap
+    `motomo/key` van een andere laag erin: QGIS schrijft de eigenschappen van de laag mee in de QML."""
+    laag = QgsVectorLayer(f"{vorm}?crs=EPSG:4326", "voorbeeld", "memory")
+    symbool = QgsFillSymbol if vorm == "Polygon" else QgsMarkerSymbol
+    laag.setRenderer(QgsSingleSymbolRenderer(symbool.createSimple({"color": kleur})))
+    laag.setCustomProperty(layers.KEY_PROPERTY, "andere|laag|")
+    laag.setCustomProperty(layers.PROJECT_PROPERTY, ANDER)
+    doc = QDomDocument()
+    laag.exportNamedStyle(doc)
+    return doc.toString()
+
+
+def vulkleur(laag) -> str:
+    return laag.renderer().symbol().color().name()
+
+
+def rood(naam="rood") -> layers.OwnStyle:
+    return layers.OwnStyle(naam, qml_met_kleur("#ff0000"))
+
+
+def test_een_nieuwe_laag_krijgt_de_eigen_standaard_en_houdt_de_stijlen_van_motomo(project):
+    uitkomst = zet_op(project, own_styles={("pand_actueel", "geometrie"): rood()})
+    pand = per_sleutel(project)[PAND]
+    assert uitkomst.own_style == (PAND,) and uitkomst.own_style_failed == ()
+    assert pand.styleManager().currentStyle() == "rood"
+    assert pand.styleManager().styles() == [*PAND_STIJLEN, "rood"]
+    assert pand.renderer().type() == "singleSymbol" and vulkleur(pand) == "#ff0000"
+
+
+def test_terugschakelen_geeft_de_stijl_van_motomo(project):
+    zet_op(project, own_styles={("pand_actueel", "geometrie"): rood()})
+    pand = per_sleutel(project)[PAND]
+    assert pand.styleManager().setCurrentStyle("Pand standaard")
+    assert pand.renderer().type() == "RuleRenderer"
+    assert len(pand.renderer().rootRule().children()) == 7
+
+
+def test_de_eigenschappen_van_motomo_komen_niet_uit_de_qml(project):
+    zet_op(project, own_styles={("pand_actueel", "geometrie"): rood()})
+    pand = per_sleutel(project)[PAND]  # per_sleutel leest `motomo/project` en `motomo/key` van de laag
+    assert per_sleutel(project, ANDER) == {}
+    pand.styleManager().setCurrentStyle("Pand standaard")
+    pand.styleManager().setCurrentStyle("rood")
+    assert per_sleutel(project)[PAND] is pand and per_sleutel(project, ANDER) == {}
+
+
+def test_terugschakelen_naar_de_stijl_van_motomo_houdt_de_eigenschappen_van_motomo(project):
+    # De stijl van motomo wordt bewaard op het moment dat de eigen stijl de actieve wordt; QGIS zet bij terugschakelen
+    # de eigenschappen uit die bewaarde stijl op de laag. Zonder `motomo/key` zou de volgende Zet op een tweede laag
+    # neerzetten.
+    zet_op(project, own_styles={("pand_actueel", "geometrie"): rood()})
+    pand = per_sleutel(project)[PAND]
+    pand.styleManager().setCurrentStyle("Pand standaard")
+    assert pand.customProperty(layers.KEY_PROPERTY) == PAND
+    assert pand.customProperty(layers.PROJECT_PROPERTY) == PID
+    assert zet_op(project, own_styles={("pand_actueel", "geometrie"): rood()}).added == ()
+    assert len(motomo_lagen(project)) == len(VERWACHT)
+
+
+@pytest.mark.parametrize(
+    "qml",
+    ["<geen qml", "", "<a/>", qml_met_kleur("#ff0000", "Point")],
+    ids=["kapotte xml", "leeg", "geen qml", "stijl voor punten"],
+)
+def test_een_qml_die_niet_past_laat_de_stijl_van_motomo_staan(project, qml):
+    uitkomst = zet_op(project, own_styles={("pand_actueel", "geometrie"): layers.OwnStyle("rood", qml)})
+    pand = per_sleutel(project)[PAND]
+    assert uitkomst.own_style == () and uitkomst.own_style_failed == (PAND,)
+    assert PAND in uitkomst.added
+    assert pand.styleManager().styles() == PAND_STIJLEN
+    assert pand.styleManager().currentStyle() == "Pand standaard"
+    assert pand.renderer().type() == "RuleRenderer" and len(pand.renderer().rootRule().children()) == 7
+
+
+def test_een_naam_die_al_op_de_laag_staat_krijgt_een_achtervoegsel(project):
+    zet_op(project, own_styles={("pand_actueel", "geometrie"): rood("Pand standaard")})
+    pand = per_sleutel(project)[PAND]
+    assert pand.styleManager().currentStyle() == "Pand standaard (eigen)"
+    assert sorted(pand.styleManager().styles()) == sorted([*PAND_STIJLEN, "Pand standaard (eigen)"])
+    assert vulkleur(pand) == "#ff0000"
+    pand.styleManager().setCurrentStyle("Pand standaard")
+    assert pand.renderer().type() == "RuleRenderer"
+
+
+def test_de_standaard_van_de_ene_geometriekolom_komt_niet_op_de_andere(project):
+    uitkomst = zet_op(project, own_styles={("perceel", "begrenzing"): rood()})
+    lagen = per_sleutel(project)
+    assert uitkomst.own_style == ("perceel|begrenzing|",) and uitkomst.own_style_failed == ()
+    assert "rood" in lagen["perceel|begrenzing|"].styleManager().styles()
+    assert "rood" not in lagen["perceel|geometry|"].styleManager().styles()
+
+
+def test_een_laag_buiten_motomo_data_krijgt_de_eigen_standaard_niet(project):
+    elders = qgz_van(qgs_van(ZONDER_WHEN).replace('"motomo_data"."pand_actueel" (', '"werk"."pand_actueel" ('))
+    uitkomst = zet_op(project, elders, own_styles={("pand_actueel", "geometrie"): rood()})
+    assert PAND in uitkomst.added
+    assert uitkomst.own_style == () and uitkomst.own_style_failed == ()
+    assert per_sleutel(project)[PAND].styleManager().styles() == PAND_STIJLEN
+
+
+def test_een_laag_die_er_al_staat_wordt_niet_aangeraakt(project):
+    zet_op(project)
+    uitkomst = zet_op(project, own_styles={("pand_actueel", "geometrie"): rood()})
+    assert uitkomst.own_style == () and uitkomst.own_style_failed == ()
+    assert per_sleutel(project)[PAND].styleManager().styles() == PAND_STIJLEN
+
+
+def test_zonder_eigen_standaarden_verandert_er_niets(project):
+    uitkomst = zet_op(project, own_styles={})
+    assert uitkomst.own_style == () and uitkomst.own_style_failed == ()
+    assert per_sleutel(project)[PAND].styleManager().styles() == PAND_STIJLEN
 
 
 def test_zonder_eigen_tekenvolgorde_blijft_die_uit_en_volgt_de_boom_het_bronproject(project):

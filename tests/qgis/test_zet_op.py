@@ -9,7 +9,7 @@ from fakes import json_response
 from qgis.core import QgsApplication, QgsCoordinateReferenceSystem, QgsProject, QgsVectorLayer
 from qgis.gui import QgsLayerTreeMapCanvasBridge, QgsMapCanvas
 from qgis.PyQt.QtCore import QCoreApplication
-from test_layers import met_extra_laag
+from test_layers import met_extra_laag, qml_met_kleur
 from test_projects_tab import (
     BASIS,
     ENTITEITEN,
@@ -735,3 +735,120 @@ def test_de_melding_noemt_herstelde_lagen(monkeypatch):
     monkeypatch.setattr(layers, "_herstel", lambda kapot, *a: (("meetpunt|geometrie|", "perceel|geometry|"), (), ()))
     zet_op(o, aantal_meldingen=2)
     assert o.succes[-1] == "2 lagen hersteld"
+
+
+# -- de eigen standaardstijl (motomoio/core#4780) -------------------------------------------------------------
+
+PAND = "pand_actueel|geometrie|"
+MISLUKT_EEN = "De eigen stijl van 1 laag kon niet worden gelezen; die laag heeft de stijl van motomo."
+
+
+def eigen_stijlen(monkeypatch, standaarden, bereikbaar=True):
+    """De database is te bereiken en `read_own_defaults` geeft deze standaarden (of gooit deze fout); onthoudt in
+    welke thread hij liep."""
+    threads = []
+
+    def read_own_defaults(qgz, authcfg):
+        threads.append(threading.current_thread())
+        if isinstance(standaarden, BaseException):
+            raise standaarden
+        return standaarden
+
+    uitkomst = met_tabellen(ALLE_TABELLEN) if bereikbaar else layers.DatabaseCheck(False, connection=VERBINDING)
+    monkeypatch.setattr(layers, "check_database", lambda qgz, authcfg: uitkomst)
+    monkeypatch.setattr(layers, "read_own_defaults", read_own_defaults)
+    return threads
+
+
+def rood(qml=None):
+    return {("pand_actueel", "geometrie"): layers.OwnStyle("rood", qml or qml_met_kleur("#ff0000"))}
+
+
+def pand():
+    return next(la for la in motomo_lagen() if la.customProperty(layers.KEY_PROPERTY) == PAND)
+
+
+def test_zonder_database_leest_een_test_geen_eigen_standaarden(monkeypatch):
+    def verbinden(qgz, authcfg):
+        raise AssertionError("een test zonder database mag niet verbinden")
+
+    monkeypatch.setattr(layers, "_database", verbinden)
+    assert layers.read_own_defaults(ZONDER_WHEN, "bestaat-niet") == {}  # conftest vervangt hem
+
+
+def test_zet_op_geeft_de_laag_de_eigen_standaard_en_noemt_hem_in_de_melding(monkeypatch):
+    threads = eigen_stijlen(monkeypatch, rood())
+    o = ZetOpOpzet()
+    o.laad()
+    zet_op(o)
+    tekst = "9 lagen toegevoegd; 1 laag met je eigen stijl."
+    assert o.succes == [tekst] and o.meldingen == []
+    assert o.tab.regel.text() == tekst
+    assert pand().styleManager().currentStyle() == "rood"
+    assert threads and all(t is not threading.main_thread() for t in threads)
+
+
+def test_zonder_eigen_standaard_is_de_melding_als_voorheen(monkeypatch):
+    eigen_stijlen(monkeypatch, {})
+    o = ZetOpOpzet()
+    o.laad()
+    zet_op(o)
+    assert o.succes == ["9 lagen toegevoegd"] and o.meldingen == []
+
+
+def test_een_eigen_stijl_die_niet_te_lezen_is_laat_zet_op_slagen_met_een_waarschuwing(monkeypatch):
+    eigen_stijlen(monkeypatch, rood("<geen qml"))
+    o = ZetOpOpzet()
+    o.laad()
+    zet_op(o)
+    assert o.meldingen == [f"9 lagen toegevoegd. {MISLUKT_EEN}"] and o.succes == []
+    assert len(motomo_lagen()) == 9
+    assert pand().styleManager().currentStyle() == "Pand standaard"
+
+
+def test_een_fout_bij_het_lezen_van_de_standaarden_laat_zet_op_slagen(monkeypatch):
+    eigen_stijlen(monkeypatch, RuntimeError("geheim"))
+    logboek = []
+    QgsApplication.messageLog().messageReceived[str, str, "Qgis::MessageLevel"].connect(
+        lambda tekst, tag, niveau: logboek.append(tekst)
+    )
+    o = ZetOpOpzet()
+    o.laad()
+    zet_op(o)
+    assert o.succes == ["9 lagen toegevoegd"] and o.meldingen == []
+    assert len(motomo_lagen()) == 9
+    assert "Eigen stijlen lezen: RuntimeError" in logboek
+    assert not any("geheim" in tekst for tekst in logboek + [o.tab.regel.text()])
+
+
+def test_bij_een_onbereikbare_database_worden_de_standaarden_niet_gelezen(monkeypatch):
+    threads = eigen_stijlen(monkeypatch, rood(), bereikbaar=False)
+    o = ZetOpOpzet()
+    o.laad()
+    zet_op(o)
+    assert o.meldingen == [projects_tab.ONBEREIKBAAR]
+    assert threads == []
+
+
+def uitkomst_met(**kw):
+    return layers.ImportResult(("a", "b", "c"), (), (), **kw)
+
+
+def test_de_tekst_telt_de_lagen_met_een_eigen_stijl():
+    assert (
+        projects_tab.zet_op_tekst(uitkomst_met(own_style=("a", "b")), {})
+        == "3 lagen toegevoegd; 2 lagen met je eigen stijl."
+    )
+    assert projects_tab.zet_op_tekst(uitkomst_met(), {}) == "3 lagen toegevoegd"
+
+
+def test_de_tekst_noemt_eigen_stijlen_die_niet_te_lezen_waren_na_de_rest():
+    twee = "De eigen stijl van 2 lagen kon niet worden gelezen; die lagen hebben de stijl van motomo."
+    assert projects_tab.zet_op_tekst(uitkomst_met(own_style_failed=("a", "b")), {}) == f"3 lagen toegevoegd. {twee}"
+    beide = uitkomst_met(own_style=("c",), own_style_failed=("a",), missing_table=("d",))
+    assert projects_tab.zet_op_tekst(beide, {"d": "Drones"}) == (
+        "3 lagen toegevoegd; 1 overgeslagen omdat de data nog niet in je database staat: Drones; "
+        f"1 laag met je eigen stijl. {MISLUKT_EEN}"
+    )
+    assert projects_tab.mislukt(uitkomst_met(own_style_failed=("a",)))
+    assert not projects_tab.mislukt(uitkomst_met(own_style=("a",)))

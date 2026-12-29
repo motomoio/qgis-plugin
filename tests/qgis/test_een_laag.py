@@ -19,8 +19,11 @@ from test_projects_tab import (
 from test_zet_op import (
     ZetOpOpzet,
     ZetOpRoutes,
+    eigen_stijlen,
     motomo_lagen,
+    pand,
     qgz_antwoord,
+    rood,
     schoon_project,  # noqa: F401 - autouse: hoofdwachtwoord en een schoon project
     zet_op,
 )
@@ -474,3 +477,11 @@ def test_ontbrekend_en_ongeldig_samen_geeft_een_knop_die_zegt_wat_hij_doet(monke
     o.tab._lagen_bijwerken()
     assert knop(o, "pand").text() == projects_tab.TOEVOEGEN
     assert knop(o, "pand").toolTip() == projects_tab.TOEVOEGEN_EN_HERSTEL_TIP
+
+
+def test_toevoegen_geeft_de_laag_de_eigen_standaard_en_noemt_hem(monkeypatch):
+    eigen_stijlen(monkeypatch, rood())
+    o = opzet()
+    klik(o, "pand")
+    assert o.succes == ["Pand: 2 lagen toegevoegd; 1 laag met je eigen stijl."] and o.meldingen == []
+    assert pand().styleManager().currentStyle() == "rood"
