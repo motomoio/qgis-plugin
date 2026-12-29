@@ -36,18 +36,19 @@ def lagen_zonder_database(request):
     """De meeste tests hebben geen database: hun lagen zijn ongeldig (host `.example` of `.invalid`) en de controle
     van de database zou mislukken. Ze kijken naar de boom, de stijl, de bron en de meldingen. Daarom telt hier elke
     laag als geldig en controleert Zet op de database niet (`check_database` geeft None, zoals na een onverwachte
-    fout). Een test met `@pytest.mark.echte_lagen` krijgt het echte gedrag. Zonder `monkeypatch`, om dezelfde reden als
-    `eigen_pg_map`."""
+    fout) en leest hij er geen eigen standaardstijlen uit (`read_own_defaults` geeft niets). Een test met
+    `@pytest.mark.echte_lagen` krijgt het echte gedrag. Zonder `monkeypatch`, om dezelfde reden als `eigen_pg_map`."""
     if request.node.get_closest_marker("echte_lagen"):
         yield
         return
     from motomo.core import layers
 
-    geldig, controle = layers.is_valid, layers.check_database
+    geldig, controle, standaarden = layers.is_valid, layers.check_database, layers.read_own_defaults
     layers.is_valid = lambda laag: True
     layers.check_database = lambda qgz, authcfg: None
+    layers.read_own_defaults = lambda qgz, authcfg: {}
     yield
-    layers.is_valid, layers.check_database = geldig, controle
+    layers.is_valid, layers.check_database, layers.read_own_defaults = geldig, controle, standaarden
 
 
 class Spion(QgsCredentials):

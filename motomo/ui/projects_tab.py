@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import html
 import threading
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from typing import Callable
 from urllib.parse import quote
@@ -181,6 +181,12 @@ REDEN_GEEN_TABEL = "de data staat nog niet in je database"
 REDEN_ONGELDIG = "QGIS kon de laag niet laden (zie het logboek)"
 REDEN_LAADT_NIET = "de laag staat er nog maar laadt niet"
 AFGEBROKEN = "Zet op in QGIS is afgebroken; er is niets veranderd."
+EIGEN_STIJL_EEN = "1 laag met je eigen stijl"
+EIGEN_STIJL_MEER = "{n} lagen met je eigen stijl"
+EIGEN_STIJL_MISLUKT_EEN = "De eigen stijl van 1 laag kon niet worden gelezen; die laag heeft de stijl van motomo."
+EIGEN_STIJL_MISLUKT_MEER = (
+    "De eigen stijl van {n} lagen kon niet worden gelezen; die lagen hebben de stijl van motomo."
+)
 HERSTELLEN = "Herstellen"
 LOSKOPPELEN = "Loskoppelen…"
 LOSKOPPELEN_TIP = "Haal {entiteit} uit {project}. Eerst zie je wat er uit de catalogus van je organisatie verdwijnt."
@@ -230,6 +236,7 @@ def mislukt(uitkomst: layers.ImportResult) -> bool:
         or uitkomst.unreachable
         or uitkomst.still_invalid
         or uitkomst.still_missing_table
+        or uitkomst.own_style_failed
     )
 
 
@@ -264,13 +271,17 @@ def overgeslagen_tekst(uitkomst: layers.ImportResult, namen: dict[str, str]) -> 
 
 def zet_op_tekst(uitkomst: layers.ImportResult, namen: dict[str, str], weggehaald: bool = False) -> str:
     """De uitkomst van Zet op: "2 lagen toegevoegd; 1 hersteld; 1 overgeslagen omdat de data nog niet in je database
-    staat: Drones." Zonder iets bijzonders als voorheen (`lagen_toegevoegd`)."""
+    staat: Drones." Zonder iets bijzonders als voorheen (`lagen_toegevoegd`). Kregen nieuwe lagen de eigen
+    standaardstijl, dan staat erbij hoeveel; een eigen stijl die niet te lezen was, komt als zin erachter."""
     if uitkomst.unreachable:
         return ONBEREIKBAAR
     delen = [f"{len(uitkomst.repaired)} hersteld"] if uitkomst.added and uitkomst.repaired else []
     overgeslagen = overgeslagen_tekst(uitkomst, namen)
     if overgeslagen:
         delen.append(overgeslagen)
+    if uitkomst.own_style:
+        n = len(uitkomst.own_style)
+        delen.append(EIGEN_STIJL_EEN if n == 1 else EIGEN_STIJL_MEER.format(n=n))
     if uitkomst.added:
         kop = lagen_toegevoegd(len(uitkomst.added))
     elif uitkomst.repaired:
@@ -279,7 +290,12 @@ def zet_op_tekst(uitkomst: layers.ImportResult, namen: dict[str, str], weggehaal
         kop = "Geen lagen toegevoegd"
     else:
         return lagen_toegevoegd(0, weggehaald)
-    return f"{kop}; {'; '.join(delen)}." if delen else kop
+    tekst = f"{kop}; {'; '.join(delen)}." if delen else kop
+    if uitkomst.own_style_failed:
+        n = len(uitkomst.own_style_failed)
+        zin = EIGEN_STIJL_MISLUKT_EEN if n == 1 else EIGEN_STIJL_MISLUKT_MEER.format(n=n)
+        tekst = f"{tekst} {zin}" if tekst.endswith(".") else f"{tekst}. {zin}"
+    return tekst
 
 
 def entiteit_tekst(titel: str, uitkomst: layers.ImportResult, namen: dict[str, str]) -> str:
@@ -287,7 +303,7 @@ def entiteit_tekst(titel: str, uitkomst: layers.ImportResult, namen: dict[str, s
     if not mislukt(uitkomst):
         if uitkomst.repaired and not uitkomst.added:
             return f"{titel}: {lagen_hersteld(len(uitkomst.repaired))}"
-        if uitkomst.added and uitkomst.repaired:
+        if uitkomst.added and (uitkomst.repaired or uitkomst.own_style):
             return f"{titel}: {zet_op_tekst(uitkomst, namen)}"
         return entiteit_toegevoegd(titel, len(uitkomst.added))
     if uitkomst.added or uitkomst.repaired:
@@ -1218,17 +1234,26 @@ class ProjectsTab(QWidget):
             return None
 
     def _database_controleren(self, project: Project, authcfg: str, qgz: bytes, only, entiteit: str | None) -> None:
-        """In een taak: kan de login de database bereiken en welke tabellen staan erin (`layers.check_database`). Een
-        database die niet antwoordt houdt zo de taak vast en niet QGIS. Zet op blijft tot het eind bezig."""
+        """In een taak: kan de login de database bereiken en welke tabellen staan erin (`layers.check_database`), en
+        welke lagen hebben een eigen standaardstijl (`layers.read_own_defaults`). Een database die niet antwoordt
+        houdt zo de taak vast en niet QGIS. Zet op blijft tot het eind bezig. De eigen stijlen laten Zet op nooit
+        mislukken: gaat het lezen onverwacht fout, dan krijgen de lagen de stijl van motomo."""
         self.zet_op_bezig = True
 
         def werk(task: QgsTask):
             controle = layers.check_database(qgz, authcfg)
+            eigen: dict[tuple[str, str], layers.OwnStyle] = {}
+            leesfout = ""
+            if controle is not None and controle.reachable and not task.isCanceled():
+                try:
+                    eigen = layers.read_own_defaults(qgz, authcfg)
+                except Exception as fout:  # noqa: BLE001 - zie de docstring; alleen de soort fout gaat het logboek in
+                    leesfout = type(fout).__name__
             if task.isCanceled():
                 raise _Afgebroken()
-            return controle
+            return controle, eigen, leesfout  # een tupel: een leeg resultaat komt niet door TaakBeheer
 
-        def klaar(fout: BaseException | None, controle) -> None:
+        def klaar(fout: BaseException | None, resultaat) -> None:
             self.zet_op_bezig = False
             try:
                 if fout is not None:
@@ -1242,10 +1267,13 @@ class ProjectsTab(QWidget):
                         )
                         self._actie_mislukt(project, ZET_OP_MISLUKT)
                     return
+                controle, eigen, leesfout = resultaat
+                if leesfout:
+                    QgsMessageLog.logMessage(f"Eigen stijlen lezen: {leesfout}", "motomo", Qgis.MessageLevel.Warning)
                 if entiteit is None:
-                    self._opzetten_in_project(project, authcfg, qgz, only, controle)
+                    self._opzetten_in_project(project, authcfg, qgz, only, controle, eigen)
                 else:
-                    self._entiteit_opzetten(project, authcfg, qgz, entiteit, controle)
+                    self._entiteit_opzetten(project, authcfg, qgz, entiteit, controle, eigen)
             finally:
                 self._knoppen_bijwerken()
 
@@ -1257,7 +1285,13 @@ class ProjectsTab(QWidget):
         self._actie_mislukt(project, zet_op_foutmelding(fout))
 
     def _importeer(
-        self, project: Project, authcfg: str, qgz: bytes, only, controle: layers.DatabaseCheck | None
+        self,
+        project: Project,
+        authcfg: str,
+        qgz: bytes,
+        only,
+        controle: layers.DatabaseCheck | None,
+        eigen: Mapping[tuple[str, str], layers.OwnStyle],
     ) -> layers.ImportResult | None:
         """Op de hoofdthread: dit raakt QgsProject en de lagenboom. None na een fout (die is dan al gemeld)."""
         try:
@@ -1271,15 +1305,22 @@ class ProjectsTab(QWidget):
                     only,
                     entities=self._entiteiten,
                     database=controle,
+                    own_styles=eigen,
                 )
         except Exception as fout:  # noqa: BLE001 - elke fout wordt een melding, nooit een traceback in QGIS
             self._importfout(project, fout)
             return None
 
     def _opzetten_in_project(
-        self, project: Project, authcfg: str, qgz: bytes, only, controle: layers.DatabaseCheck | None
+        self,
+        project: Project,
+        authcfg: str,
+        qgz: bytes,
+        only,
+        controle: layers.DatabaseCheck | None,
+        eigen: Mapping[tuple[str, str], layers.OwnStyle],
     ) -> None:
-        uitkomst = self._importeer(project, authcfg, qgz, only, controle)
+        uitkomst = self._importeer(project, authcfg, qgz, only, controle, eigen)
         if uitkomst is None:
             return
         self._opnieuw[project.id] = uitkomst.offered_again
@@ -1294,7 +1335,13 @@ class ProjectsTab(QWidget):
         self._afronden(project, tekst, uitkomst)
 
     def _entiteit_opzetten(
-        self, project: Project, authcfg: str, qgz: bytes, naam: str, controle: layers.DatabaseCheck | None
+        self,
+        project: Project,
+        authcfg: str,
+        qgz: bytes,
+        naam: str,
+        controle: layers.DatabaseCheck | None,
+        eigen: Mapping[tuple[str, str], layers.OwnStyle],
     ) -> None:
         """Alleen de lagen uit het .qgz op een gevulde tabel van deze entiteit (haar eigen tabel en gevulde
         aspecttabellen), ook als de gebruiker ze eerder weghaalde."""
@@ -1312,7 +1359,7 @@ class ProjectsTab(QWidget):
             self._actie_mislukt(project, GEEN_LAAG_VOOR.format(titel))
             return
         weg = set(layers.removed_keys(QgsProject.instance(), project.id))
-        uitkomst = self._importeer(project, authcfg, qgz, sleutels, controle)
+        uitkomst = self._importeer(project, authcfg, qgz, sleutels, controle, eigen)
         if uitkomst is None:
             return
         # De tellingen van Zet op bijhouden: weggehaalde lagen telden als "terugzetten", de rest als nieuw.

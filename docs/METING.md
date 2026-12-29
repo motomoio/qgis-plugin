@@ -371,6 +371,39 @@ uit het projectbestand en terug naar de service-bron kostte elk 0,000 tot 0,003 
 in geen van de gevallen. Bij een database die niet antwoordt zou het terugzetten zo lang duren als de time-out; de
 plugin zet de bron daarom alleen opnieuw na een controle die de tabel zag.
 
+## Eigen standaard bij Zet op (2026-12-29, motomoio/core#4780)
+
+Gemeten in `qgis/qgis:3.44.16` en `qgis/qgis:4.4.0`, tegen de PostGIS van `scripts/ci/postgis-tls.sh` met de stijlopslag
+van een klantdatabase (`scripts/ci/stijlen.sql`: `motomo_stijlen.layer_styles` met rijbeveiliging en de view
+`public.layer_styles`). De login `schrijver` heeft voor `motomo_data.perceel` (`geometry`) een stijl "rood" met
+`useasdefault`: een effen vulling `#ff0000`. De plugin leest als `meting`, die alleen leest. Zet op met het
+referentieproject; in beide versies hetzelfde:
+
+| plugin | actieve stijl van Perceel | stijlen op de laag | vulling |
+| --- | --- | --- | --- |
+| 0.1.12 (vóór) | `standaard` | `standaard`, `status` | `#c80000`, uit het project van motomo |
+| deze wijziging (na) | `rood` | `rood`, `standaard`, `status` | `#ff0000`, de eigen standaard |
+
+Vóór deze wijziging kreeg de laag dus de stijl uit het project van motomo, ook als de database een eigen standaard
+had: de lagen komen uit het projectbestand en QGIS laadt daarbij geen standaardstijl uit de database. Dat was uit de
+code afgeleid en is hiermee gemeten. De test die dit vasthoudt is `tests/qgis/test_eigen_stijl.py`
+(`test_zet_op_met_eigen_standaard`), in de CI-job `herverbinden`.
+
+Wat de meting verder liet zien:
+
+- `executeSql` van de PostgreSQL-provider geeft een `timestamp` als `QDateTime` en een NULL als `QVariant`, niet als
+  tekst of `None`. Als tekst sorteert een `QDateTime` fout (september na december). De query geeft `update_time`
+  daarom als tekst van vaste breedte (`to_char`).
+- `importNamedStyle` zet de eigenschappen uit de QML op de laag, ook als de stijlsoort "eigenschappen"
+  (`CustomProperties`) is uitgesloten. QGIS schrijft de eigenschappen van de laag mee in de QML die het in
+  `layer_styles` bewaart, dus een stijl die op een laag van motomo is gemaakt, draagt `motomo/project` en `motomo/key`
+  van die laag. De plugin zet daarom eerst de eigen stijl en daarna zijn eigen eigenschappen.
+- Een QML voor punten op een vlakkenlaag weigert `importNamedStyle` (`False`); de laag houdt dan de stijl van motomo.
+- `QgsMapLayerStyleManager.styles()` geeft de namen op alfabet, niet in de volgorde van toevoegen.
+
+Niet gemeten: QGIS-desktop tegen een echte klantdatabase, en wat het stijlmenu van de laag in het venster laat zien
+(de images draaien zonder QGIS-venster).
+
 ## Open
 
 - **QGIS op Windows** (installer): niet gemeten. Te proberen zonder `PGSSLROOTCERT` in de omgeving: geeft "Zet op in
