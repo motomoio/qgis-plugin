@@ -9,9 +9,11 @@ from dataclasses import dataclass
 from typing import Literal
 
 # Alleen stijlen op tabellen in motomo_data: dat zijn de lagen die de plugin kent. De QML zit er
-# bewust niet in; die wordt pas gelezen voor de rijen die nodig zijn.
+# bewust niet in; die wordt pas gelezen voor de rijen die nodig zijn. `update_time` komt als tekst
+# van vaste breedte: QGIS geeft een timestamp als QDateTime, en die is als tekst niet te sorteren.
 STIJLEN_SQL = (
-    "select id, f_table_name, f_geometry_column, stylename, useasdefault, owner, update_time, "
+    "select id, f_table_name, f_geometry_column, stylename, useasdefault, owner, "
+    "coalesce(to_char(update_time, 'YYYY-MM-DD HH24:MI:SS.US'), ''), "
     "owner = current_user from public.layer_styles where f_table_schema = 'motomo_data'"
 )
 _KOLOMMEN = 8
@@ -34,7 +36,8 @@ class Stijl:
 
 def uit_rijen(rijen: Iterable[Sequence[object]]) -> tuple[Stijl, ...]:
     """De rijen van `STIJLEN_SQL` als stijlen. Een rij met te weinig kolommen of een `id` dat
-    geen geheel getal is, wordt overgeslagen."""
+    geen geheel getal is, wordt overgeslagen. Een NULL is geen tekst (QGIS geeft een QVariant) en
+    wordt een lege tekst."""
     stijlen = []
     for rij in rijen:
         if len(rij) < _KOLOMMEN:
@@ -45,16 +48,20 @@ def uit_rijen(rijen: Iterable[Sequence[object]]) -> tuple[Stijl, ...]:
         stijlen.append(
             Stijl(
                 id=id_,
-                tabel=str(tabel),
-                geometriekolom=str(kolom),
-                naam=str(naam),
+                tabel=_tekst(tabel),
+                geometriekolom=_tekst(kolom),
+                naam=_tekst(naam),
                 standaard=standaard is True,
-                eigenaar=str(eigenaar),
+                eigenaar=_tekst(eigenaar),
                 bijgewerkt=str(bijgewerkt),
                 van_mij=van_mij is True,
             )
         )
     return tuple(stijlen)
+
+
+def _tekst(waarde: object) -> str:
+    return waarde if isinstance(waarde, str) else ""
 
 
 def herkomst(stijl: Stijl) -> Herkomst:

@@ -53,3 +53,9 @@ def test_per_geometriekolom():
 
 def test_kapotte_rij_overgeslagen():
     assert uit_rijen([[1, "pand"], rij("x", "pand", "geometrie", "a", True, "ik", "t", True)]) == ()
+
+
+def test_een_lege_waarde_wordt_lege_tekst():
+    # Een NULL uit de database is geen tekst (QGIS geeft een QVariant); hij mag niet als naam op een laag komen.
+    (stijl,) = uit_rijen([rij(7, "pand", "geometrie", object(), True, object(), "t", None)])
+    assert (stijl.naam, stijl.eigenaar, stijl.van_mij) == ("", "", False)

@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Een PostGIS met TLS in de QGIS-container zelf, voor tests/qgis/test_herverbinden.py in CI (job `herverbinden`).
-#   MOTOMO_TEST_PG_WACHTWOORD=<wegwerp> MOTOMO_TEST_PG_BEHEER=<wegwerp> scripts/ci/postgis-tls.sh
+#   MOTOMO_TEST_PG_WACHTWOORD=<wegwerp> MOTOMO_TEST_PG_BEHEER=<wegwerp> MOTOMO_TEST_PG_SCHRIJVER=<wegwerp> \
+#     scripts/ci/postgis-tls.sh
 # Als root, in qgis/qgis (Ubuntu): PostgreSQL 18 en PostGIS uit apt (geen extra image), een eigen CA waarvan de
 # server een certificaat voor `localhost` krijgt, die CA in de systeemopslag (zoals meet-herverbinden.sh), en de
-# database `klant` met de tabellen van het referentieproject en een login `meting` die alleen leest. Daarna:
+# database `klant` met de tabellen van het referentieproject en een login `meting` die alleen leest. Ook de stijlopslag
+# (`stijlen.sql`) met de logins `vuller` (zet de stijlen van motomo erin) en `schrijver` (een collega met schrijfrecht),
+# voor tests/qgis/test_eigen_stijl.py. Daarna:
 #   MOTOMO_TEST_PG=localhost python3 -m pytest tests/qgis/test_herverbinden.py
 set -euo pipefail
 
-: "${MOTOMO_TEST_PG_WACHTWOORD:?}" "${MOTOMO_TEST_PG_BEHEER:?}"
+: "${MOTOMO_TEST_PG_WACHTWOORD:?}" "${MOTOMO_TEST_PG_BEHEER:?}" "${MOTOMO_TEST_PG_SCHRIJVER:?}"
+HIER=$(cd "$(dirname "$0")" && pwd)
 BIN=/usr/lib/postgresql/18/bin
 DATA=/var/lib/motomo-ci-pg
 CERTS=/etc/motomo-ci-pg
@@ -57,5 +61,18 @@ INSERT INTO motomo_data.meetpunt VALUES ('m1', 'peil', 'SRID=4326;POINT(5.12005 
 INSERT INTO motomo_data.perceel__eigendom VALUES ('p1', 1, '2'), ('p1', 2, '10');
 GRANT USAGE ON SCHEMA motomo_data TO meting;
 GRANT SELECT ON ALL TABLES IN SCHEMA motomo_data TO meting;
+SQL
+# De stijlopslag komt via stdin: de gebruiker postgres hoeft de map van de repo niet te kunnen lezen.
+psql "-d klant" <"$HIER/stijlen.sql"
+psql "-d klant" <<SQL
+CREATE ROLE motomo_schrijven;
+GRANT USAGE ON SCHEMA motomo_stijlen TO motomo_schrijven, meting;
+GRANT SELECT, INSERT, UPDATE, DELETE ON motomo_stijlen.layer_styles, public.layer_styles TO motomo_schrijven;
+GRANT USAGE ON SEQUENCE motomo_stijlen.layer_styles_id_seq TO motomo_schrijven;
+CREATE ROLE vuller LOGIN PASSWORD '$MOTOMO_TEST_PG_BEHEER' IN ROLE motomo_schrijven;
+CREATE ROLE schrijver LOGIN PASSWORD '$MOTOMO_TEST_PG_SCHRIJVER' IN ROLE motomo_schrijven;
+GRANT USAGE ON SCHEMA motomo_data TO schrijver;
+GRANT SELECT ON ALL TABLES IN SCHEMA motomo_data TO schrijver;
+GRANT SELECT ON motomo_stijlen.layer_styles, public.layer_styles TO meting;
 SQL
 echo "PostGIS met TLS draait op localhost:5432"

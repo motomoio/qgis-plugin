@@ -42,13 +42,14 @@ from qgis.core import (
     QgsMessageLog,
     QgsProject,
     QgsProviderConnectionException,
+    QgsProviderMetadata,
     QgsProviderRegistry,
     QgsReadWriteContext,
 )
 from qgis.PyQt.QtXml import QDomDocument, QDomElement
 
 from ..api.catalog import DbLogin, Entity
-from . import tls
+from . import stijlen, tls
 
 PROJECT_PROPERTY = "motomo/project"
 KEY_PROPERTY = "motomo/key"
@@ -116,6 +117,14 @@ class DatabaseCheck:
     # De database die gecontroleerd is: (host, poort, database, service) uit de bron van het project. De tabelcontrole
     # geldt alleen voor lagen op diezelfde database.
     connection: tuple[str, str, str, str] = ("", "", "", "")
+
+
+@dataclass(frozen=True)
+class OwnStyle:
+    """Een eigen of collega-stijl uit `public.layer_styles` die de standaard van een laag is, met zijn QML."""
+
+    name: str
+    qml: str
 
 
 @dataclass(frozen=True)
@@ -280,6 +289,12 @@ TABELLEN_SQL = (
     "AND has_any_column_privilege(c.oid, 'SELECT')"  # ook een tabel waarop de login alleen kolomrechten heeft
 )
 VERBINDING_SQL = "SELECT 1"
+# De QML van de standaarden die niet van motomo zijn (`stijlen.herkomst`), in één keer en zonder parameters. Welke
+# rij voor welke laag telt, beslist `stijlen.eigen_standaarden`; hier wordt alleen op id opgezocht.
+STANDAARD_QML_SQL = (
+    "select id, styleqml from public.layer_styles where f_table_schema = 'motomo_data' and useasdefault "
+    "and (owner = current_user or coalesce(stylename, '') not like 'motomo: %')"
+)
 
 
 def check_database(qgz: bytes, authcfg: str) -> DatabaseCheck | None:
@@ -290,12 +305,10 @@ def check_database(qgz: bytes, authcfg: str) -> DatabaseCheck | None:
     hoofdthread. Lukt verbinden niet: `reachable=False`. Lukt verbinden wel maar de tabellenquery niet: `tables=None`
     (onbekend). None als het project geen PostgreSQL-laag op een tabel heeft of QGIS geen PostgreSQL-provider heeft.
     De fouttekst van QGIS noemt alleen de service en het id van de auth-configuratie, nooit de login."""
-    bron = next((b.datasource for b in _lees(qgz) if _op_tabel(b)), None)
-    provider = QgsProviderRegistry.instance().providerMetadata("postgres")
-    if bron is None or provider is None:
+    doel = _database(qgz, authcfg)
+    if doel is None:
         return None
-    waar = _verbinding(bron)
-    verbinding = QgsDataSourceUri(_met_authcfg(bron, authcfg, tls.service_for(authcfg))).connectionInfo(False)
+    provider, verbinding, waar = doel
     try:
         db = provider.createConnection(verbinding, {})
         db.executeSql(VERBINDING_SQL)
@@ -306,6 +319,44 @@ def check_database(qgz: bytes, authcfg: str) -> DatabaseCheck | None:
     except QgsProviderConnectionException:
         return DatabaseCheck(True, None, waar)
     return DatabaseCheck(True, frozenset((str(r[0]), str(r[1])) for r in rijen if len(r) >= 2), waar)
+
+
+def _database(qgz: bytes, authcfg: str) -> tuple[QgsProviderMetadata, str, tuple[str, str, str, str]] | None:
+    """De database van de eerste PostgreSQL-laag op een tabel: de provider, de verbinding zoals de lagen gaan verbinden
+    (dezelfde service en `authcfg`, `_met_authcfg`) en waar hij staat (`_verbinding`). None als het project geen
+    PostgreSQL-laag op een tabel heeft of QGIS geen PostgreSQL-provider heeft."""
+    bron = next((b.datasource for b in _lees(qgz) if _op_tabel(b)), None)
+    provider = QgsProviderRegistry.instance().providerMetadata("postgres")
+    if bron is None or provider is None:
+        return None
+    verbinding = QgsDataSourceUri(_met_authcfg(bron, authcfg, tls.service_for(authcfg))).connectionInfo(False)
+    return provider, verbinding, _verbinding(bron)
+
+
+def read_own_defaults(qgz: bytes, authcfg: str) -> dict[tuple[str, str], OwnStyle]:
+    """Buiten de hoofdthread, verbonden zoals `check_database`: per laag (tabel, geometriekolom) in `motomo_data` de
+    eigen of collega-stijl die in `public.layer_styles` de standaard is, met zijn QML (`stijlen.eigen_standaarden`).
+    Leeg als er geen is, als de database geen `public.layer_styles` heeft of de login hem niet mag lezen, als verbinden
+    niet lukt en als het project geen PostgreSQL-laag op een tabel heeft: dat is geen fout, de lagen houden dan de stijl
+    van motomo. Een standaard zonder QML telt niet. De QML wordt alleen gelezen als er een eigen standaard is."""
+    doel = _database(qgz, authcfg)
+    if doel is None:
+        return {}
+    provider, verbinding, _ = doel
+    try:
+        db = provider.createConnection(verbinding, {})
+        standaarden = stijlen.eigen_standaarden(stijlen.uit_rijen(db.executeSql(stijlen.STIJLEN_SQL)))
+        if not standaarden:
+            return {}
+        qml = {r[0]: r[1] for r in db.executeSql(STANDAARD_QML_SQL) if len(r) >= 2}
+    except QgsProviderConnectionException:
+        return {}
+    uit = {}
+    for sleutel, stijl in standaarden.items():
+        tekst = qml.get(stijl.id)
+        if isinstance(tekst, str) and tekst.strip():  # NULL komt als QVariant, niet als tekst
+            uit[sleutel] = OwnStyle(stijl.naam, tekst)
+    return uit
 
 
 def _op_tabel(b: _Bronlaag) -> bool:
