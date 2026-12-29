@@ -4,6 +4,11 @@ Het formaat volgt [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/); vers
 
 ## 0.1.12
 
+- "Gebied aanpassen…": bij het opslaan stuurt de plugin nu mee welke stand van het project je zag en van welke
+  entiteiten je het verlies van data bevestigde. motomo toetst dat op het moment van schrijven. Wijzigt een collega
+  het project in de seconden tussen de laatste controle van de plugin en het opslaan, of verdwijnt er daardoor meer
+  dan je bevestigde, dan slaat motomo niets op: je ziet het project zoals het nu is, of je bekijkt de gevolgen
+  opnieuw. Voorheen schreef de plugin in dat korte venster over de wijziging van de collega heen.
 - "Nieuw project…": met "Gebieden uit de lijst van motomo" zonder gekozen gebied staat "Aanmaken" nu aan en zegt een
   klik "Kies eerst een gebied uit de lijst: zoek op naam en vink het aan.", net als bij een laag zonder selectie. De
   knop stond uit, zonder melding.

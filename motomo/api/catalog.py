@@ -323,10 +323,11 @@ def area_preview(client: ApiClient, project_id: str, lichaam: bytes) -> Proefsta
 
 
 def patch_area(client: ApiClient, project_id: str, lichaam: bytes) -> Project:
-    """Slaat het gebied van een project op (`PATCH /org-catalog/projects/:id`, scope `catalog:write`) met precies het
-    lichaam van de proefstand. De dienst kent hier geen bevestiging: wat verdwijnt, verdwijnt meteen. Een weigering komt
-    als ApiError. Alleen een 2xx met dit project is een bevestiging; elk ander antwoord is een ApiError met code
-    GEEN_BEVESTIGING (de uitkomst is onbekend)."""
+    """Slaat het gebied van een project op (`PATCH /org-catalog/projects/:id`, scope `catalog:write`) met het lichaam
+    van de aanroeper: het gebied van de proefstand, met `expectedUpdatedAt` en `confirmedLoss` erbij
+    (core/gebied_aanpassen.py, `opslaan_lichaam`). Zonder die velden toetst de dienst niets en verdwijnt wat verdwijnt
+    meteen. Een weigering komt als ApiError. Alleen een 2xx met dit project is een bevestiging; elk ander antwoord is
+    een ApiError met code GEEN_BEVESTIGING (de uitkomst is onbekend)."""
     antwoord, data = _zonder_onleesbaar(client.patch_bytes_naar_dienst, _project_pad(project_id), lichaam)
     project = _project(data) if 200 <= antwoord.status < 300 else None
     if project is None or project.id != project_id or not isinstance(data.get("name"), str):

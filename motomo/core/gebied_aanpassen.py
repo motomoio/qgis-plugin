@@ -6,15 +6,18 @@ en de zinnen na een weigering. Importeert bewust niets uit qgis; het venster sta
 Het huidige gebied komt niet uit de lijst van Mijn projecten (die uren oud kan zijn), maar uit een verse
 `GET /org-catalog/projects/:id` bij het openen (`haal_basis`); `area` en `updatedAt` liggen vast in `Basis`.
 
-Proefstand en opslaan krijgen hetzelfde lichaam `{"area": ...}` (`CatalogProjectPatchDto`,
-`project-area-preview.controller.ts:13`). De plugin legt het één keer vast, bij de proefstand, en stuurt bij het
-opslaan precies die bytes. Het opslaan (`PATCH`) kent geen bevestigingsvlag en toetst niet opnieuw wat er verdwijnt
-(`catalog-project-actions.ts:93-117`); alleen een gelijktijdige wijziging van een ongewijzigd gebied geeft 409
-`AREA_CHANGED` (`catalog-projects.service.ts:282-285`). Daarom haalt de plugin vlak voor het opslaan, in dezelfde
-taak, het project nog eens op (wijkt `area` of `updatedAt` af, dan slaat hij niet op) en vraagt hij de proefstand
-nog eens met dezelfde bytes (is die anders dan wat de gebruiker zag, dan slaat hij niet op). Tussen die controle en
-het schrijven in de dienst blijven enkele seconden over (de dienst haalt bij het opslaan elk vlak opnieuw op, buiten
-zijn slot); dat venster is alleen in de dienst dicht te krijgen.
+De proefstand krijgt het lichaam `{"area": ...}` (`CatalogProjectPatchDto`, `project-area-preview.controller.ts:13`).
+De plugin legt het één keer vast, bij de proefstand; het opslaan (`PATCH`) stuurt precies die bytes voor `area`, met
+twee velden erbij (`opslaan_lichaam`, motomoio/core#4698): `expectedUpdatedAt`, de `updatedAt` van de laatste verse
+lezing, en `confirmedLoss`, de entiteiten die in de getoonde proefstand data verliezen (`[]` als er geen is). De
+dienst toetst beide onder het slot van het schrijven: is het project intussen gewijzigd, dan 409 `PROJECT_CHANGED`;
+verliest er een entiteit die niet in de lijst staat, dan 409 `AREA_LOSES_DATA`. In beide gevallen is er niets
+opgeslagen. Een dienst van vóór backend v0.259.4 kent de velden niet en weigert het opslaan met 400.
+
+De plugin haalt daarnaast vlak voor het opslaan, in dezelfde taak, het project nog eens op (wijkt `area` of
+`updatedAt` af, dan slaat hij niet op) en vraagt hij de proefstand nog eens met dezelfde bytes (is die anders dan wat
+de gebruiker zag, dan slaat hij niet op). Die controle vangt ook wat de dienst niet toetst: een proefstand die anders
+is zonder dat er meer verdwijnt. Wat er tussen de controle en het schrijven nog verandert, vangt de dienst.
 
 Over de proefstand (`stack/lib/dataset/src/dto/area-preview.ts`): `loses` is per entiteit en zonder kaart berekend.
 Een vlak dat met een andere jaargang terugkomt telt als verlies, en bij een gewijzigd gebied haalt de dienst élk vlak
@@ -335,6 +338,15 @@ def lichaam(gebied: Gebied) -> bytes:
     return data
 
 
+def opslaan_lichaam(data: bytes, updated_at: str, verlies: tuple[str, ...]) -> bytes:
+    """Het lichaam van het opslaan: de bytes van de proefstand (`{"area": ...}`) met erachter `expectedUpdatedAt` en
+    `confirmedLoss`. `area` blijft byte voor byte wat de proefstand kreeg; er wordt niets opnieuw geschreven."""
+    extra = json_lichaam({"expectedUpdatedAt": updated_at, "confirmedLoss": list(verlies)})
+    if not (data.startswith(b'{"area":') and data.endswith(b"}")):
+        raise ValueError("geen lichaam van een proefstand")
+    return data[:-1] + b"," + extra[1:]
+
+
 # -- de gevolgen -----------------------------------------------------------------------------------------------------
 
 
@@ -420,7 +432,8 @@ def opslaan(
     openen: StandVeranderd met het verse project), dan de proefstand nog eens met dezelfde bytes (anders dan wat de
     gebruiker zag: StandVeranderd), dan pas het opslaan met diezelfde bytes, tenzij het venster intussen dichtging
     (Afgebroken). Mislukt een controle, dan ControleMislukt. In al die gevallen is er niets verstuurd dat iets wijzigt.
-    Tussen de laatste controle en het schrijven in de dienst blijven enkele seconden over (zie de moduletekst)."""
+    Het opslaan stuurt de `updatedAt` van de verse lezing en het verlies uit de getoonde proefstand mee
+    (`opslaan_lichaam`): wat er na de controle nog verandert, weigert de dienst met 409 (zie de moduletekst)."""
     if geannuleerd():
         raise Afgebroken()
     try:
@@ -436,7 +449,7 @@ def opslaan(
         raise StandVeranderd(nu)
     if geannuleerd():
         raise Afgebroken()
-    return catalog.patch_area(client, project_id, data)
+    return catalog.patch_area(client, project_id, opslaan_lichaam(data, vers.updated_at, getoond.verdwijnt))
 
 
 # -- de zinnen -------------------------------------------------------------------------------------------------------
@@ -509,8 +522,12 @@ def weigering(fout: BaseException) -> Uitkomst:
         return Uitkomst(ONZEKER, onzeker=True)
     if fout.status == 429:
         return Uitkomst(TE_VEEL)
-    if fout.code == "AREA_CHANGED":
+    if fout.code in ("AREA_CHANGED", "PROJECT_CHANGED"):
         return Uitkomst(ANDER_GEWIJZIGD, vervallen=True, herbouw=True)
+    if fout.code == "AREA_LOSES_DATA":
+        # Onder het slot verliest er meer dan de gebruiker bevestigde: niet herhalen met de lijst van de dienst, maar
+        # de gevolgen opnieuw laten bekijken en opnieuw laten bevestigen.
+        return Uitkomst(VERANDERD, vervallen=True)
     abonnement = fout.code in ABONNEMENT_CODES or (fout.status == 402 and fout.code is None)
     return Uitkomst(met_punt(dienst_tekst(fout, EIGEN_ZIN, GEWEIGERD)) + " " + NIETS_GEWIJZIGD, abonnement=abonnement)
 
