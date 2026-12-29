@@ -263,6 +263,49 @@ def test_een_onverwachte_fout_tussen_de_twee_taken_laat_het_tabblad_niet_bezig(m
     assert not any(LOGIN["username"] in t or WACHTWOORD in t for t in logboek)
 
 
+@pytest.mark.parametrize("fout", [layers.AuthStoreError("De login kon niet worden bewaard."), None])
+@pytest.mark.parametrize("einde", ["uitloggen", "sluiten"])
+def test_uitloggen_of_sluiten_tijdens_het_bewaren_van_de_login_geeft_niets_meer(monkeypatch, einde, fout):
+    """Het venster voor het hoofdwachtwoord heeft een eigen event loop: daarbinnen kan de sessie verlopen."""
+    threads = gelezen(monkeypatch, *RIJEN)
+    logboek = logboek_volgen()
+    o = StijlOpzet()
+    bewaard = []
+
+    def bewaren(login, database_id):
+        if einde == "uitloggen":
+            o.ingelogd = False
+            o.tab.sessie_bijgewerkt()
+        else:
+            o.tab.sluit()
+        bewaard.append(database_id)
+        if fout is not None:
+            raise fout
+        return "abc1234"
+
+    monkeypatch.setattr(layers, "ensure_db_authcfg", bewaren)
+    o.tab.sessie_bijgewerkt()
+    o.tab.vernieuwen()
+    pomp(lambda: bewaard and not o.tab._beheer.taken)
+    assert o.meldingen == [] and threads == [] and regels(o) == []
+    assert not any(t.startswith("Stijlen laden") for t in logboek)
+
+
+def test_een_fout_bij_het_vullen_van_de_lijst_laat_het_tabblad_niet_bezig(monkeypatch):
+    gelezen(monkeypatch, *RIJEN)
+
+    def kapot(rijen):
+        raise RuntimeError("geheim")
+
+    monkeypatch.setattr(stijlen, "per_laag", kapot)
+    logboek = logboek_volgen()
+    o = StijlOpzet()
+    o.laad()
+    assert o.meldingen == [stijlen_tab.LADEN_MISLUKT] and not o.tab.bezig
+    assert o.tab.vernieuw.isEnabled() and o.tab.status.text() == ""
+    assert "Stijlen laden: RuntimeError" in logboek and not any("geheim" in t for t in logboek)
+
+
 def test_uitloggen_tijdens_het_laden_laat_een_lege_lijst_en_geen_late_vulling(monkeypatch):
     wacht, begonnen, klaar = threading.Event(), threading.Event(), threading.Event()
 

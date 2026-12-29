@@ -176,10 +176,17 @@ class StijlenTab(QWidget):
             self._weergeven((), None)
             return
         try:
+            # Kan het venster voor het hoofdwachtwoord openen; daarbinnen kan de sessie verlopen of de plugin sluiten.
             authcfg = layers.ensure_db_authcfg(login, levering.database_id)
+            if self._ingehaald(volgnummer):
+                return
             self._lezen(volgnummer, stijlopslag.verbinding(login, authcfg))
         except Exception as mislukt:  # noqa: BLE001 - elke fout wordt een melding, nooit een traceback in QGIS
-            self._laden_mislukt(mislukt)
+            if not self._ingehaald(volgnummer):
+                self._laden_mislukt(mislukt)
+
+    def _ingehaald(self, volgnummer: int) -> bool:
+        return volgnummer != self._volgnummer or self._beheer.gesloten
 
     def _lezen(self, volgnummer: int, verbinding: str) -> None:
         def werk(task: QgsTask):
@@ -203,10 +210,13 @@ class StijlenTab(QWidget):
         if fout is not None or resultaat is None:
             self._laden_mislukt(fout)
             return
-        (gelezen,) = resultaat
-        lagen = stijlen.per_laag(gelezen.stijlen) if gelezen.beschikbaar else ()
-        self._klaar_met_laden("" if lagen else GEEN_STIJLEN)
-        self._weergeven(lagen, verbinding)
+        try:
+            (gelezen,) = resultaat
+            lagen = stijlen.per_laag(gelezen.stijlen) if gelezen.beschikbaar else ()
+            self._klaar_met_laden("" if lagen else GEEN_STIJLEN)
+            self._weergeven(lagen, verbinding)
+        except Exception as mislukt:  # noqa: BLE001 - QGIS slikt een fout in een terugroep in; dan bleef het bezig
+            self._laden_mislukt(mislukt)
 
     def _laden_mislukt(self, fout: BaseException | None) -> None:
         """Eén melding; een lijst die er al stond blijft staan. Zonder fout is de taak afgebroken: geen melding."""
