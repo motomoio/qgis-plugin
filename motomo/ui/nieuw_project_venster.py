@@ -392,7 +392,7 @@ class NieuwProjectVenster(QDialog):
         self.setWindowTitle(TITEL)
         self._maak = maak
         self.stand = "invullen"
-        self._melding_over_gebied = False  # de melding gaat over het gebied van de laatste klik op Aanmaken
+        self._melding_bij: tuple[int | None, str] | None = None  # zie `_zet_melding`
         self.naam = QLineEdit(self)
         self.naam.setMaxLength(np.NAAM_MAX)  # Qt telt in UTF-16, net als de dienst
         self.naam.setPlaceholderText("Bijvoorbeeld: Wijk Noord")
@@ -446,16 +446,24 @@ class NieuwProjectVenster(QDialog):
     def gekozen_bron(self) -> Gebiedsbron:
         return self.keuze.gekozen_bron() or self.bronnen[0]
 
+    def _gebied_nu(self) -> tuple[int | None, str]:
+        """De gekozen bron en wat die nu zou versturen, in woorden: waaraan te zien is of het gebied veranderde."""
+        bron = self.keuze.gekozen_bron()
+        return self.keuze.gekozen_index(), bron.samenvatting() if bron is not None else ""
+
     def _zet_melding(self, tekst: str, *, over_gebied: bool = False) -> None:
-        self._melding_over_gebied = bool(tekst) and over_gebied
+        # Bij een melding over het gebied: het gebied van dat moment, of None als de melding daar niet over gaat.
+        self._melding_bij = self._gebied_nu() if tekst and over_gebied else None
         self.melding.setText(tekst)
         self.melding.setVisible(bool(tekst))
 
     def _gebied_veranderd(self) -> None:
-        """De bron, de selectie, het kaartbeeld of de lijst veranderde. Een melding over het gebied van de vorige klik
-        ("Selecteer eerst…") geldt dan niet meer; een melding over de naam of van de dienst blijft staan."""
+        """De bron, de selectie, het kaartbeeld of de lijst gaf een signaal. Een melding over het gebied van de vorige
+        klik ("Selecteer eerst…") geldt niet meer zodra dat gebied anders is; een melding over de naam of van de dienst
+        blijft staan. Een signaal zonder ander gebied (een zoekresultaat, een selectie in een andere laag) laat de
+        melding staan."""
         try:
-            if self._melding_over_gebied and self.stand == "invullen":
+            if self._melding_bij is not None and self.stand == "invullen" and self._gebied_nu() != self._melding_bij:
                 self._zet_melding("")
         finally:
             self._bijwerken()
