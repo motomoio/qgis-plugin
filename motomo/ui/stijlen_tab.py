@@ -312,6 +312,11 @@ class StijlenTab(QWidget):
         if self.bezig or gekozen is None or verbinding is None:
             return
         laag, stijl = gekozen
+        doel = self._doellaag(laag)
+        if doel is None:  # net uit het project gehaald; de timer liep nog niet
+            self._toepassen_bijwerken()
+            return
+        doel_id = doel.id()  # alleen de laag van de klik krijgt de stijl, wat er tijdens het lezen ook verandert
         self._volgnummer += 1
         volgnummer = self._volgnummer
         self._zet_bezig(True)
@@ -320,7 +325,7 @@ class StijlenTab(QWidget):
             return (stijlopslag.lees_qml(verbinding, stijl.id),)  # een tupel: een lege QML komt niet door TaakBeheer
 
         def klaar(fout: BaseException | None, resultaat) -> None:
-            self._qml_klaar(volgnummer, laag, stijl, fout, resultaat)
+            self._qml_klaar(volgnummer, laag, stijl, doel_id, fout, resultaat)
 
         self._beheer.start("motomo: stijl toepassen", werk, klaar)
 
@@ -329,6 +334,7 @@ class StijlenTab(QWidget):
         volgnummer: int,
         laag: stijlen.Laag,
         stijl: stijlen.Stijl,
+        doel_id: str,
         fout: BaseException | None,
         resultaat: tuple[str] | None,
     ) -> None:
@@ -340,15 +346,16 @@ class StijlenTab(QWidget):
                 self._toepassen_mislukt(fout)
                 return
             (qml,) = resultaat
-            self._zet_op_laag(laag, stijl, qml)
+            self._zet_op_laag(laag, stijl, doel_id, qml)
         except Exception as mislukt:  # noqa: BLE001 - QGIS slikt een fout in een terugroep in; dan bleef het stil
             self._toepassen_mislukt(mislukt)
 
-    def _zet_op_laag(self, laag: stijlen.Laag, stijl: stijlen.Stijl, qml: str) -> None:
+    def _zet_op_laag(self, laag: stijlen.Laag, stijl: stijlen.Stijl, doel_id: str, qml: str) -> None:
         if not qml:
             self._melding(STIJL_WEG.format(stijl=stijl.naam))
             return
-        doel = self._doellaag(laag)  # opnieuw: tijdens het lezen kan de laag uit het project zijn gehaald
+        lagen = stijlopslag.lagen_voor(QgsProject.instance(), laag.tabel, laag.geometriekolom)
+        doel = next((la for la in lagen if la.id() == doel_id), None)  # tijdens het lezen kan de laag zijn weggehaald
         if doel is None:
             return
         if stijlopslag.pas_toe(doel, stijl.naam, qml):

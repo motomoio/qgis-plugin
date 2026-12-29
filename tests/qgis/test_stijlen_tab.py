@@ -571,6 +571,39 @@ def test_een_laag_die_tijdens_toepassen_verdwijnt_geeft_geen_melding(monkeypatch
     assert not o.tab.toepassen.isEnabled() and o.tab.toepassen.toolTip() == stijlen_tab.NIET_IN_PROJECT_TIP
 
 
+def klik_met_de_tweede_van_twee_lagen(monkeypatch):
+    """Twee lagen op dezelfde tabel, een klik met de tweede geselecteerd; de QML is nog onderweg."""
+    stand = trage_qml(monkeypatch, qml_met_kleur("#ff0000"))
+    o = met_gekozen_stijl(monkeypatch)
+    met_lagen(ANDER)
+    eerste, tweede = stijlopslag.lagen_voor(QgsProject.instance(), "pand_actueel", "geometrie")
+    o.geselecteerd = [tweede]
+    o.tab.toepassen.click()
+    pomp(stand.begonnen.is_set)
+    return o, stand, eerste, tweede
+
+
+def test_een_andere_selectie_tijdens_toepassen_verandert_de_laag_van_de_klik_niet(monkeypatch):
+    o, stand, eerste, tweede = klik_met_de_tweede_van_twee_lagen(monkeypatch)
+    o.geselecteerd = [eerste]
+    stand.poort.set()
+    pomp(lambda: not o.tab.bezig)
+    assert tweede.styleManager().currentStyle() == "bouwjaar"
+    assert eerste.styleManager().styles() == ["Pand standaard", "Pand status"]
+    assert o.succes == ["bouwjaar staat nu op de laag Pand."] and o.meldingen == []
+
+
+def test_als_de_laag_van_de_klik_verdwijnt_krijgt_een_andere_laag_de_stijl_niet(monkeypatch):
+    o, stand, eerste, tweede = klik_met_de_tweede_van_twee_lagen(monkeypatch)
+    o.geselecteerd = []
+    QgsProject.instance().removeMapLayer(tweede.id())
+    stand.poort.set()
+    pomp(lambda: not o.tab.bezig)
+    assert eerste.styleManager().currentStyle() == "Pand standaard"
+    assert eerste.styleManager().styles() == ["Pand standaard", "Pand status"]
+    assert o.succes == [] and o.meldingen == [] and o.tab.toepassen.isEnabled()
+
+
 def test_een_onbereikbare_database_bij_toepassen_is_een_melding(monkeypatch):
     def kapot(verbinding, stijl_id):
         raise stijlopslag.Onbereikbaar()
