@@ -11,6 +11,7 @@ from typing import Literal
 # Alleen stijlen op tabellen in motomo_data: dat zijn de lagen die de plugin kent. De QML zit er
 # bewust niet in; die wordt pas gelezen voor de rijen die nodig zijn. `update_time` komt als tekst
 # van vaste breedte: QGIS geeft een timestamp als QDateTime, en die is als tekst niet te sorteren.
+SCHEMA = "motomo_data"
 STIJLEN_SQL = (
     "select id, f_table_name, f_geometry_column, stylename, useasdefault, owner, "
     "coalesce(to_char(update_time, 'YYYY-MM-DD HH24:MI:SS.US'), ''), "

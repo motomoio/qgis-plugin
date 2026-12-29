@@ -10,10 +10,10 @@ klantdatabase. De rijen maakt elke test zelf, als de login die ze bezit: `vuller
 import os
 
 import pytest
-from qgis.core import QgsApplication, QgsFillSymbol, QgsSingleSymbolRenderer, QgsVectorLayer
-from qgis.PyQt.QtXml import QDomDocument
+from qgis.core import QgsApplication, QgsProject
 from test_herverbinden import BEHEER, HOST, WACHTWOORD, qgz_voor
-from test_ongeldige_laag import beheer
+from test_layers import qml_met_kleur, vulkleur
+from test_ongeldige_laag import beheer, in_werkthread
 
 from motomo.api.catalog import DbLogin
 from motomo.core import layers, tls
@@ -28,15 +28,8 @@ pytestmark = [
 
 TABEL = "perceel"
 KOLOM = "geometry"  # de geometriekolom van `perceel` in de testdatabase en het referentieproject
-
-
-def qml_met_kleur(kleur: str) -> str:
-    """De QML van een vlakkenlaag met een effen vulling in deze kleur, zoals QGIS hem in `layer_styles` bewaart."""
-    laag = QgsVectorLayer("Polygon?crs=EPSG:4326", "voorbeeld", "memory")
-    laag.setRenderer(QgsSingleSymbolRenderer(QgsFillSymbol.createSimple({"color": kleur})))
-    doc = QDomDocument()
-    laag.exportNamedStyle(doc)
-    return doc.toString()
+PERCEEL = "perceel|geometry|"
+PID = "6f1c1d6a-0000-4000-8000-0000000000cc"
 
 
 @pytest.fixture
@@ -55,6 +48,20 @@ def authcfg_meting(tmp_path, monkeypatch, spion):
     authcfg = layers.ensure_db_authcfg(DbLogin("meting", WACHTWOORD, HOST, 5432, "klant", "verify-full"), "db-stijl")
     yield authcfg
     QgsApplication.authManager().removeAuthenticationConfig(authcfg)
+
+
+@pytest.fixture
+def project():
+    p = QgsProject.instance()
+    p.clear()
+    volger = layers.RemovalTracker(p)
+    yield p
+    volger.detach()
+    p.clear()
+
+
+def perceel_in(project):
+    return next(la for la in project.mapLayers().values() if la.customProperty(layers.KEY_PROPERTY) == PERCEEL)
 
 
 @pytest.fixture
@@ -141,3 +148,43 @@ def test_standaard_zonder_qml_telt_niet(qgz, authcfg_meting, rij_van):
 
 def test_een_onbereikbare_database_geeft_niets(qgz, authcfg_meting):
     assert layers.read_own_defaults(qgz, "bestaat-niet") == {}
+
+
+# -- de keten: lezen in een werkthread, dan Zet op -----------------------------------------------------------
+
+
+def zet_op(project, qgz, authcfg):
+    eigen, werkthread = in_werkthread(lambda: layers.read_own_defaults(qgz, authcfg))
+    assert werkthread
+    controle = layers.check_database(qgz, authcfg)
+    return layers.import_layers(qgz, project, PID, "Proef", authcfg, own_styles=eigen, database=controle)
+
+
+def test_zet_op_met_eigen_standaard(project, qgz, authcfg_meting, rij_van):
+    rij_van("vuller", tabel=TABEL, naam="motomo: standaard", standaard=True, qml=qml_met_kleur("#00ff00"))
+    rij_van("schrijver", tabel=TABEL, naam="rood", standaard=True, qml=qml_met_kleur("#ff0000"))
+    uitkomst = zet_op(project, qgz, authcfg_meting)
+    perceel = perceel_in(project)
+    assert uitkomst.own_style == (PERCEEL,) and uitkomst.own_style_failed == ()
+    assert perceel.isValid()
+    assert perceel.styleManager().currentStyle() == "rood"
+    assert sorted(perceel.styleManager().styles()) == ["rood", "standaard", "status"]
+    assert perceel.renderer().type() == "singleSymbol" and vulkleur(perceel) == "#ff0000"
+
+
+def test_zet_op_zonder_eigen_standaard_geeft_de_stijl_van_motomo(project, qgz, authcfg_meting, rij_van):
+    # Ook met een standaard van motomo in de database: de laag houdt de stijl uit het project van motomo.
+    rij_van("vuller", tabel=TABEL, naam="motomo: standaard", standaard=True, qml=qml_met_kleur("#00ff00"))
+    uitkomst = zet_op(project, qgz, authcfg_meting)
+    perceel = perceel_in(project)
+    assert PERCEEL in uitkomst.added and uitkomst.own_style == () and uitkomst.own_style_failed == ()
+    assert perceel.styleManager().styles() == ["standaard", "status"]
+    assert perceel.styleManager().currentStyle() == "standaard"
+
+
+def test_zet_op_met_een_eigen_standaard_voor_punten_op_een_vlakkenlaag(project, qgz, authcfg_meting, rij_van):
+    rij_van("schrijver", tabel=TABEL, naam="punten", standaard=True, qml=qml_met_kleur("#ff0000", "Point"))
+    uitkomst = zet_op(project, qgz, authcfg_meting)
+    perceel = perceel_in(project)
+    assert PERCEEL in uitkomst.added and uitkomst.own_style == () and uitkomst.own_style_failed == (PERCEEL,)
+    assert perceel.styleManager().styles() == ["standaard", "status"]

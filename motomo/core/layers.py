@@ -25,7 +25,7 @@ from __future__ import annotations
 import os
 import tempfile
 import zipfile
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from io import BytesIO
 
@@ -103,6 +103,10 @@ class ImportResult:
     repaired: tuple[str, ...] = ()
     still_invalid: tuple[str, ...] = ()
     still_missing_table: tuple[str, ...] = ()  # staat er nog, laadt niet: de controle vond de tabel niet
+    # Nieuwe lagen met een eigen of collega-standaard in `layer_styles` (motomoio/core#4780): die stijl is de actieve,
+    # of toepassen mislukte en de laag heeft de stijl van motomo.
+    own_style: tuple[str, ...] = ()
+    own_style_failed: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -403,6 +407,7 @@ def import_layers(
     *,
     entities: Iterable[Entity] = (),
     database: DatabaseCheck | None = None,
+    own_styles: Mapping[tuple[str, str], OwnStyle] | None = None,
 ) -> ImportResult:
     """Voegt de ontbrekende lagen toe in de groep van het project. Zonder `only` alles wat ontbreekt behalve wat de
     gebruiker weghaalde (dat komt in `offered_again`); met `only` precies die sleutels, ook als ze weggehaald waren.
@@ -412,8 +417,11 @@ def import_layers(
     die na het laden niet geldig is, gaat er weer uit (`not_valid`). Een nieuwe laag komt er alleen voor een sleutel
     zonder enige laag. Een ongeldige laag van dit motomo-project die er al staat wordt nooit vervangen of weggehaald:
     na een controle die "bereikbaar" zei, en als zijn tabel er is, wordt zijn bron ter plekke opnieuw gezet (`_herstel`:
-    `repaired`, of `still_invalid` als hij ongeldig blijft). Zonder controle wordt niets hersteld. Alleen op de
-    hoofdthread."""
+    `repaired`, of `still_invalid` als hij ongeldig blijft). Zonder controle wordt niets hersteld.
+
+    Met `own_styles` (de uitkomst van `read_own_defaults`): een nieuwe laag op een tabel in `motomo_data` met een eigen
+    standaard krijgt die als actieve stijl (`_eigen_stijl`: `own_style`, of `own_style_failed` als de QML niet past).
+    Een laag die er al stond of hersteld wordt, houdt zijn stijl. Alleen op de hoofdthread."""
     bronlagen = _lees(qgz)
     aanwezig = keys_in(project, project_id)
     in_bereik = {b.source.key for b in bronlagen} if only is None else set(only)
@@ -496,10 +504,18 @@ def import_layers(
                 project.viewSettings().setDefaultViewExtent(kaartbeeld)
 
     groep_bestond = _bestaande_projectgroep(project, project_id) is not None
+    met_eigen: list[str] = []
+    zonder_eigen: list[str] = []
     gelukt = False
     try:
         groep = _projectgroep(project, project_id, project_name)
         for b, laag in zip(nieuw, nieuwe_lagen):
+            # De eigen stijl eerst: een QML neemt de eigenschappen mee van de laag waarop hij gemaakt is, ook
+            # `motomo/project` en `motomo/key`, en QGIS zet die bij het inlezen op de laag (gemeten in 3.44 en 4.4,
+            # ook als de stijlsoort "eigenschappen" is uitgesloten). Daarna zetten we de onze.
+            eigen = _eigen_standaard(b, own_styles)
+            if eigen is not None:
+                (met_eigen if _eigen_stijl(laag, eigen) else zonder_eigen).append(b.source.key)
             laag.setCustomProperty(PROJECT_PROPERTY, project_id)
             laag.setCustomProperty(KEY_PROPERTY, b.source.key)
             laag.setCustomProperty(ENTITY_PROPERTY, entiteit_van.get(b.source.table, ""))
@@ -539,7 +555,44 @@ def import_layers(
         hersteld,
         blijft,
         blijft_zonder_tabel,
+        tuple(met_eigen),
+        tuple(zonder_eigen),
     )
+
+
+def _eigen_standaard(b: _Bronlaag, eigen: Mapping[tuple[str, str], OwnStyle] | None) -> OwnStyle | None:
+    """De eigen standaard voor deze bronlaag: op tabel en geometriekolom, en alleen voor een PostgreSQL-laag op een
+    tabel in `motomo_data` (of zonder schema in de bron)."""
+    if not eigen or not _op_tabel(b) or b.source.schema not in ("", stijlen.SCHEMA):
+        return None
+    return eigen.get((b.source.table, QgsDataSourceUri(b.datasource).geometryColumn()))
+
+
+def _eigen_stijl(laag: QgsMapLayer, stijl: OwnStyle) -> bool:
+    """Zet de eigen stijl als benoemde stijl op de laag en maakt hem de actieve; de stijl van motomo blijft staan,
+    zodat terugschakelen in QGIS één klik is. Heet de eigen stijl zoals een stijl die er al staat, dan krijgt hij
+    "(eigen)" achter zijn naam: er wordt nooit een stijl overschreven. De QML zet ook eigenschappen op de laag, tot en
+    met `motomo/key` van de laag waarop de stijl gemaakt is: de aanroeper zet de eigenschappen van motomo hierna.
+    False als de QML niet te lezen is of niet op deze laag past (QGIS weigert een stijl voor een ander soort
+    geometrie); de laag is dan zoals hij was."""
+    doc = QDomDocument()
+    gelezen = doc.setContent(stijl.qml)
+    # PyQt5 geeft een tuple (ok, melding, regel, kolom), PyQt6 een ParseResult dat als bool te lezen is.
+    if not (gelezen[0] if isinstance(gelezen, tuple) else bool(gelezen)):
+        return False
+    beheer = laag.styleManager()
+    van_motomo = beheer.currentStyle()
+    naam = stijl.name
+    while naam in beheer.styles():
+        naam = f"{naam} (eigen)"
+    if not beheer.addStyleFromLayer(naam) or not beheer.setCurrentStyle(naam):
+        beheer.removeStyle(naam)
+        return False
+    gelukt, _melding = laag.importNamedStyle(doc)
+    if not gelukt:
+        beheer.setCurrentStyle(van_motomo)
+        beheer.removeStyle(naam)
+    return bool(gelukt)
 
 
 def _herstel(
