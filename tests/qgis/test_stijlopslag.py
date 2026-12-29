@@ -218,6 +218,20 @@ def test_lees_met_een_geweigerde_login_is_onbereikbaar(login_meting):
 
 
 @met_database
+def test_lees_qml_met_een_geweigerde_login_is_onbereikbaar_en_niet_leeg(login_meting):
+    login, _ = login_meting
+    verkeerd = DbLogin("meting", "verkeerd", HOST, 5432, "klant", "verify-full")
+    fout = layers.ensure_db_authcfg(verkeerd, "db-stijlopslag-fout")
+    try:
+        with pytest.raises(stijlopslag.Onbereikbaar) as gevangen:
+            stijlopslag.lees_qml(stijlopslag.verbinding(login, fout), 1)
+    finally:
+        QgsApplication.authManager().removeAuthenticationConfig(fout)
+    assert "meting" not in str(gevangen.value)
+    assert gevangen.value.__cause__ is None and gevangen.value.__suppress_context__
+
+
+@met_database
 def test_lees_qml_zonder_qml_in_de_rij_is_leeg(login_meting, rij_van):  # noqa: F811
     rij_van("schrijver", tabel=TABEL, naam="leeg", standaard=False, qml=None)
     bron = stijlopslag.verbinding(*login_meting)

@@ -4,11 +4,22 @@
 from __future__ import annotations
 
 import threading
+from types import SimpleNamespace
 
 import pytest
 from fakes import FakeTokens, json_response
-from qgis.core import QgsApplication
+from qgis.core import QgsApplication, QgsProject
 from qgis.PyQt.QtCore import QCoreApplication, Qt
+from test_layers import (
+    ANDER,
+    PAND,
+    PID,
+    auth_configuratie,  # noqa: F401 - autouse: een echte auth-configuratie voor de lagen
+    per_sleutel,
+    qml_met_kleur,
+    vulkleur,
+)
+from test_layers import zet_op as lagen_in_project
 from test_projects_tab import (
     OPEN_TABS,
     pomp,
@@ -84,6 +95,11 @@ class StijlOpzet:
     def kies(self, stijl_id):
         [regel] = [r for r in self.stijlregels() if r.data(0, stijlen_tab.STIJL_ID) == stijl_id]
         self.tab.boom.setCurrentItem(regel)
+
+    def kies_laag(self, titel):
+        boom = self.tab.boom
+        [regel] = [r for r in map(boom.topLevelItem, range(boom.topLevelItemCount())) if r.text(0) == titel]
+        boom.setCurrentItem(regel)
 
 
 def regels(o):
@@ -393,3 +409,215 @@ def test_een_gekozen_stijl_die_weg_is_laat_niets_gekozen(monkeypatch):
     gelezen(monkeypatch, RIJEN[0], RIJEN[2])
     o.laad()
     assert o.tab.boom.selectedItems() == []
+
+
+# -- toepassen -------------------------------------------------------------------------------------------
+
+
+def met_lagen(project_id=PID):
+    """Zet de lagen van een project van motomo in het QGIS-project, zoals "Zet op"."""
+    lagen_in_project(QgsProject.instance(), project_id=project_id)
+
+
+def laag(sleutel):
+    return per_sleutel(QgsProject.instance())[sleutel]
+
+
+def qml(monkeypatch, tekst):
+    """Laat `stijlopslag.lees_qml` deze tekst geven; onthoudt de gevraagde ids en op welke threads dat gebeurde."""
+    gevraagd = SimpleNamespace(ids=[], threads=[])
+
+    def lees_qml(verbinding, stijl_id):
+        gevraagd.ids.append(stijl_id)
+        gevraagd.threads.append(threading.current_thread())
+        return tekst
+
+    monkeypatch.setattr(stijlopslag, "lees_qml", lees_qml)
+    return gevraagd
+
+
+def trage_qml(monkeypatch, tekst):
+    """Zoals `qml`, maar het antwoord wacht op `poort`; `begonnen` zegt dat de taak loopt."""
+    stand = SimpleNamespace(begonnen=threading.Event(), poort=threading.Event())
+
+    def lees_qml(verbinding, stijl_id):
+        stand.begonnen.set()
+        stand.poort.wait(5)
+        return tekst
+
+    monkeypatch.setattr(stijlopslag, "lees_qml", lees_qml)
+    return stand
+
+
+def klik(o):
+    assert o.tab.toepassen.isEnabled()
+    o.tab.toepassen.click()
+    pomp(lambda: not o.tab.bezig)
+
+
+def met_gekozen_stijl(monkeypatch):
+    gelezen(monkeypatch, *RIJEN)
+    met_lagen()
+    o = StijlOpzet()
+    o.laad()
+    o.kies(2)
+    return o
+
+
+def test_toepassen_zet_de_gekozen_stijl_op_de_laag(monkeypatch):
+    gevraagd = qml(monkeypatch, qml_met_kleur("#ff0000"))
+    o = met_gekozen_stijl(monkeypatch)
+    klik(o)
+    pand = laag(PAND)
+    assert pand.styleManager().currentStyle() == "bouwjaar" and vulkleur(pand) == "#ff0000"
+    assert o.succes == ["bouwjaar staat nu op de laag Pand."] and o.meldingen == []
+    assert gevraagd.ids == [2] and all(t is not threading.main_thread() for t in gevraagd.threads)
+    assert o.tab.toepassen.isEnabled() and o.tab.vernieuw.isEnabled()
+
+
+def test_zonder_laag_in_het_project_staat_toepassen_uit_met_de_reden(monkeypatch):
+    gelezen(monkeypatch, *RIJEN)
+    o = StijlOpzet()
+    o.laad()
+    o.kies(2)
+    assert not o.tab.toepassen.isEnabled() and o.tab.toepassen.toolTip() == stijlen_tab.NIET_IN_PROJECT_TIP
+    met_lagen()
+    pomp(lambda: o.tab.toepassen.isEnabled())
+    assert o.tab.toepassen.toolTip() == ""
+    QgsProject.instance().removeMapLayer(laag(PAND).id())
+    pomp(lambda: not o.tab.toepassen.isEnabled())
+    assert o.tab.toepassen.toolTip() == stijlen_tab.NIET_IN_PROJECT_TIP
+
+
+def test_zonder_gekozen_stijl_staat_toepassen_uit(monkeypatch):
+    gelezen(monkeypatch, *RIJEN)
+    met_lagen()
+    o = StijlOpzet()
+    o.laad()
+    assert not o.tab.toepassen.isEnabled() and o.tab.toepassen.toolTip() == stijlen_tab.KIES_STIJL_TIP
+    o.kies(2)
+    assert o.tab.toepassen.isEnabled()
+    o.kies_laag("pand_actueel")  # de laagregel zelf
+    assert not o.tab.toepassen.isEnabled() and o.tab.toepassen.toolTip() == stijlen_tab.KIES_STIJL_TIP
+
+
+def test_een_stijl_waarvan_de_selectie_is_opgeheven_is_niet_gekozen(monkeypatch):
+    o = met_gekozen_stijl(monkeypatch)
+    o.tab.boom.clearSelection()  # zoals Ctrl+klik: de regel blijft de huidige, maar is niet meer gemarkeerd
+    assert not o.tab.toepassen.isEnabled() and o.tab.toepassen.toolTip() == stijlen_tab.KIES_STIJL_TIP
+
+
+def test_bij_twee_lagen_van_dezelfde_tabel_krijgt_de_geselecteerde_de_stijl(monkeypatch):
+    qml(monkeypatch, qml_met_kleur("#ff0000"))
+    o = met_gekozen_stijl(monkeypatch)
+    met_lagen(ANDER)  # een tweede project van motomo met dezelfde tabellen
+    eerste, tweede = stijlopslag.lagen_voor(QgsProject.instance(), "pand_actueel", "geometrie")
+    o.geselecteerd = [tweede]
+    klik(o)
+    assert tweede.styleManager().currentStyle() == "bouwjaar"
+    assert eerste.styleManager().currentStyle() == "Pand standaard"
+    o.geselecteerd = []
+    klik(o)
+    assert eerste.styleManager().currentStyle() == "bouwjaar"
+
+
+def test_een_stijl_die_niet_past_is_een_waarschuwing_en_de_laag_blijft(monkeypatch):
+    qml(monkeypatch, qml_met_kleur("#ff0000", "Point"))
+    o = met_gekozen_stijl(monkeypatch)
+    klik(o)
+    assert o.meldingen == ["De stijl bouwjaar past niet op de laag Pand; er is niets veranderd."] and o.succes == []
+    assert laag(PAND).styleManager().styles() == ["Pand standaard", "Pand status"]
+
+
+def test_een_stijl_die_intussen_weg_is_vraagt_om_te_vernieuwen(monkeypatch):
+    qml(monkeypatch, "")
+    o = met_gekozen_stijl(monkeypatch)
+    klik(o)
+    assert o.meldingen == ["De stijl bouwjaar staat niet meer in de database. Vernieuw de lijst."] and o.succes == []
+    assert laag(PAND).styleManager().styles() == ["Pand standaard", "Pand status"]
+
+
+def test_tijdens_toepassen_staan_de_knoppen_uit(monkeypatch):
+    stand = trage_qml(monkeypatch, qml_met_kleur("#ff0000"))
+    o = met_gekozen_stijl(monkeypatch)
+    o.tab.toepassen.click()
+    pomp(stand.begonnen.is_set)
+    assert o.tab.bezig and not o.tab.toepassen.isEnabled() and not o.tab.vernieuw.isEnabled()
+    o.kies(1)  # een andere keuze zet de knop niet aan zolang de taak loopt
+    assert not o.tab.toepassen.isEnabled()
+    stand.poort.set()
+    pomp(lambda: not o.tab.bezig)
+    assert o.tab.toepassen.isEnabled() and o.tab.vernieuw.isEnabled()
+    assert o.succes == ["bouwjaar staat nu op de laag Pand."]  # de stijl van de klik, niet de latere keuze
+
+
+def test_tijdens_het_laden_staat_toepassen_uit(monkeypatch):
+    o = met_gekozen_stijl(monkeypatch)
+    o.tab.vernieuwen()
+    assert o.tab.bezig and not o.tab.toepassen.isEnabled()
+    pomp(lambda: not o.tab.bezig)
+    assert o.tab.toepassen.isEnabled()
+
+
+def test_een_laag_die_tijdens_toepassen_verdwijnt_geeft_geen_melding(monkeypatch):
+    stand = trage_qml(monkeypatch, qml_met_kleur("#ff0000"))
+    o = met_gekozen_stijl(monkeypatch)
+    o.tab.toepassen.click()
+    pomp(stand.begonnen.is_set)
+    QgsProject.instance().removeMapLayer(laag(PAND).id())
+    stand.poort.set()
+    pomp(lambda: not o.tab.bezig)
+    assert o.meldingen == [] and o.succes == [] and o.tab.vernieuw.isEnabled()
+    assert not o.tab.toepassen.isEnabled() and o.tab.toepassen.toolTip() == stijlen_tab.NIET_IN_PROJECT_TIP
+
+
+def test_een_onbereikbare_database_bij_toepassen_is_een_melding(monkeypatch):
+    def kapot(verbinding, stijl_id):
+        raise stijlopslag.Onbereikbaar()
+
+    monkeypatch.setattr(stijlopslag, "lees_qml", kapot)
+    o = met_gekozen_stijl(monkeypatch)
+    klik(o)
+    assert o.meldingen == [stijlen_tab.ONBEREIKBAAR] and o.succes == []
+    assert len(regels(o)) == 2 and o.tab.toepassen.isEnabled()
+    assert laag(PAND).styleManager().currentStyle() == "Pand standaard"
+
+
+@pytest.mark.parametrize("stap", ["lees_qml", "pas_toe"])  # in de taak, en in de terugroep op de hoofdthread
+def test_een_onverwachte_fout_bij_toepassen_noemt_alleen_het_type_in_het_logboek(monkeypatch, stap):
+    def kapot(*args):
+        raise RuntimeError("geheim")
+
+    qml(monkeypatch, qml_met_kleur("#ff0000"))
+    monkeypatch.setattr(stijlopslag, stap, kapot)
+    logboek = logboek_volgen()
+    o = met_gekozen_stijl(monkeypatch)
+    klik(o)
+    assert o.meldingen == [stijlen_tab.TOEPASSEN_MISLUKT] and o.succes == []
+    assert "Stijl toepassen: RuntimeError" in logboek and not any("geheim" in t for t in logboek)
+    assert o.tab.toepassen.isEnabled() and o.tab.vernieuw.isEnabled()
+
+
+def test_uitloggen_tijdens_toepassen_laat_de_laag_met_rust(monkeypatch):
+    stand = trage_qml(monkeypatch, qml_met_kleur("#ff0000"))
+    o = met_gekozen_stijl(monkeypatch)
+    o.tab.toepassen.click()
+    pomp(stand.begonnen.is_set)
+    o.ingelogd = False
+    o.tab.sessie_bijgewerkt()
+    stand.poort.set()
+    pomp(lambda: not o.tab._beheer.taken)
+    assert o.meldingen == [] and o.succes == [] and not o.tab.bezig and not o.tab.toepassen.isEnabled()
+    assert laag(PAND).styleManager().currentStyle() == "Pand standaard"
+
+
+def test_na_sluiten_volgt_het_tabblad_het_project_niet_meer(monkeypatch):
+    gelezen(monkeypatch, *RIJEN)
+    o = StijlOpzet()
+    o.laad()
+    o.kies(2)
+    o.tab.sluit()
+    met_lagen()
+    for _ in range(50):
+        QCoreApplication.processEvents()
+    assert not o.tab._lagen_timer.isActive() and not o.tab.toepassen.isEnabled()

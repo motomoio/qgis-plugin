@@ -47,10 +47,8 @@ def verbinding(login: DbLogin, authcfg: str) -> str:
     return layers._met_authcfg(uri.uri(False), authcfg, tls.service_for(authcfg))
 
 
-def lees(verbinding: str) -> Gelezen:
-    """Buiten de hoofdthread: alle stijlen op tabellen in `motomo_data`, zonder hun QML. Een database zonder
-    `public.layer_styles` en een login zonder leesrecht zijn geen fout (`beschikbaar=False`). `Onbereikbaar` als
-    verbinden niet lukt."""
+def _verbind(verbinding: str):
+    """Buiten de hoofdthread: de provider en een verbinding die antwoordt. `Onbereikbaar` als dat niet lukt."""
     provider = QgsProviderRegistry.instance().providerMetadata("postgres")
     if provider is None:
         raise Onbereikbaar(ONBEREIKBAAR)
@@ -59,6 +57,14 @@ def lees(verbinding: str) -> Gelezen:
         db.executeSql(layers.VERBINDING_SQL)
     except QgsProviderConnectionException:
         raise Onbereikbaar(ONBEREIKBAAR) from None  # de databasefout kan de login noemen
+    return provider, db
+
+
+def lees(verbinding: str) -> Gelezen:
+    """Buiten de hoofdthread: alle stijlen op tabellen in `motomo_data`, zonder hun QML. Een database zonder
+    `public.layer_styles` en een login zonder leesrecht zijn geen fout (`beschikbaar=False`). `Onbereikbaar` als
+    verbinden niet lukt."""
+    _provider, db = _verbind(verbinding)
     try:
         rijen = db.executeSql(stijlen.STIJLEN_SQL)
     except QgsProviderConnectionException:
@@ -67,10 +73,9 @@ def lees(verbinding: str) -> Gelezen:
 
 
 def lees_qml(verbinding: str, stijl_id: int) -> str:
-    """Buiten de hoofdthread: de QML van één stijl. Leeg als de rij er niet (meer) is of geen QML heeft."""
-    provider = QgsProviderRegistry.instance().providerMetadata("postgres")
-    if provider is None:
-        return ""
+    """Buiten de hoofdthread: de QML van één stijl. Leeg als de rij er niet (meer) is of geen QML heeft.
+    `Onbereikbaar` als verbinden niet lukt: `getStyleById` geeft dan ook een lege tekst, zonder fout."""
+    provider, _db = _verbind(verbinding)
     return provider.getStyleById(verbinding, str(stijl_id), "") or ""  # het derde argument is in Python verplicht
 
 

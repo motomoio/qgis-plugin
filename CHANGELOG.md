@@ -6,6 +6,8 @@ Het formaat volgt [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/); vers
 
 - Zet op geeft een laag de eigen standaardstijl uit de database als die er is; de stijl van motomo blijft als tweede
   stijl op de laag staan.
+- Nieuw tabblad Stijlen: per laag de stijlen van motomo, van jou en van collega's uit de database, met welke de
+  standaard is. Toepassen zet de gekozen stijl op de laag in je project.
 
 ## 0.1.12
 

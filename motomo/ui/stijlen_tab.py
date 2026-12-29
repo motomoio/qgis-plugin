@@ -3,14 +3,16 @@
 nieuwe laag krijgt. Alleen met een sessie; zonder toont het de uitleg en de knop om in te loggen.
 
 Laden gaat in twee taken met een stap op de hoofdthread ertussen, zoals "Zet op": eerst de levering en de
-databaselogin, dan de auth-configuratie (QgsAuthManager), dan het lezen van de database."""
+databaselogin, dan de auth-configuratie (QgsAuthManager), dan het lezen van de database.
+
+Toepassen leest de QML van de gekozen stijl in een taak en zet hem op de hoofdthread op één laag in het project."""
 
 from __future__ import annotations
 
 from typing import Callable
 
-from qgis.core import Qgis, QgsMessageLog, QgsTask
-from qgis.PyQt.QtCore import Qt
+from qgis.core import Qgis, QgsMapLayer, QgsMessageLog, QgsProject, QgsTask
+from qgis.PyQt.QtCore import Qt, QTimer
 from qgis.PyQt.QtWidgets import (
     QAbstractItemView,
     QHBoxLayout,
@@ -41,6 +43,12 @@ TOEPASSEN = "Toepassen"
 VAN = {"motomo": "motomo", "eigen": "eigen", "collega": "collega"}
 STANDAARD_TEKEN = "●"
 STANDAARD_TIP = "Deze stijl krijgt een nieuwe laag bij Zet op."
+KIES_STIJL_TIP = "Kies eerst een stijl."
+NIET_IN_PROJECT_TIP = "Deze laag staat niet in je project."
+TOEGEPAST = "{stijl} staat nu op de laag {laag}."
+PAST_NIET = "De stijl {stijl} past niet op de laag {laag}; er is niets veranderd."
+STIJL_WEG = "De stijl {stijl} staat niet meer in de database. Vernieuw de lijst."
+TOEPASSEN_MISLUKT = "De stijl toepassen is mislukt."
 STIJL_ID = Qt.ItemDataRole.UserRole
 
 
@@ -85,7 +93,6 @@ class StijlenTab(QWidget):
         kop.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         self.vernieuw = QPushButton(VERNIEUWEN, self)
         self.toepassen = QPushButton(TOEPASSEN, self)
-        self.toepassen.setEnabled(False)
 
         uit = QHBoxLayout()
         uit.setContentsMargins(0, 0, 0, 0)
@@ -109,8 +116,19 @@ class StijlenTab(QWidget):
 
         self.inloggen.clicked.connect(lambda: inloggen())
         self.vernieuw.clicked.connect(self.vernieuwen)
+        self.boom.itemSelectionChanged.connect(self._toepassen_bijwerken)
+        self.toepassen.clicked.connect(self._toepassen)
         self.destroyed.connect(self._beheer.sluit)
+        # Lagen die in het project bij komen of weggaan bepalen of Toepassen kan. Eén keer na deze ronde van de event
+        # loop: QGIS meldt lagen vaak per stuk, en een nieuwe laag staat bij het signaal nog niet in de lagenboom.
+        self._lagen_timer = QTimer(self)
+        self._lagen_timer.setSingleShot(True)
+        self._lagen_timer.setInterval(0)
+        self._lagen_timer.timeout.connect(self._toepassen_bijwerken)
+        QgsProject.instance().layersAdded.connect(self._lagen_gewijzigd)
+        QgsProject.instance().layersRemoved.connect(self._lagen_gewijzigd)
         self._weergave_bijwerken()
+        self._toepassen_bijwerken()
 
     # -- sessie en laden ---------------------------------------------------------------------------------
 
@@ -144,9 +162,8 @@ class StijlenTab(QWidget):
         self._geladen = True
         self._volgnummer += 1
         volgnummer = self._volgnummer
-        self.bezig = True
+        self._zet_bezig(True)
         self._zet_status(BEZIG)
-        self.vernieuw.setEnabled(False)
         client = self._client
 
         def werk(task: QgsTask):
@@ -235,9 +252,13 @@ class StijlenTab(QWidget):
         self._melding(LADEN_MISLUKT)
 
     def _klaar_met_laden(self, status: str) -> None:
-        self.bezig = False
-        self.vernieuw.setEnabled(True)
+        self._zet_bezig(False)
         self._zet_status(status)
+
+    def _zet_bezig(self, bezig: bool) -> None:
+        self.bezig = bezig
+        self.vernieuw.setEnabled(not bezig)
+        self._toepassen_bijwerken()
 
     def annuleer(self) -> None:
         """Lopende taken afbreken (dock gesloten); een latere terugroep raakt het tabblad niet meer."""
@@ -250,6 +271,101 @@ class StijlenTab(QWidget):
     def sluit(self) -> None:
         """Bij unload: annuleren en daarna nooit meer een terugroep uitvoeren."""
         self._beheer.sluit()
+        self._lagen_timer.stop()
+        for signaal in (QgsProject.instance().layersAdded, QgsProject.instance().layersRemoved):
+            try:
+                signaal.disconnect(self._lagen_gewijzigd)
+            except (TypeError, RuntimeError):
+                pass
+
+    # -- toepassen ---------------------------------------------------------------------------------------
+
+    def _gekozen(self) -> tuple[stijlen.Laag, stijlen.Stijl] | None:
+        gekozen = self._gekozen_id()
+        for laag in self._lagen:
+            for stijl in laag.stijlen:
+                if stijl.id == gekozen:
+                    return laag, stijl
+        return None
+
+    def _doellaag(self, laag: stijlen.Laag) -> QgsMapLayer | None:
+        """De laag in het project die de stijl krijgt: bij meer dan één de geselecteerde, anders de bovenste."""
+        lagen = stijlopslag.lagen_voor(QgsProject.instance(), laag.tabel, laag.geometriekolom)
+        return stijlen.kies_laag(lagen, self._geselecteerde_lagen())
+
+    def _lagen_gewijzigd(self, *_) -> None:
+        if self._lagen:
+            self._lagen_timer.start()
+
+    def _toepassen_bijwerken(self) -> None:
+        gekozen = self._gekozen()
+        if gekozen is None:
+            hint = KIES_STIJL_TIP
+        else:
+            hint = "" if self._doellaag(gekozen[0]) is not None else NIET_IN_PROJECT_TIP
+        self.toepassen.setEnabled(not hint and not self.bezig)
+        self.toepassen.setToolTip(hint)
+
+    def _toepassen(self) -> None:
+        """De QML lezen in een taak; daarna op de hoofdthread de stijl op de laag zetten."""
+        gekozen, verbinding = self._gekozen(), self._verbinding
+        if self.bezig or gekozen is None or verbinding is None:
+            return
+        laag, stijl = gekozen
+        self._volgnummer += 1
+        volgnummer = self._volgnummer
+        self._zet_bezig(True)
+
+        def werk(task: QgsTask):
+            return (stijlopslag.lees_qml(verbinding, stijl.id),)  # een tupel: een lege QML komt niet door TaakBeheer
+
+        def klaar(fout: BaseException | None, resultaat) -> None:
+            self._qml_klaar(volgnummer, laag, stijl, fout, resultaat)
+
+        self._beheer.start("motomo: stijl toepassen", werk, klaar)
+
+    def _qml_klaar(
+        self,
+        volgnummer: int,
+        laag: stijlen.Laag,
+        stijl: stijlen.Stijl,
+        fout: BaseException | None,
+        resultaat: tuple[str] | None,
+    ) -> None:
+        if volgnummer != self._volgnummer:
+            return
+        try:
+            self._zet_bezig(False)
+            if fout is not None or resultaat is None:
+                self._toepassen_mislukt(fout)
+                return
+            (qml,) = resultaat
+            self._zet_op_laag(laag, stijl, qml)
+        except Exception as mislukt:  # noqa: BLE001 - QGIS slikt een fout in een terugroep in; dan bleef het stil
+            self._toepassen_mislukt(mislukt)
+
+    def _zet_op_laag(self, laag: stijlen.Laag, stijl: stijlen.Stijl, qml: str) -> None:
+        if not qml:
+            self._melding(STIJL_WEG.format(stijl=stijl.naam))
+            return
+        doel = self._doellaag(laag)  # opnieuw: tijdens het lezen kan de laag uit het project zijn gehaald
+        if doel is None:
+            return
+        if stijlopslag.pas_toe(doel, stijl.naam, qml):
+            self._succes(TOEGEPAST.format(stijl=stijl.naam, laag=doel.name()))
+        else:
+            self._melding(PAST_NIET.format(stijl=stijl.naam, laag=doel.name()))
+
+    def _toepassen_mislukt(self, fout: BaseException | None) -> None:
+        """Eén melding. Zonder fout is de taak afgebroken: geen melding."""
+        if fout is None:
+            return
+        if isinstance(fout, stijlopslag.Onbereikbaar):
+            self._melding(ONBEREIKBAAR)
+            return
+        # Alleen de soort fout: de tekst kan de login noemen.
+        QgsMessageLog.logMessage(f"Stijl toepassen: {type(fout).__name__}", "motomo", Qgis.MessageLevel.Warning)
+        self._melding(TOEPASSEN_MISLUKT)
 
     # -- weergave ----------------------------------------------------------------------------------------
 
@@ -266,8 +382,8 @@ class StijlenTab(QWidget):
         self.status.setVisible(self._ingelogd() and bool(tekst))  # een leeg label neemt geen ruimte in
 
     def _gekozen_id(self) -> int | None:
-        item = self.boom.currentItem()
-        return item.data(0, STIJL_ID) if item is not None else None
+        gekozen = self.boom.selectedItems()  # niet currentItem: die blijft staan als de selectie wordt opgeheven
+        return gekozen[0].data(0, STIJL_ID) if gekozen else None
 
     def _weergeven(self, lagen: tuple[stijlen.Laag, ...], verbinding: str | None) -> None:
         """Bouwt de boom opnieuw op; de gekozen stijl blijft gekozen als zijn id er nog is."""
@@ -286,3 +402,4 @@ class StijlenTab(QWidget):
                     regel.setToolTip(2, STANDAARD_TIP)
                 if stijl.id == gekozen:
                     self.boom.setCurrentItem(regel)
+        self._toepassen_bijwerken()

@@ -425,6 +425,9 @@ Gemeten in `qgis/qgis:3.44.16` en `qgis/qgis:4.4.0`, tegen dezelfde PostGIS als 
   `md.createConnection(QgsDataSourceUri(bron).connectionInfo(False), {})` verbindt daarmee in een werkthread.
 - **Eén QML ophalen.** `md.getStyleById(bron, str(id), "")` geeft de QML als tekst, ook met een bron zonder tabel. Het
   derde argument is in Python verplicht. Een id dat niet bestaat en een rij zonder QML geven een lege tekst.
+- **Eén QML ophalen zonder verbinding.** Bij een geweigerde login geeft `getStyleById` ook een lege tekst, zonder
+  exception: niet te onderscheiden van een verwijderde stijl. `lees_qml` maakt daarom eerst een verbinding en draait
+  `SELECT 1`, zoals `lees`, en geeft `Onbereikbaar` als dat niet lukt.
 - **Waarden uit `executeSql`.** Een `timestamp` komt als `QDateTime` en NULL als `QVariant` (zie "Eigen standaard bij
   Zet op"); `stijlen.STIJLEN_SQL` houdt daar al rekening mee.
 - **Eigenschappen van de laag.** `importNamedStyle` zet altijd de eigenschappen uit de QML op de laag, en de
