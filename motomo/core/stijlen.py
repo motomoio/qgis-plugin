@@ -4,9 +4,9 @@ Importeert bewust niets uit qgis."""
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, TypeVar
 
 # Alleen stijlen op tabellen in motomo_data: dat zijn de lagen die de plugin kent. De QML zit er
 # bewust niet in; die wordt pas gelezen voor de rijen die nodig zijn. `update_time` komt als tekst
@@ -21,6 +21,8 @@ _KOLOMMEN = 8
 _MOTOMO_VOORVOEGSEL = "motomo: "
 
 Herkomst = Literal["motomo", "eigen", "collega"]
+_VOLGORDE: dict[Herkomst, int] = {"motomo": 0, "eigen": 1, "collega": 2}
+T = TypeVar("T")
 
 
 @dataclass(frozen=True)
@@ -76,12 +78,62 @@ def herkomst(stijl: Stijl) -> Herkomst:
 def eigen_standaarden(stijlen: Iterable[Stijl]) -> dict[tuple[str, str], Stijl]:
     """Per laag (tabel, geometriekolom) de eigen of collega-stijl die standaard is; bij meer dan
     één wint de laatst bijgewerkte, en bij gelijke stand het grootste id."""
+    return _nieuwste_per_laag(s for s in stijlen if s.standaard and herkomst(s) != "motomo")
+
+
+def standaard_per_laag(stijlen: Iterable[Stijl]) -> dict[tuple[str, str], Stijl]:
+    """Per laag (tabel, geometriekolom) de stijl die een nieuwe laag krijgt: die uit
+    `eigen_standaarden`, en anders de standaard van motomo (bij meer dan één de laatst
+    bijgewerkte, bij gelijke stand het grootste id). Een laag zonder standaard staat er niet in."""
+    alle = tuple(stijlen)
+    motomo = _nieuwste_per_laag(s for s in alle if s.standaard and herkomst(s) == "motomo")
+    return {**motomo, **eigen_standaarden(alle)}
+
+
+def _nieuwste_per_laag(stijlen: Iterable[Stijl]) -> dict[tuple[str, str], Stijl]:
     gekozen: dict[tuple[str, str], Stijl] = {}
     for stijl in stijlen:
-        if not stijl.standaard or herkomst(stijl) == "motomo":
-            continue
         sleutel = (stijl.tabel, stijl.geometriekolom)
         huidige = gekozen.get(sleutel)
         if huidige is None or (stijl.bijgewerkt, stijl.id) > (huidige.bijgewerkt, huidige.id):
             gekozen[sleutel] = stijl
     return gekozen
+
+
+@dataclass(frozen=True)
+class Laag:
+    tabel: str
+    geometriekolom: str
+    titel: str
+    stijlen: tuple[Stijl, ...]
+    standaard: Stijl | None
+
+
+def per_laag(stijlen: Iterable[Stijl]) -> tuple[Laag, ...]:
+    """De stijlen per laag (tabel, geometriekolom), op die sleutel gesorteerd. Binnen een laag:
+    eerst motomo, dan eigen, dan collega, en daarbinnen op naam en id. De titel noemt de
+    geometriekolom alleen als de tabel er met meer dan één in staat."""
+    alle = tuple(stijlen)
+    standaarden = standaard_per_laag(alle)
+    groepen: dict[tuple[str, str], list[Stijl]] = {}
+    for stijl in alle:
+        groepen.setdefault((stijl.tabel, stijl.geometriekolom), []).append(stijl)
+    tabellen = [tabel for tabel, _ in groepen]
+    return tuple(
+        Laag(
+            tabel=tabel,
+            geometriekolom=kolom,
+            titel=f"{tabel} ({kolom})" if tabellen.count(tabel) > 1 else tabel,
+            stijlen=tuple(sorted(groep, key=lambda s: (_VOLGORDE[herkomst(s)], s.naam.casefold(), s.id))),
+            standaard=standaarden.get((tabel, kolom)),
+        )
+        for (tabel, kolom), groep in sorted(groepen.items())
+    )
+
+
+def kies_laag(kandidaten: Sequence[T], geselecteerd: Collection[T]) -> T | None:
+    """De eerste kandidaat die geselecteerd is, anders de eerste kandidaat."""
+    for kandidaat in kandidaten:
+        if kandidaat in geselecteerd:
+            return kandidaat
+    return kandidaten[0] if kandidaten else None
