@@ -34,6 +34,8 @@ LAAG_OVER = "Gekopieerde tabellen"
 MISLUKT = "Het offline project kon niet worden geschreven."
 
 EIGENSCHAP = ("motomo", "offline")
+# Op de laag met de tabel `motomo_kopie`, met de waarde "1": de gebruiker kan de laag en de groep hernoemen.
+KOPIE_PROPERTY = "motomo/kopie"
 TIJDELIJK = "open-project.tijdelijk.qgz"
 # De groepen projecteigenschappen waarin `QgsProject.write()` zelf sleutels zet, met de instellingen van dat moment.
 OPSLAGGROEPEN = ("Digitizing", "Gui", "Measurement", "PAL", "PositionPrecision")
@@ -146,6 +148,7 @@ def _zet_om(
     if not over.isValid():
         raise KopieFout(MISLUKT)
     over.setReadOnly(True)
+    over.setCustomProperty(KOPIE_PROPERTY, "1")
     offline.addMapLayer(over, False)
     offline.layerTreeRoot().insertGroup(0, GROEP_OVER).addLayer(over)
 
@@ -159,8 +162,8 @@ def _zet_om(
 
 
 def _zet_op_kopie(laag: QgsVectorLayer, soort: Qgis.WkbType, gpkg: str, tabel: str) -> bool:
-    """Zet de bron op de tabel in het GeoPackage; laag-id, stijl, eigenschappen en filter blijven. False, en de laag
-    zoals hij was, als het filter daar niet werkt.
+    """Zet de bron op de tabel in het GeoPackage; laag-id, stijl, eigenschappen en filter blijven. False als het
+    filter daar niet werkt of als QGIS het anders terugleest; de laag kan er dan niet in blijven.
 
     Het filter gaat in één keer mee in de bron. `setSubsetString` erna geeft dezelfde bron, maar opent het bestand
     opnieuw terwijl andere lagen het open hebben; gemeten in 3.44 en 4.4: de volgende lagen kunnen het dan soms niet
@@ -174,8 +177,10 @@ def _zet_op_kopie(laag: QgsVectorLayer, soort: Qgis.WkbType, gpkg: str, tabel: s
             return False
         bron += f"|subset={uri.sql()}"  # altijd als laatste
     laag.setDataSource(bron, laag.name(), "ogr", QgsDataProvider.ProviderOptions(), False)
-    if not laag.isValid() or laag.subsetString() != uri.sql():
+    if not laag.isValid():
         raise KopieFout(MISLUKT)
+    if laag.subsetString() != uri.sql():  # QGIS haalt bijvoorbeeld `|layerid=0` uit een tekst in het filter
+        return False
     laag.setReadOnly(True)
     return True
 

@@ -49,6 +49,7 @@ from motomo.core.offline_kopie import OFFLINE_ACHTERVOEGSEL, paden
 from motomo.core.offline_project import (
     EIGENSCHAP,
     GROEP_OVER,
+    KOPIE_PROPERTY,
     MISLUKT,
     OPSLAGGROEPEN,
     _filter_werkt,
@@ -454,6 +455,9 @@ def test_over_deze_kopie(opzet, offline):
     kopie = knoop.layer()
     assert kopie.isValid() and kopie.readOnly()
     assert f"layername={MOTOMO_KOPIE}" in kopie.source()
+    # Zo vindt een volgende stap de laag terug, ook als de gebruiker hem hernoemt; geen andere laag heeft dit.
+    met_eigenschap = {i: la.customProperty(KOPIE_PROPERTY) for i, la in project.mapLayers().items()}
+    assert {i: waarde for i, waarde in met_eigenschap.items() if waarde is not None} == {kopie.id(): "1"}
     assert bronnen(opzet.paden.qgz)[kopie.id()] == f"./Proef.gpkg|layername={MOTOMO_KOPIE}"
     assert {f["brontabel"] for f in kopie.getFeatures()} == {"perceel", "meetpunt", "perceel__eigendom", "gemengd"}
     assert project.title() == "Proefproject" + OFFLINE_ACHTERVOEGSEL
@@ -516,6 +520,16 @@ def test_een_laag_met_een_filter_dat_offline_niet_werkt_gaat_niet_mee(opzet, off
     projecten = json.loads(project.readEntry(*EIGENSCHAP)[0])["projecten"]
     assert [p["id"] for p in projecten] == [PID]
     assert opzet.project.mapLayer(laag.id()) is laag
+
+
+@pytest.mark.parametrize("stuk", ["|option:X=Y", "|layerid=0", "|uniqueGeometryType=yes"])
+def test_een_filter_dat_qgis_anders_terugleest_laat_alleen_die_laag_weg(opzet, offline, stuk):
+    """Het filter werkt in SQLite, maar QGIS haalt dit stuk eruit: het hoort bij de vorm van een bron van OGR."""
+    laag = opzet.laag("Eigen filter", "gemengd", "geometrie", "Polygon", f"\"id\" <> 'a{stuk}'")
+    assert opzet.maak() == (NietMee(laag.id(), "Eigen filter", REDEN_FILTER),)
+    project = offline()
+    assert staat_er_niet_in(project, laag.id())
+    assert project.mapLayer(opzet.id("Vlakken")).featureCount() == 2
 
 
 def test_een_bestand_dat_niet_te_lezen_is_ligt_niet_aan_het_filter(opzet):
