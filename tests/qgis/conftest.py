@@ -37,8 +37,8 @@ def lagen_zonder_database(request):
     van de database zou mislukken. Ze kijken naar de boom, de stijl, de bron en de meldingen. Daarom telt hier elke
     laag als geldig en controleert Zet op de database niet (`check_database` geeft None, zoals na een onverwachte
     fout) en leest hij er geen eigen standaardstijlen uit (`read_own_defaults` geeft niets). Het tabblad Stijlen vindt
-    geen stijlopslag (`stijlopslag.lees` en `lees_qml`). Een test met `@pytest.mark.echte_lagen` krijgt het echte
-    gedrag. Zonder `monkeypatch`, om dezelfde reden als `eigen_pg_map`."""
+    geen stijlopslag (`stijlopslag.lees` en `lees_qml`), en schrijven is een fout van de test. Een test met
+    `@pytest.mark.echte_lagen` krijgt het echte gedrag. Zonder `monkeypatch`, om dezelfde reden als `eigen_pg_map`."""
     if request.node.get_closest_marker("echte_lagen"):
         yield
         return
@@ -46,14 +46,27 @@ def lagen_zonder_database(request):
 
     geldig, controle, standaarden = layers.is_valid, layers.check_database, layers.read_own_defaults
     lees, lees_qml = stijlopslag.lees, stijlopslag.lees_qml
+    bewaar, verwijder = stijlopslag.bewaar, stijlopslag.verwijder
+    maak_standaard, geen_standaard = stijlopslag.maak_standaard, stijlopslag.geen_standaard
+
+    def bewaar_niet(verbinding, gebruiker, tabel, geometriekolom, naam, qml, sld, was_standaard=None):
+        raise AssertionError("schrijft naar de database")
+
+    def wijzig_niet(verbinding, gebruiker, stijl_id):
+        raise AssertionError("schrijft naar de database")
+
     layers.is_valid = lambda laag: True
     layers.check_database = lambda qgz, authcfg: None
     layers.read_own_defaults = lambda qgz, authcfg: {}
     stijlopslag.lees = lambda verbinding, gebruiker: stijlopslag.Gelezen((), False)
     stijlopslag.lees_qml = lambda verbinding, stijl_id: ""
+    stijlopslag.bewaar = bewaar_niet
+    stijlopslag.maak_standaard = stijlopslag.geen_standaard = stijlopslag.verwijder = wijzig_niet
     yield
     layers.is_valid, layers.check_database, layers.read_own_defaults = geldig, controle, standaarden
     stijlopslag.lees, stijlopslag.lees_qml = lees, lees_qml
+    stijlopslag.bewaar, stijlopslag.verwijder = bewaar, verwijder
+    stijlopslag.maak_standaard, stijlopslag.geen_standaard = maak_standaard, geen_standaard
 
 
 class Spion(QgsCredentials):

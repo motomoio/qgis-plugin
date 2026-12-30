@@ -441,6 +441,42 @@ Gemeten in `qgis/qgis:3.44.16` en `qgis/qgis:4.4.0`, tegen dezelfde PostGIS als 
 
 De tests die dit vasthouden staan in `tests/qgis/test_stijlopslag.py`, in de CI-job `herverbinden`.
 
+## Stijlen schrijven (2026-12-29, motomoio/core#4782)
+
+Gemeten in `qgis/qgis:3.44.16` en `qgis/qgis:4.4.0`, tegen dezelfde PostGIS als hierboven, met
+`md = QgsProviderRegistry.instance().providerMetadata("postgres")` en `bron` = de verbindingstekst met
+`setDataSource("motomo_data", tabel, geometriekolom)`, zonder sleutelkolom, srid of type; in beide versies hetzelfde:
+
+1. **Bewaren.** `md.saveStyle(bron, qml, sld, naam, "", "", useAsDefault, "")` werkt in een werkthread en geeft
+   True of False; het laatste argument is in Python verplicht. Een nieuwe naam geeft een rij met `owner` = de login en
+   `type` = het soort geometrie. Een lege SLD geeft False (de kolom is xml); `<sld/>` werkt.
+2. **Een naam die al bestaat.** Dan doet `saveStyle` op die laag een UPDATE, van wie de rij ook is. Is ze van een
+   ander, dan raakt die UPDATE door de rijbeveiliging nul rijen en geeft `saveStyle` toch True: er is niets bewaard.
+   Hetzelfde geldt voor `md.deleteStyleById(bron, id, "")`. De naam wordt daarom vooraf beoordeeld, en verwijderen
+   gaat met eigen SQL.
+3. **Een eigen rij overschrijven** vervangt de QML, zet `useasdefault` op het meegegeven argument en laat
+   `update_time` staan.
+4. **`useAsDefault=True`** haalt de vlag van de andere eigen rijen van die laag; rijen van anderen blijven. `bewaar`
+   geeft daarom altijd False mee en zet de vlag van een overschreven standaard zelf terug.
+5. **Zonder schrijfrecht** (`meting`) geeft `saveStyle` False. De eigen SQL geeft dan een fout van de database, en dus
+   `Onbereikbaar`.
+6. **`update ... returning id` en `delete ... returning id`** via `executeSql` geven `[[id]]` als de rij geraakt is en
+   `[]` als de rijbeveiliging het tegenhield, zonder fout.
+7. **Een id meegeven.** `executeSql` kent geen parameters. Eén aanroep met twee opdrachten werkt en geeft het resultaat
+   van de laatste: `select set_config('motomo.stijl', '<id>', true);` en daarna de vaste opdracht met
+   `current_setting('motomo.stijl')::int`.
+
+De SLD komt uit `exportSldStyleV3` (vanaf 3.44): `exportSldStyle` is verouderd en geeft zijn foutmelding in Python niet
+terug. De tekst is dezelfde.
+
+**Na een wissel van lid** (2026-12-30; eerst `schrijver`, daarna `vuller` in dezelfde auth-configuratie) gaf
+`select current_user` nog `schrijver`, maar `saveStyle` schreef meteen als `vuller`: het gebruikt niet de gedeelde
+verbinding van `executeSql`, maar een eigen. De controle vooraf (`AndereLogin`) kijkt naar de gedeelde verbinding. Ze
+houdt het nieuwe lid tegen zolang die nog van het vorige is, maar ziet niet dat de auth-configuratie al van een ander
+is dan de naam die `bewaar` meekrijgt.
+
+De tests die dit vasthouden staan in `tests/qgis/test_stijlen_schrijven.py`, in de CI-job `herverbinden`.
+
 ## Open
 
 - **QGIS op Windows** (installer): niet gemeten. Te proberen zonder `PGSSLROOTCERT` in de omgeving: geeft "Zet op in
