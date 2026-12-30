@@ -73,6 +73,18 @@ NIET_OPGESLAGEN = "Niet opgeslagen: je login mag dit niet wijzigen."
 STIJL_NIET_LEESBAAR = "De stijl van de laag {laag} kon niet worden gelezen."
 SCHRIJVEN_MISLUKT = "De wijziging is mislukt."
 ANDERE_LOGIN = "De databaseverbinding is nog van een andere login. Herstart QGIS en probeer het opnieuw."
+MAAK_STANDAARD = "Maak standaard"
+GEEN_STANDAARD = "Geen standaard meer"
+VERWIJDEREN = "Verwijderen"
+VAN_MOTOMO_TIP = "Deze stijl is van motomo."
+VAN_COLLEGA_TIP = "Deze stijl is van een collega."
+VAN_EEN_ANDER_TIP = {"motomo": VAN_MOTOMO_TIP, "collega": VAN_COLLEGA_TIP}
+AL_STANDAARD_TIP = "Deze stijl is al de standaard."
+GEEN_STANDAARD_TIP = "Deze stijl is geen standaard."
+NU_STANDAARD = "{stijl} is nu de standaard van {laag}."
+NIET_MEER_STANDAARD = "{stijl} is geen standaard meer van {laag}."
+VERWIJDERD = "{stijl} is verwijderd."
+VERWIJDER_VRAAG = "De stijl {stijl} van de laag {laag} verwijderen? Dat kan niet ongedaan worden gemaakt."
 STIJL_ID = Qt.ItemDataRole.UserRole
 
 
@@ -148,6 +160,9 @@ class StijlenTab(QWidget):
         self.vernieuw = QPushButton(VERNIEUWEN, self)
         self.toepassen = QPushButton(TOEPASSEN, self)
         self.opslaan = QPushButton(OPSLAAN, self)
+        self.maak_standaard = QPushButton(MAAK_STANDAARD, self)
+        self.geen_standaard = QPushButton(GEEN_STANDAARD, self)
+        self.verwijderen = QPushButton(VERWIJDEREN, self)
 
         uit = QHBoxLayout()
         uit.setContentsMargins(0, 0, 0, 0)
@@ -163,18 +178,30 @@ class StijlenTab(QWidget):
         knoppen.addStretch(1)
         self._knoppen = QWidget(self)
         self._knoppen.setLayout(knoppen)
+        eigen = QHBoxLayout()
+        eigen.setContentsMargins(0, 0, 0, 0)
+        eigen.addWidget(self.maak_standaard)
+        eigen.addWidget(self.geen_standaard)
+        eigen.addWidget(self.verwijderen)
+        eigen.addStretch(1)
+        self._eigen = QWidget(self)  # wat alleen met een eigen stijl kan
+        self._eigen.setLayout(eigen)
         kolom = QVBoxLayout(self)
         kolom.addWidget(self.uitleg)
         kolom.addWidget(self._uit)
         kolom.addWidget(self.status)
         kolom.addWidget(self.boom, 1)
         kolom.addWidget(self._knoppen)
+        kolom.addWidget(self._eigen)
 
         self.inloggen.clicked.connect(lambda: inloggen())
         self.vernieuw.clicked.connect(self.vernieuwen)
         self.boom.itemSelectionChanged.connect(self._knoppen_bijwerken)
         self.toepassen.clicked.connect(self._toepassen)
         self.opslaan.clicked.connect(self._opslaan)
+        self.maak_standaard.clicked.connect(self._maak_standaard)
+        self.geen_standaard.clicked.connect(self._geen_standaard)
+        self.verwijderen.clicked.connect(self._verwijderen)
         self.destroyed.connect(self._beheer.sluit)
         # Lagen die in het project bij komen of weggaan bepalen de lijst en welke knoppen aan staan. Eén keer na deze
         # ronde van de event loop: QGIS meldt lagen vaak per stuk, en een nieuwe laag staat bij het signaal nog niet
@@ -358,6 +385,7 @@ class StijlenTab(QWidget):
     def _knoppen_bijwerken(self) -> None:
         self._toepassen_bijwerken()
         self._opslaan_bijwerken()
+        self._eigen_bijwerken()
 
     def _toepassen_bijwerken(self) -> None:
         gekozen = self._gekozen()
@@ -504,6 +532,88 @@ class StijlenTab(QWidget):
                 return None
         return naam
 
+    def _eigen_bijwerken(self) -> None:
+        """De drie knoppen voor een eigen stijl; de laag hoeft niet in het project te staan."""
+        gekozen = self._gekozen()
+        maak = geen = ""
+        if gekozen is None:
+            hint = KIES_STIJL_TIP
+        elif not self._schrijven:
+            hint = GEEN_SCHRIJFRECHT_TIP
+        else:
+            laag, stijl = gekozen
+            hint = VAN_EEN_ANDER_TIP.get(stijlen.herkomst(stijl), "")
+            # Een eigen stijl met de vlag die niet (meer) wint, kan opnieuw de standaard worden.
+            maak = AL_STANDAARD_TIP if stijl == laag.standaard else ""
+            geen = "" if stijl.standaard else GEEN_STANDAARD_TIP
+        for knop, tip in (
+            (self.maak_standaard, hint or maak),
+            (self.geen_standaard, hint or geen),
+            (self.verwijderen, hint),
+        ):
+            knop.setEnabled(not tip and not self.bezig)
+            knop.setToolTip(tip)
+
+    def _maak_standaard(self) -> None:
+        gekozen = self._gekozen()
+        if gekozen is None:
+            return
+        laag, stijl = gekozen
+
+        def gelukt(gelezen: stijlopslag.Gelezen) -> bool:
+            # De vlag alleen is niet genoeg: een collega kan intussen later gekozen hebben.
+            nu = stijlen.standaard_per_laag(gelezen.stijlen).get((laag.tabel, laag.geometriekolom))
+            return nu is not None and nu.id == stijl.id
+
+        self._wijzig("Standaard maken", stijlopslag.maak_standaard, laag, stijl, gelukt, NU_STANDAARD)
+
+    def _geen_standaard(self) -> None:
+        gekozen = self._gekozen()
+        if gekozen is None:
+            return
+        laag, stijl = gekozen
+
+        def gelukt(gelezen: stijlopslag.Gelezen) -> bool:
+            return any(s.id == stijl.id and not s.standaard for s in gelezen.stijlen)
+
+        self._wijzig("Standaard uitzetten", stijlopslag.geen_standaard, laag, stijl, gelukt, NIET_MEER_STANDAARD)
+
+    def _verwijderen(self) -> None:
+        """Verwijdert de stijl uit de database, na een bevestiging. Lagen in het project houden hem."""
+        gekozen = self._gekozen()
+        if self.bezig or gekozen is None:
+            return
+        laag, stijl = gekozen
+        volgnummer = self._volgnummer
+        ja = self._bevestig(VERWIJDER_VRAAG.format(stijl=stijl.naam, laag=laag.titel), VERWIJDEREN)
+        if not ja or self._ingehaald(volgnummer):  # het venster heeft een eigen event loop
+            return
+
+        def gelukt(gelezen: stijlopslag.Gelezen) -> bool:
+            return all(s.id != stijl.id for s in gelezen.stijlen)
+
+        self._wijzig("Stijl verwijderen", stijlopslag.verwijder, laag, stijl, gelukt, VERWIJDERD)
+
+    def _wijzig(
+        self,
+        naam: str,
+        actie: Callable[[str, str, int], bool],
+        laag: stijlen.Laag,
+        stijl: stijlen.Stijl,
+        gelukt: Callable[[stijlopslag.Gelezen], bool],
+        succes: str,
+    ) -> None:
+        """Eén van de acties van `stijlopslag` op de rij van deze stijl, via `_schrijf`."""
+        verbinding, gebruiker = self._verbinding, self._gebruiker
+        if verbinding is None or gebruiker is None:
+            return
+        self._schrijf(
+            naam,
+            lambda: actie(verbinding, gebruiker, stijl.id),
+            gelukt,
+            succes.format(stijl=stijl.naam, laag=laag.titel),
+        )
+
     def _schrijf(
         self,
         naam: str,
@@ -575,7 +685,7 @@ class StijlenTab(QWidget):
         ingelogd = self._ingelogd()
         for widget in (self.uitleg, self._uit):
             widget.setVisible(not ingelogd)
-        for widget in (self.boom, self._knoppen):
+        for widget in (self.boom, self._knoppen, self._eigen):
             widget.setVisible(ingelogd)
         self._zet_status(self.status.text())
 

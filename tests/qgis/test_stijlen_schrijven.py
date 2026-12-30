@@ -8,6 +8,7 @@ wat er echt in de tabel staat: QGIS meldt ook succes als de rijbeveiliging het s
 """
 
 import pytest
+from fakes import json_response
 from qgis.core import QgsApplication
 from test_eigen_stijl import (
     KOLOM,
@@ -20,13 +21,17 @@ from test_eigen_stijl import (
 from test_herverbinden import BEHEER, HOST, WACHTWOORD, qgz_voor
 from test_layers import qml_met_kleur, vulkleur
 from test_ongeldige_laag import in_werkthread
+from test_projects_tab import tabs_sluiten  # noqa: F401 - autouse: de tabs na elke test sluiten
+from test_stijlen_tab import StijlOpzet, klik, regels, rijknoppen
 from test_stijlopslag import (
     BUITEN_SLD,
     pg_omgeving,  # noqa: F401 - fixture
 )
+from test_zet_op import ZetOpRoutes
 
 from motomo.api.catalog import DbLogin
 from motomo.core import layers, stijlen, stijlopslag
+from motomo.ui import stijlen_tab
 
 pytestmark = [
     pytest.mark.skipif(
@@ -326,3 +331,59 @@ def test_schrijven_met_een_geweigerde_login_is_onbereikbaar(bron, rij_van, monke
     assert "schrijver" not in str(gevangen.value)
     # Ook een traceback in het log noemt de databasefout niet.
     assert gevangen.value.__cause__ is None and gevangen.value.__suppress_context__
+
+
+def test_het_tabblad_van_het_schrijvende_lid_tegen_de_echte_database(bron, rij_van, project, rood):  # noqa: F811
+    """De knoppen van het tabblad, van de login uit de catalogus tot de rijen in de tabel."""
+    rij_van("vuller", tabel=TABEL, naam="motomo: standaard", standaard=True, qml=rood)
+    rij_van("vuller", tabel=TABEL, naam="van collega", standaard=False, qml=rood)
+    van_vuller = rijen()
+    verbinding = bron("schrijver", "db1")  # de database uit de levering van `ZetOpRoutes`
+    login = DbLogin("schrijver", SCHRIJVER, HOST, 5432, "klant", "verify-full")
+    authcfg = layers.ensure_db_authcfg(login, "db1")
+    qgz = qgz_voor(HOST)
+    layers.import_layers(qgz, project, PID, "Proef", authcfg, database=layers.check_database(qgz, authcfg))
+    antwoord = {
+        "username": login.username,
+        "password": login.password,
+        "host": login.host,
+        "port": login.port,
+        "database": login.database,
+        "sslMode": login.ssl_mode,
+    }
+    o = StijlOpzet(routes=ZetOpRoutes(login=json_response(200, antwoord)), namen=["mijn"])
+
+    def perceel():
+        return dict(regels(o))[TABEL]
+
+    o.laad()
+    assert o.meldingen == [] and o.tab._verbinding == verbinding
+    assert perceel() == [("motomo: standaard", "motomo", "●"), ("van collega", "collega", "")]
+    for stijl_id, hint in zip(
+        (id_van("motomo: standaard"), id_van("van collega")), (stijlen_tab.VAN_MOTOMO_TIP, stijlen_tab.VAN_COLLEGA_TIP)
+    ):
+        o.kies(stijl_id)
+        assert [(k.isEnabled(), k.toolTip()) for k in rijknoppen(o)] == [(False, hint)] * 3
+
+    o.kies_laag(TABEL)
+    klik(o, o.tab.opslaan)
+    assert o.succes == ["mijn is opgeslagen als eigen stijl van perceel."] and o.meldingen == []
+    assert rijen()[:2] == van_vuller
+    assert [r[1:4] for r in rijen()[2:]] == [("mijn", "schrijver", False)]
+    mijn = id_van("mijn")
+    assert o.tab._gekozen_id() == mijn
+
+    klik(o, o.tab.maak_standaard)
+    assert o.succes[1:] == ["mijn is nu de standaard van perceel."] and o.meldingen == []
+    assert rijen()[:2] == van_vuller and [r[:4] for r in rijen()[2:]] == [(mijn, "mijn", "schrijver", True)]
+    assert perceel() == [("motomo: standaard", "motomo", ""), ("mijn", "eigen", "●"), ("van collega", "collega", "")]
+
+    klik(o, o.tab.geen_standaard)
+    assert o.succes[2:] == ["mijn is geen standaard meer van perceel."] and o.meldingen == []
+    assert rijen()[:2] == van_vuller and [r[:4] for r in rijen()[2:]] == [(mijn, "mijn", "schrijver", False)]
+    assert perceel()[0] == ("motomo: standaard", "motomo", "●")
+
+    klik(o, o.tab.verwijderen)
+    assert o.succes[3:] == ["mijn is verwijderd."] and o.meldingen == [] and len(o.bevestigingen) == 1
+    assert rijen() == van_vuller
+    assert perceel() == [("motomo: standaard", "motomo", "●"), ("van collega", "collega", "")]

@@ -8,6 +8,9 @@ Het formaat volgt [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/); vers
   stijl op de laag staan.
 - Nieuw tabblad Stijlen: per laag de stijlen van motomo, van jou en van collega's uit de database, met welke de
   standaard is. Toepassen zet de gekozen stijl op de laag in je project.
+- Tabblad Stijlen: sla de stijl van een laag op als eigen stijl in de database, kies welke eigen stijl de standaard is,
+  zet de standaard uit of verwijder een eigen stijl. Stijlen van motomo en van collega's kun je toepassen maar niet
+  wijzigen.
 
 ## 0.1.12
 
