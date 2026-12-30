@@ -1633,7 +1633,8 @@ class ProjectsTab(QWidget):
         return ov.MISLUKT
 
     def _offline_voorbereiden(self) -> None:
-        """Eerst de databaselogin, zoals Zet op; daarna `_offline_controleren`."""
+        """Eerst de databaselogin, zoals Zet op, met de projecten en entiteiten van nu: het tabblad kan nog laden
+        of zijn laden kan mislukt zijn. Daarna `_offline_controleren`."""
         if self.offline_stand != "rust" or not self._ingelogd() or not heeft_motomo_lagen(QgsProject.instance()):
             return
         self.offline_stand = "voorbereiden"
@@ -1646,7 +1647,8 @@ class ProjectsTab(QWidget):
             levering = catalog.delivery(client)
             if levering.state == "not-delivering" or not levering.database_id:
                 return levering
-            return levering.database_id, catalog.db_login(client, levering.database_id)
+            login = catalog.db_login(client, levering.database_id)
+            return levering.database_id, login, catalog.projects(client), catalog.entities(client)
 
         self._beheer.start(
             "motomo: offline map voorbereiden",
@@ -1662,13 +1664,17 @@ class ProjectsTab(QWidget):
             raise fout
         if isinstance(uitkomst, Delivery):
             raise KopieFout(levering_tekst(uitkomst) or LEVERING_ONBEKEND)
-        database_id, login = uitkomst
+        database_id, login, projecten, entiteiten = uitkomst
         authcfg = layers.ensure_db_authcfg(login, database_id)
         service = tls.service_for(authcfg)
         if service is None:
             raise KopieFout(ov.GEEN_SERVICE)
-        namen = {pid: project.name for pid, project in self._projecten.items()}
-        inv = inventaris(QgsProject.instance(), self._entiteiten, namen)
+        inv = inventaris(
+            QgsProject.instance(),
+            entiteiten,
+            {project.id: project.name for project in projecten},
+            bij_login=lambda laag: layers.bij_login(laag.source(), login, authcfg, service),
+        )
 
         def klaar(fout: BaseException | None, redenen) -> None:
             self._offline_afgeschermd(self._offline_tonen, nummer, inv, login, service, fout, redenen)
@@ -1787,7 +1793,8 @@ class ProjectsTab(QWidget):
             self._melding(self._offline_fouttekst(fout))
             return
         niet_mee: tuple[NietMee, ...] = (*inv.niet_mee, *erbij)
-        self._succes(ov.klaar_tekst(doel, gekopieerd, niet_mee))
+        # De berichtenbalk leest HTML; de laagnamen en het pad komen van de gebruiker.
+        self._succes(html.escape(ov.klaar_tekst(doel, gekopieerd, niet_mee), quote=False))
         vraag = ov.OpenenVraag(niet_mee, self)
         vraag.finished.connect(lambda _code=0: self._offline_beantwoord(vraag, doel))
         self.offline_vraag = vraag

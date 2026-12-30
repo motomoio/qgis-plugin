@@ -9,13 +9,16 @@ from pathlib import Path
 import pytest
 from fakes import json_response
 from qgis.core import QgsApplication, QgsProject
-from qgis.PyQt.QtWidgets import QFileDialog
+from qgis.gui import QgsMessageBar
+from qgis.PyQt.QtWidgets import QFileDialog, QTextBrowser
 from test_offline_inventaris import postgis, wms
 from test_projects_tab import ENTITEITEN, PID, Opzet, Routes, pomp, stand
+from test_zet_op import LOGIN as ZET_OP_LOGIN
 from test_zet_op import ZetOpRoutes
 
 from motomo.core import stijlopslag
 from motomo.core.offline_inventaris import (
+    REDEN_ANDERE_DATABASE,
     REDEN_FILTER,
     REDEN_GEEN_LEESRECHT,
     REDEN_GEEN_TABEL,
@@ -29,6 +32,10 @@ from motomo.ui import projects_tab
 NAAM = "Veldwerk"
 GEHEIM = "geheim-in-een-foutmelding"
 TIJD = "2026-12-10T08:00:00Z"
+
+
+# De database van de lagen uit `postgis`.
+LOGIN = {**ZET_OP_LOGIN, "host": "db.invalid", "database": "klant"}
 
 
 class Kopie(OfflineKopieTask):
@@ -128,7 +135,7 @@ class OfflineOpzet(Opzet):
 def routes_met_login():
     aspect = {**ENTITEITEN[0]["aspects"][0], "table": "gebruiksdoel", "state": stand(rows=7)}
     pand = {**ENTITEITEN[0], "aspects": [aspect]}
-    return ZetOpRoutes(entities=json_response(200, [pand, ENTITEITEN[1]]))
+    return ZetOpRoutes(login=json_response(200, LOGIN), entities=json_response(200, [pand, ENTITEITEN[1]]))
 
 
 def lagen():
@@ -176,6 +183,21 @@ def o(tmp_path, monkeypatch):
     QgsProject.instance().setTitle(NAAM)
     lagen()
     return OfflineOpzet(tmp_path, monkeypatch)
+
+
+def in_de_balk(tekst):
+    """Wat de gebruiker leest als de plugin `tekst` in de echte berichtenbalk zet: die leest hem als HTML."""
+
+    class Iface:
+        balk = QgsMessageBar()
+
+        def messageBar(self):  # noqa: N802 - de naam van QGIS
+            return self.balk
+
+    iface = Iface()
+    MotomoPlugin(iface)._succes(tekst)
+    (regel,) = iface.balk.findChildren(QTextBrowser)
+    return regel.toPlainText()
 
 
 def doelmap(o):
@@ -277,6 +299,57 @@ def test_zonder_bestaande_map_start_er_niets(o, tekst):
     venster.map.setText(tekst)
     venster.maken.click()
     assert venster.isVisible() and venster.fout.text() == ov.MAP_WEG and Kopie.gemaakt == []
+
+
+def test_lagen_van_een_andere_organisatie_gaan_niet_mee(o):
+    postgis(QgsProject.instance(), "Panden elders", "pand", motomo="elders", host="ander.invalid")
+    o.start()
+    o.klaar()
+    ((_paden, _gekopieerd, inv),) = o.geschreven
+    assert "Panden elders" not in [naam for bron in inv.mee for naam in bron.laag_namen]
+    assert [(laag.naam, laag.reden) for laag in inv.niet_mee] == [("Panden elders", REDEN_ANDERE_DATABASE)]
+    assert "Panden elders" in in_de_balk(*o.succes)
+
+
+def test_met_alleen_lagen_van_een_andere_organisatie_start_er_niets(tmp_path, monkeypatch):
+    postgis(QgsProject.instance(), "Panden elders", "pand", motomo="elders", host="ander.invalid")
+    o = OfflineOpzet(tmp_path, monkeypatch)
+    o.redenen = AssertionError("vraagt de database")
+    venster = o.open()
+    assert not venster.maken.isEnabled() and venster.fout.text() == ov.ANDERE_ORGANISATIE
+    assert groepen(venster) == {ov.GROEP_NIET_MEE: [("Panden elders", REDEN_ANDERE_DATABASE)]}
+    assert Kopie.gemaakt == [] and list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("eerste", ["mislukt", "hangt"])
+def test_zonder_geladen_tabblad_kloppen_de_namen_en_aantallen_toch(tmp_path, monkeypatch, eerste):
+    lagen()
+    poort, routes = threading.Event(), routes_met_login()
+    projecten, aanroepen = routes.antwoorden["/projects"], []
+
+    def antwoord():
+        aanroepen.append(1)
+        if len(aanroepen) > 1:
+            return projecten
+        if eerste == "hangt":
+            poort.wait(10)
+        return json_response(503, {"statusCode": 503, "message": "Even geduld."})
+
+    routes.antwoorden["/projects"] = antwoord
+    monkeypatch.setattr(OfflineOpzet, "laad", lambda self: pomp(lambda: aanroepen))
+    o = OfflineOpzet(tmp_path, monkeypatch, routes)
+    if eerste == "mislukt":
+        pomp(lambda: not o.tab.bezig)
+    try:
+        venster = o.open()
+        assert o.tab._projecten == {}
+        assert ("Panden", "1.200") in groepen(venster)[ov.GROEP_MEE]
+        venster.map.setText(str(tmp_path))
+        venster.maken.click()
+        pomp(lambda: o.geschreven, 10)
+        assert o.geschreven[0][2].projecten == ((PID, "Utrecht"),)
+    finally:
+        poort.set()
 
 
 # -- de voorbereiding mislukt ----------------------------------------------------------------------------
@@ -408,18 +481,18 @@ def test_na_afloop_het_pad_de_tekstkolommen_en_wat_niet_mee_kon(o, monkeypatch):
     gelezen = []
     monkeypatch.setattr(QgsProject.instance(), "read", lambda pad: gelezen.append(pad) or True, raising=False)
     o.redenen = {("perceel", "geometrie"): REDEN_GEEN_LEESRECHT}
-    o.erbij = (NietMee("x", "<b>Gefilterd", REDEN_FILTER),)
+    o.erbij = (NietMee("x", "<b>A<c & d &amp; e", REDEN_FILTER),)
     o.start()
     o.klaar()
     (paden, gekopieerd, inv), = o.geschreven
     assert paden.map == str(doelmap(o)) and doelmap(o).is_dir()
     assert [k.brontabel for k in gekopieerd] == ["pand", "gebruiksdoel"]
     assert inv.projecten == ((PID, "Utrecht"),)
-    (tekst,) = o.succes
-    assert str(doelmap(o)) in tekst and "pand.details" in tekst and "Percelen, <b>Gefilterd" in tekst
+    tekst = in_de_balk(*o.succes)
+    assert str(doelmap(o)) in tekst and "pand.details" in tekst and "Percelen, <b>A<c & d &amp; e." in tekst
     assert o.meldingen == []
     vraag = o.tab.offline_vraag
-    assert vraag.text().startswith(ov.OPENEN_VRAAG) and f"<b>Gefilterd: {REDEN_FILTER}" in vraag.text()
+    assert vraag.text().startswith(ov.OPENEN_VRAAG) and f"<b>A<c & d &amp; e: {REDEN_FILTER}" in vraag.text()
     assert gelezen == []
     vraag.openen.click()
     assert gelezen == [paden.qgz] and o.tab.offline_vraag is None

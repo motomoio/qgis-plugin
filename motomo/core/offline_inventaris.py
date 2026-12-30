@@ -17,6 +17,7 @@ from .offline_kopie import HOOFDGEOMETRIE, gpkg_tabel
 REDEN_ONGELDIG = "De laag is niet geladen."
 REDEN_GEEN_TABEL = "De laag komt niet rechtstreeks uit een tabel."
 REDEN_GEEN_LEESRECHT = "Je mag deze tabel niet lezen, of hij bestaat niet meer."
+REDEN_ANDERE_DATABASE = "De laag hoort bij een andere database of verbinding dan je login."
 REDEN_FILTER = "Het filter van deze laag werkt niet in een offline kopie."
 REDEN_LATER_TOEGEVOEGD = "De laag kwam erbij terwijl de offline map werd gemaakt."
 
@@ -57,8 +58,13 @@ def inventaris(
     entiteiten: Sequence[Entity],
     projectnamen: Mapping[str, str],
     geldig: Callable[[QgsMapLayer], bool] | None = None,
+    bij_login: Callable[[QgsMapLayer], bool] | None = None,
 ) -> Inventaris:
-    """Zonder `geldig` telt `layers.is_valid`, opgezocht bij de aanroep zodat de tests hem kunnen vervangen."""
+    """Zonder `geldig` telt `layers.is_valid`, opgezocht bij de aanroep zodat de tests hem kunnen vervangen.
+
+    `bij_login` zegt of een laag op de database staat waaruit gekopieerd wordt (`layers.bij_login`). Zonder die vraag
+    telt elke laag; wie daarna echt kopieert geeft hem mee, anders komt de data van een andere organisatie onder deze
+    laag."""
     geldig = geldig or layers.is_valid
     gevonden: list[tuple[QgsMapLayer, tuple[str, str]]] = []
     bekend = set()  # ook de paren van lagen die niet mee kunnen
@@ -71,6 +77,8 @@ def inventaris(
                 verbinding_nodig.append(laag.name())
         elif uri.table().startswith("("):  # een subquery
             niet_mee.append(NietMee(laag.id(), laag.name(), REDEN_GEEN_TABEL))
+        elif bij_login is not None and not bij_login(laag):
+            niet_mee.append(NietMee(laag.id(), laag.name(), REDEN_ANDERE_DATABASE))
         else:
             paar = (uri.table(), uri.geometryColumn())
             bekend.add(paar)

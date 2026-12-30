@@ -700,6 +700,16 @@ def _zelfde_bron(laagbron: str, motomobron: str, authcfg: str, service: str | No
     return (bekend.get("host"), bekend.get("port")) == doel  # (ii) bekend
 
 
+def bij_login(laagbron: str, login: DbLogin, authcfg: str, service: str | None) -> bool:
+    """Of een motomo-laag op de database van deze login staat, met dezelfde maat als herstel (`_zelfde_bron`): dezelfde
+    databasenaam op dezelfde host en poort, via een verbinding van motomo. De host telt: elke organisatie heeft een
+    eigen host, de databasenaam kan gelijk zijn. Voor elke tabel; of die er is, zegt dit niet."""
+    laag, van_login = QgsDataSourceUri(laagbron), QgsDataSourceUri()
+    van_login.setConnection(login.host, str(login.port), login.database, "", "")
+    van_login.setDataSource(laag.schema(), laag.table(), laag.geometryColumn())
+    return _zelfde_bron(laagbron, van_login.uri(False), authcfg, service)
+
+
 def _in_volgorde(sleutels: Iterable[str], volgorde: dict[str, int]) -> tuple[str, ...]:
     """De sleutels in de tekenvolgorde van het bronproject; onbekende achteraan, op naam."""
     return tuple(sorted(sleutels, key=lambda k: (volgorde.get(k, len(volgorde)), k)))

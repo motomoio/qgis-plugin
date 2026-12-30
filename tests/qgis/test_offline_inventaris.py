@@ -8,6 +8,7 @@ from qgis.core import QgsProject, QgsRasterLayer, QgsVectorLayer
 from motomo.api.catalog import Aspect, Entity, TableState
 from motomo.core import layers
 from motomo.core.offline_inventaris import (
+    REDEN_ANDERE_DATABASE,
     REDEN_GEEN_LEESRECHT,
     REDEN_GEEN_TABEL,
     REDEN_ONGELDIG,
@@ -53,8 +54,8 @@ def voeg_toe(project, laag):
     return laag
 
 
-def postgis(project, naam, tabel, kolom="geometrie", sql="", motomo=PID, schema="motomo_data"):
-    bron = "dbname='klant' host=db.invalid port=5432 sslmode=disable key='id'"
+def postgis(project, naam, tabel, kolom="geometrie", sql="", motomo=PID, schema="motomo_data", host="db.invalid"):
+    bron = f"dbname='klant' host={host} port=5432 sslmode=disable key='id'"
     plek = f'"{schema}"."{tabel}"' if schema else f'"{tabel}"'
     bron += f" table={plek}" + (f" ({kolom})" if kolom else "") + f" sql={sql}"
     laag = QgsVectorLayer(bron, naam, "postgres")
@@ -212,3 +213,34 @@ def test_het_samengevoegde_paar_gaat_mee_met_een_geldige_laag(project, geldige):
     assert list(per_paar(inv)) == [WEGDEEL]
     assert per_paar(inv)[WEGDEEL].laag_ids == (id_van(project, geldige),)
     assert [n.reden for n in inv.niet_mee] == [REDEN_ONGELDIG]
+
+
+def van_login(laag):
+    return "host=db.invalid" in laag.source()
+
+
+def test_een_laag_van_een_andere_database_gaat_niet_mee_ook_niet_op_dezelfde_tabel(project):
+    postgis(project, "Wegen", "bgt_wegdeel")
+    postgis(project, "Wegen elders", "bgt_wegdeel", motomo=PID2, host="ander.invalid")
+    postgis(project, "Kruinlijnen elders", "bgt_wegdeel", "kruinlijn", motomo=PID2, host="ander.invalid")
+    inv = inventaris(project, ENTITEITEN, NAMEN, alles_geldig, van_login)
+    assert list(per_paar(inv)) == [WEGDEEL] and per_paar(inv)[WEGDEEL].laag_namen == ("Wegen",)
+    assert inv.niet_mee == tuple(
+        NietMee(id_van(project, naam), naam, REDEN_ANDERE_DATABASE) for naam in ("Wegen elders", "Kruinlijnen elders")
+    )
+    assert inv.projecten == ((PID, "Centrum"),)
+
+
+def test_de_tabel_van_een_andere_database_bepaalt_het_paar_niet(project):
+    """Een laag zonder geometrie voegt zich bij de hoofdgeometrie van haar tabel, maar niet bij die van een ander."""
+    postgis(project, "Eigendom", "perceel__eigendom", "")
+    postgis(project, "Elders", "perceel__eigendom", motomo=PID2, host="ander.invalid")
+    inv = inventaris(project, ENTITEITEN, NAMEN, alles_geldig, van_login)
+    assert list(per_paar(inv)) == [EIGENDOM]
+
+
+def test_met_alleen_lagen_van_een_andere_database_gaat_er_niets_mee(project):
+    postgis(project, "Elders", "bgt_wegdeel", host="ander.invalid")
+    inv = inventaris(project, ENTITEITEN, NAMEN, alles_geldig, van_login)
+    assert inv.mee == inv.projecten == ()
+    assert [laag.reden for laag in inv.niet_mee] == [REDEN_ANDERE_DATABASE]

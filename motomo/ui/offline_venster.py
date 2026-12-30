@@ -23,7 +23,7 @@ from qgis.PyQt.QtWidgets import (
     QWidget,
 )
 
-from ..core.offline_inventaris import Inventaris, NietMee
+from ..core.offline_inventaris import REDEN_ANDERE_DATABASE, Inventaris, NietMee
 from ..core.offline_kopie import Paden
 from ..tasks.offline_kopie import MAP_BESTAAT as MAP_BESTAAT  # dezelfde teksten als de taak
 from ..tasks.offline_kopie import MISLUKT as MISLUKT
@@ -51,6 +51,10 @@ GROEP_NIET_MEE = "Kan niet mee"
 GROEP_VERBINDING = "Werkt alleen met een verbinding"
 RIJEN_ONBEKEND = "onbekend"
 NIETS_MEE = "Geen enkele laag van motomo kan mee. Een offline map maken kan nu niet."
+ANDERE_ORGANISATIE = (
+    "De lagen van motomo in dit project horen niet bij de database van je login. Log in bij de organisatie van dit "
+    "project en probeer het opnieuw."
+)
 MAP_LABEL = "Bewaren in"
 MAP_KIEZEN = "Kies een map"
 KIEZEN = "Kies…"
@@ -120,7 +124,7 @@ class OfflineVenster(QDialog):
         self.maken.setDefault(True)
         self.maken.setEnabled(bool(inventaris.mee))
         self.annuleren = QPushButton(ANNULEREN, self)
-        self.toon_fout("" if inventaris.mee else NIETS_MEE)
+        self.toon_fout("" if inventaris.mee else _niets_mee(inventaris))
 
         map_rij = QHBoxLayout()
         map_rij.addWidget(QLabel(MAP_LABEL, self))
@@ -188,6 +192,11 @@ class OpenenVraag(QMessageBox):
         self.niet_nu = self.addButton(NIET_OPENEN, QMessageBox.ButtonRole.RejectRole)
         self.setDefaultButton(self.openen)
         self.setEscapeButton(self.niet_nu)
+
+
+def _niets_mee(inventaris: Inventaris) -> str:
+    elders = all(laag.reden == REDEN_ANDERE_DATABASE for laag in inventaris.niet_mee)
+    return ANDERE_ORGANISATIE if elders and inventaris.niet_mee else NIETS_MEE
 
 
 def _rijen(aantal: int | None) -> str:
