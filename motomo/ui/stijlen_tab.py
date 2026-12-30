@@ -5,10 +5,14 @@ nieuwe laag krijgt. Alleen met een sessie; zonder toont het de uitleg en de knop
 Laden gaat in twee taken met een stap op de hoofdthread ertussen, zoals "Zet op": eerst de levering en de
 databaselogin, dan de auth-configuratie (QgsAuthManager), dan het lezen van de database.
 
-Toepassen leest de QML van de gekozen stijl in een taak en zet hem op de hoofdthread op één laag in het project."""
+Toepassen leest de QML van de gekozen stijl in een taak en zet hem op de hoofdthread op één laag in het project.
+
+Schrijven gebeurt alleen na een klik en gaat via `_schrijf`: de wijziging en het opnieuw lezen van de lijst in één taak,
+en pas succes als het resultaat in die lijst staat."""
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Callable
 
 from qgis.core import Qgis, QgsMapLayer, QgsMessageLog, QgsProject, QgsTask
@@ -17,7 +21,9 @@ from qgis.PyQt.QtWidgets import (
     QAbstractItemView,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
+    QMessageBox,
     QPushButton,
     QTreeWidget,
     QTreeWidgetItem,
@@ -30,6 +36,7 @@ from ..api.catalog import DbLogin, Delivery
 from ..api.client import ApiClient
 from ..api.errors import ApiError, NotLoggedIn
 from ..core import layers, stijlen, stijlopslag
+from .bevestigvraag import Bevestigvraag
 from .projects_tab import LEVERING_ONBEKEND, levering_tekst, zet_op_foutmelding
 from .taken import TaakBeheer
 
@@ -49,7 +56,47 @@ TOEGEPAST = "{stijl} staat nu op de laag {laag}."
 PAST_NIET = "De stijl {stijl} past niet op de laag {laag}; er is niets veranderd."
 STIJL_WEG = "De stijl {stijl} staat niet meer in de database. Vernieuw de lijst."
 TOEPASSEN_MISLUKT = "De stijl toepassen is mislukt."
+OPSLAAN = "Opslaan als eigen stijl…"
+OPSLAAN_TITEL = "Opslaan als eigen stijl"
+NAAM_VRAAG = "Naam van de stijl voor {laag}:"
+GEEN_SCHRIJFRECHT_TIP = "Je login mag geen stijlen opslaan."
+KIES_LAAG_TIP = "Kies eerst een laag of een stijl."
+NAAM_VAN_MOTOMO = "Die naam is van motomo. Kies een andere naam."
+NAAM_VAN_COLLEGA = "Een collega heeft al een stijl met die naam op deze laag. Kies een andere naam."
+NAAM_LEEG = "Geef de stijl een naam."
+NAAM_GEWEIGERD = {"leeg": NAAM_LEEG, "motomo": NAAM_VAN_MOTOMO, "collega": NAAM_VAN_COLLEGA}
+OVERSCHRIJVEN_VRAAG = "Je hebt al een stijl {stijl} op de laag {laag}. Overschrijven?"
+OVERSCHRIJVEN = "Overschrijven"
+ANNULEREN = "Annuleren"
+OPGESLAGEN = "{stijl} is opgeslagen als eigen stijl van {laag}."
+NIET_OPGESLAGEN = "Niet opgeslagen: je login mag dit niet wijzigen."
+STIJL_NIET_LEESBAAR = "De stijl van de laag {laag} kon niet worden gelezen."
+SCHRIJVEN_MISLUKT = "De wijziging is mislukt."
+ANDERE_LOGIN = "De databaseverbinding is nog van een andere login. Herstart QGIS en probeer het opnieuw."
 STIJL_ID = Qt.ItemDataRole.UserRole
+
+
+def vraag_naam(parent: QWidget | None, laag: str) -> str | None:
+    """Vraagt in een modaal venster de naam van de stijl; None bij annuleren."""
+    naam, ja = QInputDialog.getText(parent, OPSLAAN_TITEL, NAAM_VRAAG.format(laag=laag))
+    return naam if ja else None
+
+
+def bevestig_venster(parent: QWidget | None, vraag: str, knop: str) -> tuple[QMessageBox, QPushButton]:
+    """De vraag voor een wijziging die een eigen stijl kan kosten; Annuleren is de standaard (`Bevestigvraag`)."""
+    box = Bevestigvraag(parent)
+    box.setIcon(QMessageBox.Icon.Question)
+    box.setText(vraag)
+    return box, box.zet_knoppen(knop, ANNULEREN)
+
+
+def bevestig(parent: QWidget | None, vraag: str, knop: str) -> bool:
+    """Toont `bevestig_venster` modaal; True als de gebruiker de knop koos."""
+    box, doen = bevestig_venster(parent, vraag, knop)
+    box.exec()
+    gekozen = box.clickedButton() is doen
+    box.deleteLater()
+    return gekozen
 
 
 class StijlenTab(QWidget):
@@ -62,6 +109,8 @@ class StijlenTab(QWidget):
         succes: Callable[[str], None] | None = None,
         geselecteerde_lagen: Callable[[], list] = lambda: [],
         parent: QWidget | None = None,
+        vraag_naam: Callable[[str], str | None] | None = None,
+        bevestig: Callable[[str, str], bool] | None = None,
     ):
         super().__init__(parent)
         self._client = client
@@ -69,13 +118,17 @@ class StijlenTab(QWidget):
         self._ingelogd = ingelogd
         self._succes = succes or melding
         self._geselecteerde_lagen = geselecteerde_lagen  # de lagen die in de lagenboom van QGIS gekozen zijn
+        self._vraag_naam = vraag_naam or self._toon_naamvenster
+        self._bevestig = bevestig or self._toon_bevestigvenster
         self._beheer = TaakBeheer()
         self._volgnummer = 0  # alleen het antwoord op de laatste aanvraag mag de boom bijwerken
         self._geladen = False
         self._was_ingelogd: bool | None = None
         self._verbinding: str | None = None  # waarmee `_lagen` is gelezen
         self._gebruiker: str | None = None  # de databaselogin waarvoor `_lagen` is gelezen
-        self._lagen: tuple[stijlen.Laag, ...] = ()
+        self._stijlen: tuple[stijlen.Stijl, ...] = ()
+        self._schrijven = False  # of de login stijlen mag opslaan
+        self._lagen: tuple[stijlen.Laag, ...] = ()  # `_stijlen` per laag, met de lagen in het project; zo staat de boom
         self.bezig = False
 
         self.uitleg = QLabel(UITLEG, self)
@@ -94,6 +147,7 @@ class StijlenTab(QWidget):
         kop.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         self.vernieuw = QPushButton(VERNIEUWEN, self)
         self.toepassen = QPushButton(TOEPASSEN, self)
+        self.opslaan = QPushButton(OPSLAAN, self)
 
         uit = QHBoxLayout()
         uit.setContentsMargins(0, 0, 0, 0)
@@ -105,6 +159,7 @@ class StijlenTab(QWidget):
         knoppen.setContentsMargins(0, 0, 0, 0)
         knoppen.addWidget(self.vernieuw)
         knoppen.addWidget(self.toepassen)
+        knoppen.addWidget(self.opslaan)
         knoppen.addStretch(1)
         self._knoppen = QWidget(self)
         self._knoppen.setLayout(knoppen)
@@ -117,19 +172,21 @@ class StijlenTab(QWidget):
 
         self.inloggen.clicked.connect(lambda: inloggen())
         self.vernieuw.clicked.connect(self.vernieuwen)
-        self.boom.itemSelectionChanged.connect(self._toepassen_bijwerken)
+        self.boom.itemSelectionChanged.connect(self._knoppen_bijwerken)
         self.toepassen.clicked.connect(self._toepassen)
+        self.opslaan.clicked.connect(self._opslaan)
         self.destroyed.connect(self._beheer.sluit)
-        # Lagen die in het project bij komen of weggaan bepalen of Toepassen kan. Eén keer na deze ronde van de event
-        # loop: QGIS meldt lagen vaak per stuk, en een nieuwe laag staat bij het signaal nog niet in de lagenboom.
+        # Lagen die in het project bij komen of weggaan bepalen de lijst en welke knoppen aan staan. Eén keer na deze
+        # ronde van de event loop: QGIS meldt lagen vaak per stuk, en een nieuwe laag staat bij het signaal nog niet
+        # in de lagenboom.
         self._lagen_timer = QTimer(self)
         self._lagen_timer.setSingleShot(True)
         self._lagen_timer.setInterval(0)
-        self._lagen_timer.timeout.connect(self._toepassen_bijwerken)
+        self._lagen_timer.timeout.connect(self._project_bijwerken)
         QgsProject.instance().layersAdded.connect(self._lagen_gewijzigd)
         QgsProject.instance().layersRemoved.connect(self._lagen_gewijzigd)
         self._weergave_bijwerken()
-        self._toepassen_bijwerken()
+        self._knoppen_bijwerken()
 
     # -- sessie en laden ---------------------------------------------------------------------------------
 
@@ -147,7 +204,7 @@ class StijlenTab(QWidget):
         if not ingelogd:
             self.annuleer()
             self._geladen = False
-            self._weergeven((), None, None)
+            self._weergeven(None, None, None)
         self._weergave_bijwerken()
         self.ververs_als_nodig()
 
@@ -191,7 +248,7 @@ class StijlenTab(QWidget):
         levering, login = resultaat
         if login is None:
             self._klaar_met_laden(levering_tekst(levering) or LEVERING_ONBEKEND)
-            self._weergeven((), None, None)
+            self._weergeven(None, None, None)
             return
         try:
             # Kan het venster voor het hoofdwachtwoord openen; daarbinnen kan de sessie verlopen of de plugin sluiten.
@@ -231,9 +288,8 @@ class StijlenTab(QWidget):
             return
         try:
             (gelezen,) = resultaat
-            lagen = stijlen.per_laag(gelezen.stijlen) if gelezen.beschikbaar else ()
-            self._klaar_met_laden("" if lagen else GEEN_STIJLEN)
-            self._weergeven(lagen, verbinding, gebruiker)
+            self._weergeven(gelezen, verbinding, gebruiker)
+            self._klaar_met_laden(self._lijst_status())
         except Exception as mislukt:  # noqa: BLE001 - QGIS slikt een fout in een terugroep in; dan bleef het bezig
             self._laden_mislukt(mislukt)
 
@@ -260,7 +316,7 @@ class StijlenTab(QWidget):
     def _zet_bezig(self, bezig: bool) -> None:
         self.bezig = bezig
         self.vernieuw.setEnabled(not bezig)
-        self._toepassen_bijwerken()
+        self._knoppen_bijwerken()
 
     def annuleer(self) -> None:
         """Lopende taken afbreken (dock gesloten); een latere terugroep raakt het tabblad niet meer."""
@@ -296,8 +352,12 @@ class StijlenTab(QWidget):
         return stijlen.kies_laag(lagen, self._geselecteerde_lagen())
 
     def _lagen_gewijzigd(self, *_) -> None:
-        if self._lagen:
+        if self._verbinding is not None:
             self._lagen_timer.start()
+
+    def _knoppen_bijwerken(self) -> None:
+        self._toepassen_bijwerken()
+        self._opslaan_bijwerken()
 
     def _toepassen_bijwerken(self) -> None:
         gekozen = self._gekozen()
@@ -316,7 +376,7 @@ class StijlenTab(QWidget):
         laag, stijl = gekozen
         doel = self._doellaag(laag)
         if doel is None:  # net uit het project gehaald; de timer liep nog niet
-            self._toepassen_bijwerken()
+            self._knoppen_bijwerken()
             return
         doel_id = doel.id()  # alleen de laag van de klik krijgt de stijl, wat er tijdens het lezen ook verandert
         self._volgnummer += 1
@@ -376,6 +436,139 @@ class StijlenTab(QWidget):
         QgsMessageLog.logMessage(f"Stijl toepassen: {type(fout).__name__}", "motomo", Qgis.MessageLevel.Warning)
         self._melding(TOEPASSEN_MISLUKT)
 
+    # -- schrijven ---------------------------------------------------------------------------------------
+
+    def _opslaan_bijwerken(self) -> None:
+        laag = self._gekozen_laag()
+        if laag is None:
+            hint = KIES_LAAG_TIP
+        elif not self._schrijven:
+            hint = GEEN_SCHRIJFRECHT_TIP
+        else:
+            hint = "" if self._doellaag(laag) is not None else NIET_IN_PROJECT_TIP
+        self.opslaan.setEnabled(not hint and not self.bezig)
+        self.opslaan.setToolTip(hint)
+
+    def _opslaan(self) -> None:
+        """Bewaart de stijl die bij de klik op de laag in het project staat, onder een gevraagde naam."""
+        laag, verbinding, gebruiker = self._gekozen_laag(), self._verbinding, self._gebruiker
+        if self.bezig or laag is None or verbinding is None or gebruiker is None:
+            return
+        doel = self._doellaag(laag)
+        if doel is None:  # net uit het project gehaald; de timer liep nog niet
+            self._knoppen_bijwerken()
+            return
+        # Vóór de vensters: die hebben een eigen event loop, en daarna hoeft de laag er niet meer te zijn.
+        stijl = stijlopslag.stijl_van(doel)
+        if stijl is None:
+            self._melding(STIJL_NIET_LEESBAAR.format(laag=laag.titel))
+            return
+        naam = self._gevraagde_naam(laag)
+        if naam is None:
+            return
+        qml, sld = stijl
+        vorige = stijlen.eigen_met_naam(laag, naam)
+        was_standaard = vorige.id if vorige is not None and vorige.standaard else None
+
+        def bewaar() -> bool:
+            return stijlopslag.bewaar(
+                verbinding, gebruiker, laag.tabel, laag.geometriekolom, naam, qml, sld, was_standaard
+            )
+
+        def bewaarde(gelezen: stijlopslag.Gelezen) -> stijlen.Stijl | None:
+            sleutel = (laag.tabel, laag.geometriekolom)
+            nu = tuple(s for s in gelezen.stijlen if (s.tabel, s.geometriekolom) == sleutel)
+            return stijlen.eigen_met_naam(replace(laag, stijlen=nu), naam)
+
+        def gelukt(gelezen: stijlopslag.Gelezen) -> bool:
+            nieuw = bewaarde(gelezen)
+            return nieuw is not None and (was_standaard is None or nieuw.standaard)
+
+        self._schrijf("Stijl opslaan", bewaar, gelukt, OPGESLAGEN.format(stijl=naam, laag=laag.titel), kies=bewaarde)
+
+    def _gevraagde_naam(self, laag: stijlen.Laag) -> str | None:
+        """De naam waaronder de stijl bewaard mag worden. None als de gebruiker annuleert, als de naam niet mag (dan met
+        een melding), of als de sessie verliep of het tabblad sloot terwijl een venster openstond."""
+        volgnummer = self._volgnummer
+        antwoord = self._vraag_naam(laag.titel)
+        if antwoord is None or self._ingehaald(volgnummer):
+            return None
+        naam = antwoord.strip()
+        oordeel = stijlen.naam_oordeel(naam, laag)
+        if oordeel in NAAM_GEWEIGERD:
+            self._melding(NAAM_GEWEIGERD[oordeel])
+            return None
+        if oordeel == "overschrijven":
+            ja = self._bevestig(OVERSCHRIJVEN_VRAAG.format(stijl=naam, laag=laag.titel), OVERSCHRIJVEN)
+            if not ja or self._ingehaald(volgnummer):
+                return None
+        return naam
+
+    def _schrijf(
+        self,
+        naam: str,
+        werk: Callable[[], bool],
+        gelukt: Callable[[stijlopslag.Gelezen], bool],
+        succes: str,
+        kies: Callable[[stijlopslag.Gelezen], stijlen.Stijl | None] | None = None,
+    ) -> None:
+        """Draait `werk` in een taak en leest daarna in dezelfde taak de lijst opnieuw, ook als `werk` False geeft.
+        `succes` als `werk` True gaf én `gelukt` het resultaat in de nieuwe lijst ziet; `kies` wijst dan de stijl aan
+        die gekozen komt te staan. Anders NIET_OPGESLAGEN. Gooit `werk` een fout, dan wordt er niet opnieuw gelezen.
+        `naam` is de naam van de actie in het logboek."""
+        verbinding, gebruiker = self._verbinding, self._gebruiker
+        if self.bezig or verbinding is None or gebruiker is None:
+            return
+        self._volgnummer += 1
+        volgnummer = self._volgnummer
+        self._zet_bezig(True)
+
+        def taak(task: QgsTask):
+            geschreven = werk()
+            return geschreven, stijlopslag.lees(verbinding, gebruiker)
+
+        def klaar(fout: BaseException | None, resultaat) -> None:
+            if volgnummer != self._volgnummer:
+                return
+            try:
+                self._zet_bezig(False)
+                if fout is not None or resultaat is None:
+                    self._schrijven_mislukt(naam, fout)
+                    return
+                geschreven, gelezen = resultaat
+                self._weergeven(gelezen, verbinding, gebruiker)
+                self._zet_status(self._lijst_status())
+                if not (geschreven and gelukt(gelezen)):
+                    self._melding(NIET_OPGESLAGEN)
+                    return
+                if kies is not None:
+                    self._kies_stijl(kies(gelezen))
+                self._succes(succes)
+            except Exception as mislukt:  # noqa: BLE001 - QGIS slikt een fout in een terugroep in; dan bleef het stil
+                self._schrijven_mislukt(naam, mislukt)
+
+        self._beheer.start(f"motomo: {naam.lower()}", taak, klaar)
+
+    def _schrijven_mislukt(self, naam: str, fout: BaseException | None) -> None:
+        """Eén melding. Zonder fout is de taak afgebroken: geen melding."""
+        if fout is None:
+            return
+        if isinstance(fout, stijlopslag.Onbereikbaar):
+            self._melding(ONBEREIKBAAR)
+            return
+        if isinstance(fout, stijlopslag.AndereLogin):
+            self._melding(ANDERE_LOGIN)
+            return
+        # Alleen de soort fout: de tekst kan de login noemen.
+        QgsMessageLog.logMessage(f"{naam}: {type(fout).__name__}", "motomo", Qgis.MessageLevel.Warning)
+        self._melding(SCHRIJVEN_MISLUKT)
+
+    def _toon_naamvenster(self, laag: str) -> str | None:
+        return vraag_naam(self, laag)
+
+    def _toon_bevestigvenster(self, vraag: str, knop: str) -> bool:
+        return bevestig(self, vraag, knop)
+
     # -- weergave ----------------------------------------------------------------------------------------
 
     def _weergave_bijwerken(self) -> None:
@@ -394,21 +587,63 @@ class StijlenTab(QWidget):
         gekozen = self.boom.selectedItems()  # niet currentItem: die blijft staan als de selectie wordt opgeheven
         return gekozen[0].data(0, STIJL_ID) if gekozen else None
 
-    def _weergeven(self, lagen: tuple[stijlen.Laag, ...], verbinding: str | None, gebruiker: str | None) -> None:
-        """Bouwt de boom opnieuw op; de gekozen stijl blijft gekozen als zijn id er nog is."""
-        gekozen = self._gekozen_id()
-        self._lagen, self._verbinding, self._gebruiker = lagen, verbinding, gebruiker
+    def _gekozen_laag(self) -> stijlen.Laag | None:
+        """De laag van de gekozen regel: de laagregel zelf of die boven de stijlregel."""
+        gekozen = self.boom.selectedItems()
+        if not gekozen:
+            return None
+        ouder = gekozen[0].parent()
+        index = self.boom.indexOfTopLevelItem(gekozen[0] if ouder is None else ouder)
+        return self._lagen[index] if 0 <= index < len(self._lagen) else None
+
+    def _kies_stijl(self, stijl: stijlen.Stijl | None) -> None:
+        for i, laag in enumerate(self._lagen):
+            if stijl in laag.stijlen:
+                self.boom.setCurrentItem(self.boom.topLevelItem(i).child(laag.stijlen.index(stijl)))
+
+    def _lijst_status(self) -> str:
+        return "" if self._lagen else GEEN_STIJLEN
+
+    def _weergeven(self, gelezen: stijlopslag.Gelezen | None, verbinding: str | None, gebruiker: str | None) -> None:
+        """Toont wat er gelezen is, met de lagen in het project erbij; None maakt de lijst leeg."""
+        lagen = () if gelezen is None else self._per_laag(gelezen.stijlen)
+        self._stijlen = () if gelezen is None else gelezen.stijlen
+        self._schrijven = gelezen is not None and gelezen.schrijven
+        self._verbinding, self._gebruiker = verbinding, gebruiker
+        self._vul_boom(lagen)
+
+    def _per_laag(self, gelezen: tuple[stijlen.Stijl, ...]) -> tuple[stijlen.Laag, ...]:
+        return stijlen.per_laag(gelezen, ook=stijlopslag.lagen_in(QgsProject.instance()))
+
+    def _project_bijwerken(self) -> None:
+        """Na een wijziging van de lagen in het project. De boom alleen opnieuw als er een regel bij komt of weggaat."""
+        if self._verbinding is None:  # intussen uitgelogd
+            return
+        lagen = self._per_laag(self._stijlen)
+        if lagen == self._lagen:
+            self._knoppen_bijwerken()
+            return
+        self._vul_boom(lagen)
+        if self.status.text() in ("", GEEN_STIJLEN):  # een andere tekst gaat over het laden en blijft staan
+            self._zet_status(self._lijst_status())
+
+    def _vul_boom(self, lagen: tuple[stijlen.Laag, ...]) -> None:
+        """Bouwt de boom opnieuw op; de gekozen stijl of laag blijft gekozen als die er nog is."""
+        stijl_id, vorige = self._gekozen_id(), self._gekozen_laag()
+        laag_gekozen = None if vorige is None or stijl_id is not None else (vorige.tabel, vorige.geometriekolom)
+        self._lagen = lagen
         self.boom.clear()
         for laag in lagen:
             ouder = QTreeWidgetItem(self.boom, [laag.titel])
-            ouder.setFlags(ouder.flags() & ~Qt.ItemFlag.ItemIsSelectable)
             ouder.setExpanded(True)
+            if (laag.tabel, laag.geometriekolom) == laag_gekozen:
+                self.boom.setCurrentItem(ouder)
             for stijl in laag.stijlen:
                 regel = QTreeWidgetItem(ouder, [stijl.naam, VAN[stijlen.herkomst(stijl)]])
                 regel.setData(0, STIJL_ID, stijl.id)
                 if stijl == laag.standaard:
                     regel.setText(2, STANDAARD_TEKEN)
                     regel.setToolTip(2, STANDAARD_TIP)
-                if stijl.id == gekozen:
+                if stijl.id == stijl_id:
                     self.boom.setCurrentItem(regel)
-        self._toepassen_bijwerken()
+        self._knoppen_bijwerken()
