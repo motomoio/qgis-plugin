@@ -12,10 +12,12 @@ from __future__ import annotations
 
 import os
 import shutil
+import traceback
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from types import ModuleType
 
 from osgeo import gdal, ogr
 from qgis.core import Qgis, QgsDataSourceUri, QgsMessageLog, QgsProviderConnectionException, QgsTask
@@ -87,13 +89,16 @@ class _Tabel:
     leesbaar: bool
 
 
-def leesbaar(tabellen: Sequence[Brontabel], authcfg: str, service: str, database: str) -> dict[tuple[str, str], str]:
+def leesbaar(tabellen: Sequence[Brontabel], authcfg: str, service: str, login: DbLogin) -> dict[tuple[str, str], str]:
     """Buiten de hoofdthread: per paar (tabel, geometriekolom) dat niet te kopiëren is de reden; leeg als alles kan.
-    `Onbereikbaar` (zonder databasetekst) als verbinden of vragen niet lukt. `database` is de naam van de database: die
-    staat niet in de service en niet in de auth-configuratie."""
+
+    `stijlopslag.Onbereikbaar` (zonder databasetekst) als verbinden of vragen niet lukt. `stijlopslag.AndereLogin` als
+    de verbinding nog bij een ander lid hoort: QGIS deelt haar op de tekst, en die is met een `authcfg` voor elk lid
+    gelijk. De leesrechten zouden dan die van het andere lid zijn. Van `login` tellen de database en de
+    gebruikersnaam."""
     uri = QgsDataSourceUri()
-    uri.setConnection(service, database, "", "", QgsDataSourceUri.SslMode.SslPrefer, authcfg)
-    bekend = _lees_tabellen(uri)
+    uri.setConnection(service, login.database, "", "", QgsDataSourceUri.SslMode.SslPrefer, authcfg)
+    bekend = _lees_tabellen(uri, login.username)
     redenen = {}
     for bron in tabellen:
         tabel = bekend.get(bron.tabel)
@@ -180,12 +185,26 @@ class OfflineKopieTask(QgsTask):
         # GDAL eerst: lukt verbinden niet, dan probeert QGIS het niet ook nog. Die zou om een login vragen en de
         # melding van de server in het logboek zetten.
         bron = self._open_bron()
+        try:
+            return self._kopieer_alles(bron)
+        except Exception as fout:
+            # De traceback houdt `bron` anders open tot na het stille sluiten hieronder.
+            traceback.clear_frames(fout.__traceback__)
+            raise
+        finally:
+            try:
+                with _gdal_stil():
+                    bron = None  # sluit de verbinding
+            except _GdalFout as fout:
+                _log(fout)  # alles is dan al gelezen: geen reden om de kopie te laten mislukken
+
+    def _kopieer_alles(self, bron: gdal.Dataset) -> tuple[Gekopieerd, ...]:
         login = self._login
         uri = QgsDataSourceUri()
         uri.setConnection(
             self._service, login.database, login.username, login.password, QgsDataSourceUri.SslMode.SslPrefer
         )
-        bekend = _lees_tabellen(uri)
+        bekend = _lees_tabellen(uri, login.username)
         gekopieerd, regels = [], []
         for index, tabel in enumerate(self._tabellen):
             self.tabel_begonnen.emit(index + 1, len(self._tabellen), tabel.tabel)
@@ -264,8 +283,7 @@ class OfflineKopieTask(QgsTask):
 @contextmanager
 def _gdal_stil() -> Iterator[None]:
     """Geen enkele melding van GDAL komt naar buiten, en elke fout wordt een `_GdalFout`. Ook een fout waarbij de
-    aanroep zelf wel iets teruggeeft: anders telt een half gelezen tabel als gelukt. De instelling voor uitzonderingen
-    van GDAL geldt alleen hier en alleen in deze thread."""
+    aanroep zelf wel iets teruggeeft: anders telt een half gelezen tabel als gelukt."""
     fouten = []
 
     def ontvang(klasse: int, _nummer: int, _tekst: str) -> None:
@@ -274,12 +292,30 @@ def _gdal_stil() -> Iterator[None]:
 
     gdal.PushErrorHandler(ontvang)
     try:
-        with gdal.ExceptionMgr(useExceptions=False), ogr.ExceptionMgr(useExceptions=False):
+        with _zonder_uitzonderingen(gdal), _zonder_uitzonderingen(ogr):
             yield
     finally:
         gdal.PopErrorHandler()
     if fouten:
         raise _GdalFout
+
+
+@contextmanager
+def _zonder_uitzonderingen(module: ModuleType) -> Iterator[None]:
+    """GDAL geeft fouten hier alleen aan de foutafhandelaar. Met `ExceptionMgr` geldt dat alleen in deze thread; GDAL
+    ouder dan 3.7 heeft die niet, en dan gaat de algemene instelling even uit en daarna terug."""
+    if hasattr(module, "ExceptionMgr"):
+        with module.ExceptionMgr(useExceptions=False):
+            yield
+        return
+    aan = module.GetUseExceptions()
+    if aan:
+        module.DontUseExceptions()
+    try:
+        yield
+    finally:
+        if aan:
+            module.UseExceptions()
 
 
 def _schrijf_motomo_kopie(pad: str, regels: Sequence[tuple[Gekopieerd, str]]) -> None:
@@ -304,9 +340,10 @@ def _schrijf_motomo_kopie(pad: str, regels: Sequence[tuple[Gekopieerd, str]]) ->
         rij = laag = doel = None  # sluit het bestand hier, zodat een fout daarbij ook telt
 
 
-def _lees_tabellen(uri: QgsDataSourceUri) -> dict[str, _Tabel]:
-    """Buiten de hoofdthread: de tabellen in `motomo_data` met hun kolommen. `Onbereikbaar` als dat niet lukt."""
-    _provider, db = stijlopslag._verbind(uri.uri(False))
+def _lees_tabellen(uri: QgsDataSourceUri, gebruiker: str) -> dict[str, _Tabel]:
+    """Buiten de hoofdthread: de tabellen in `motomo_data` met hun kolommen en of `gebruiker` ze mag lezen.
+    `Onbereikbaar` als dat niet lukt, `AndereLogin` als de verbinding niet als `gebruiker` draait."""
+    _provider, db = stijlopslag._verbind_als(uri.uri(False), gebruiker)
     try:
         rijen = db.executeSql(KOLOMMEN_SQL)
     except QgsProviderConnectionException:

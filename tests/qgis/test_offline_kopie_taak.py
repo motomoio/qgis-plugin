@@ -6,9 +6,11 @@ die omgeving wordt de module overgeslagen.
 """
 
 import os
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from osgeo import gdal, ogr
 from qgis.core import NULL, QgsApplication, QgsVectorLayer
 from qgis.PyQt.QtCore import QCoreApplication, Qt
 from test_herverbinden import BEHEER, HOST, WACHTWOORD, breek_verbindingen_af
@@ -20,7 +22,7 @@ from test_ongeldige_laag import (
 from test_projects_tab import pomp
 
 from motomo.api.catalog import DbLogin
-from motomo.core import stijlopslag, tls
+from motomo.core import layers, stijlopslag, tls
 from motomo.core.offline_inventaris import REDEN_GEEN_LEESRECHT, REDEN_GEEN_TABEL, Brontabel
 from motomo.core.offline_kopie import gpkg_tabel, paden
 from motomo.tasks import offline_kopie
@@ -31,6 +33,8 @@ pytestmark = [
     pytest.mark.echte_lagen,
 ]
 
+SCHRIJVER = os.environ.get("MOTOMO_TEST_PG_SCHRIJVER", "")  # een tweede lid
+FOUT_WACHTWOORD = "fout-wachtwoord-4838"
 VROEG = "2026-12-30T10:00:00.000Z"
 LAAT = "2026-12-30T11:00:00.000Z"
 
@@ -43,6 +47,10 @@ GEMENGD = bron("gemengd", "geometrie")
 HULPLIJN = bron("gemengd", "hulplijn")
 EIGENDOM = bron("perceel__eigendom")
 ALLE = (GEMENGD, HULPLIJN, EIGENDOM)
+
+
+def login_van(gebruiker="meting", wachtwoord=WACHTWOORD):
+    return DbLogin(gebruiker, wachtwoord, HOST, 5432, "klant", "verify-full")
 
 
 def vraag(sql):
@@ -70,8 +78,7 @@ def maak(db, doel):  # noqa: F811
 
     def bouw(tabellen=ALLE, bijgewerkt=dict, wachtwoord=WACHTWOORD, klasse=OfflineKopieTask):
         service = tls.service_for(db(wachtwoord))
-        login = DbLogin("meting", wachtwoord, HOST, 5432, "klant", "verify-full")
-        taak = klasse(tabellen, doel, login, service, bijgewerkt)
+        taak = klasse(tabellen, doel, login_van(wachtwoord=wachtwoord), service, bijgewerkt)
         taak.uitkomst = []
         taak.klaar = lambda fout, resultaat: taak.uitkomst.append((fout, resultaat))
         return taak
@@ -96,6 +103,23 @@ def draai(taak):
     QgsApplication.taskManager().addTask(taak)
     pomp(lambda: bool(taak.uitkomst), 60)
     return taak.uitkomst[0]
+
+
+@contextmanager
+def logboek():
+    """Alles wat in het logboek van QGIS komt, in elke categorie."""
+    berichten = []
+
+    def ontvang(tekst, tag, _niveau):
+        berichten.append(f"{tag}: {tekst}")
+
+    signaal = QgsApplication.messageLog().messageReceived[str, str, "Qgis::MessageLevel"]
+    signaal.connect(ontvang)
+    try:
+        yield berichten
+        QCoreApplication.processEvents()
+    finally:
+        signaal.disconnect(ontvang)
 
 
 def gpkg(doel, tabel):
@@ -214,31 +238,62 @@ def test_annuleren_tijdens_een_tabel_laat_niets_achter(maak, doel, groot):
     assert not os.path.exists(doel.map)
 
 
-def test_een_verbinding_die_wegvalt_geeft_geen_halve_tabel(maak, doel, groot):
+def test_een_verbinding_die_wegvalt_geeft_geen_halve_tabel_en_lekt_niets(maak, doel, groot, capfd):
     taak = maak((groot,), klasse=HalverwegeTaak)
     taak.halverwege = breek_verbindingen_af
-    fout, resultaat = draai(taak)
+    with logboek() as berichten:
+        fout, resultaat = draai(taak)
     assert taak.halverwege is None
     assert isinstance(fout, KopieFout) and resultaat is None
+    assert fout.tekst == offline_kopie.MISLUKT
     assert not os.path.exists(doel.map)
+    assert berichten == [f"motomo: {offline_kopie.TITEL}: _GdalFout"]
+    uit, err = capfd.readouterr()
+    assert err == ""
+    # Het logboek van QGIS schrijft in de tests ook naar stdout: alleen onze eigen regel, niets van de server.
+    assert [r for r in uit.splitlines() if offline_kopie.TITEL not in r] == []
+    assert WACHTWOORD not in uit and HOST not in uit
+
+
+def test_de_bron_sluit_in_stilte(maak, monkeypatch, capfd):
+    """Wat GDAL bij het sluiten van de verbinding meldt, komt ook niet naar buiten."""
+
+    class LuidruchtigeBron:
+        def __del__(self):
+            gdal.Error(gdal.CE_Failure, gdal.CPLE_AppDefined, "geheim bij het sluiten")
+
+    taak = maak((EIGENDOM,))
+    monkeypatch.setattr(taak, "_open_bron", LuidruchtigeBron)
+    with logboek() as berichten:
+        fout, _resultaat = draai(taak)  # de kopie zelf mislukt: dit is geen bron van GDAL
+    assert isinstance(fout, KopieFout)
+    uit, err = capfd.readouterr()
+    assert "geheim" not in "".join((uit, err, *berichten))
+
+
+@pytest.mark.parametrize("aan", [True, False])
+def test_zonder_exceptionmgr_van_gdal(maak, doel, monkeypatch, capfd, aan):
+    """GDAL ouder dan 3.7 heeft geen `ExceptionMgr`; de instelling van een ander blijft zoals ze was."""
+    was = gdal.GetUseExceptions()
+    (gdal.UseExceptions if aan else gdal.DontUseExceptions)()
+    try:
+        monkeypatch.delattr(gdal, "ExceptionMgr")
+        monkeypatch.delattr(ogr, "ExceptionMgr")
+        fout, resultaat = draai(maak())
+        assert fout is None
+        assert [g.rijen for g in resultaat] == [4, 4, 2]
+        assert gpkg(doel, MOTOMO_KOPIE).featureCount() == 3
+        assert bool(gdal.GetUseExceptions()) is aan and bool(ogr.GetUseExceptions()) is aan
+        assert capfd.readouterr().err == ""
+    finally:
+        (gdal.UseExceptions if was else gdal.DontUseExceptions)()
 
 
 def test_fout_laat_niets_achter_en_lekt_niets(maak, doel, spion, capfd):
-    berichten = []
-
-    def ontvang(tekst, tag, _niveau):
-        berichten.append(f"{tag}: {tekst}")
-
     vragen = len(spion.vragen)
-    fout_wachtwoord = "fout-wachtwoord-4838"
-    taak = maak(wachtwoord=fout_wachtwoord)
-    logboek = QgsApplication.messageLog()
-    logboek.messageReceived[str, str, "Qgis::MessageLevel"].connect(ontvang)
-    try:
+    taak = maak(wachtwoord=FOUT_WACHTWOORD)
+    with logboek() as berichten:
         fout, resultaat = draai(taak)
-        QCoreApplication.processEvents()
-    finally:
-        logboek.messageReceived[str, str, "Qgis::MessageLevel"].disconnect(ontvang)
 
     assert isinstance(fout, KopieFout) and resultaat is None
     assert fout.tekst == offline_kopie.GEEN_VERBINDING
@@ -248,7 +303,7 @@ def test_fout_laat_niets_achter_en_lekt_niets(maak, doel, spion, capfd):
     assert len(spion.vragen) == vragen  # QGIS vraagt niet om een login
     uit, err = capfd.readouterr()
     for tekst in (fout.tekst, str(fout), repr(fout), *berichten, uit, err):
-        assert fout_wachtwoord not in tekst
+        assert FOUT_WACHTWOORD not in tekst
         assert HOST not in tekst
 
 
@@ -280,7 +335,7 @@ def test_leesbaar(db):  # noqa: F811
         bron("perceel", "bestaat_niet"),
         *ALLE,
     )
-    onleesbaar, werkthread = in_werkthread(lambda: leesbaar(tabellen, authcfg, tls.service_for(authcfg), "klant"))
+    onleesbaar, werkthread = in_werkthread(lambda: leesbaar(tabellen, authcfg, tls.service_for(authcfg), login_van()))
     assert werkthread
     assert onleesbaar == {
         ("verboden", ""): REDEN_GEEN_LEESRECHT,
@@ -290,7 +345,24 @@ def test_leesbaar(db):  # noqa: F811
 
 
 def test_leesbaar_zonder_verbinding_is_onbereikbaar(db):  # noqa: F811
-    authcfg = db("fout-wachtwoord-4838")
+    authcfg = db(FOUT_WACHTWOORD)
     with pytest.raises(stijlopslag.Onbereikbaar) as fout:
-        leesbaar(ALLE, authcfg, tls.service_for(authcfg), "klant")
-    assert "fout-wachtwoord-4838" not in str(fout.value) and HOST not in str(fout.value)
+        leesbaar(ALLE, authcfg, tls.service_for(authcfg), login_van(wachtwoord=FOUT_WACHTWOORD))
+    assert FOUT_WACHTWOORD not in str(fout.value) and HOST not in str(fout.value)
+
+
+def test_leesbaar_geeft_na_een_wissel_van_lid_niet_de_rechten_van_het_vorige_lid(db):  # noqa: F811
+    """Eén auth-configuratie per database: QGIS geeft de open verbinding van het vorige lid terug."""
+    beheer("GRANT SELECT ON motomo_data.verboden TO schrijver")
+    tabellen = (bron("verboden"),)
+    vorige = login_van("schrijver", SCHRIJVER)
+    authcfg = layers.ensure_db_authcfg(vorige, "db-offline-wissel")
+    try:
+        assert leesbaar(tabellen, authcfg, tls.service_for(authcfg), vorige) == {}
+        nu = login_van()
+        assert layers.ensure_db_authcfg(nu, "db-offline-wissel") == authcfg
+        with pytest.raises(stijlopslag.AndereLogin):
+            leesbaar(tabellen, authcfg, tls.service_for(authcfg), nu)
+    finally:
+        QgsApplication.authManager().removeAuthenticationConfig(authcfg)
+        beheer("REVOKE SELECT ON motomo_data.verboden FROM schrijver")
