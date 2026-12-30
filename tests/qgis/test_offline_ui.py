@@ -12,7 +12,15 @@ from qgis.core import QgsApplication, QgsProject
 from qgis.gui import QgsMessageBar
 from qgis.PyQt.QtWidgets import QFileDialog, QTextBrowser
 from test_offline_inventaris import postgis, wms
-from test_projects_tab import ENTITEITEN, PID, Opzet, Routes, pomp, stand
+from test_projects_tab import (
+    ENTITEITEN,
+    PID,
+    Opzet,
+    Routes,
+    pomp,
+    stand,
+    tabs_sluiten,  # noqa: F401 - autouse: de tabs na elke test sluiten
+)
 from test_zet_op import LOGIN as ZET_OP_LOGIN
 from test_zet_op import ZetOpRoutes
 

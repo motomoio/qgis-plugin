@@ -46,6 +46,8 @@ UITLEG = (
     "Motomo maakt een map met een kopie van je QGIS-project en de data van deze lagen. Van elke laag gaat alle data "
     "mee die je mag zien, ook wat een filter nu verbergt. Je geopende project blijft zoals het is."
 )
+KOP_LAAG = "Laag"
+KOP_RIJEN = "Aantal rijen of reden"
 GROEP_MEE = "Gaat mee"
 GROEP_NIET_MEE = "Kan niet mee"
 GROEP_VERBINDING = "Werkt alleen met een verbinding"
@@ -109,7 +111,7 @@ class OfflineVenster(QDialog):
         uitleg.setWordWrap(True)
         self.lijst = QTreeWidget(self)
         self.lijst.setColumnCount(2)
-        self.lijst.setHeaderLabels(["Laag", "Aantal rijen of reden"])
+        self.lijst.setHeaderLabels([KOP_LAAG, KOP_RIJEN])
         self.lijst.setSelectionMode(QTreeWidget.SelectionMode.NoSelection)
         self._groep(GROEP_MEE, [(naam, _rijen(bron.rijen)) for bron in inventaris.mee for naam in bron.laag_namen])
         self._groep(GROEP_NIET_MEE, [(laag.naam, laag.reden) for laag in inventaris.niet_mee])
