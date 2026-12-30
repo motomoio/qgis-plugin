@@ -2,6 +2,20 @@
 
 Het formaat volgt [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/); versies volgen [SemVer](https://semver.org/lang/nl/).
 
+## 0.3.0
+
+- Nieuwe knop "Maak offline map…" in Mijn projecten: maakt een map met een kopie van het geopende QGIS-project en een
+  GeoPackage met de data van de lagen van motomo, om zonder verbinding mee te werken. Vooraf zie je welke lagen mee
+  gaan, welke niet mee kunnen en welke een verbinding nodig houden, en kies je waar de map komt. Je ziet de voortgang
+  per tabel en kunt annuleren; er blijft dan geen map achter. Je geopende project blijft zoals het is.
+- Van elke laag gaat alle data mee die je mag zien, ook wat een filter verbergt. Het filter zelf blijft op de laag staan.
+- De kopie is alleen-lezen: de lagen van motomo in het offline project kun je bekijken en bevragen, niet bewerken.
+- Een offline map verversen kan nog niet; dat komt in een latere versie. Maak tot dan een nieuwe map.
+- Lagen uit een andere database dan die van je login gaan niet mee; het overzicht en de slotmelding noemen ze.
+- Lagen met een filter dat offline niet werkt gaan niet mee; de slotmelding noemt ze.
+- Lagen die je toevoegt terwijl de kopie loopt gaan niet mee; de slotmelding noemt ze.
+- Het kaartbeeld van het offline project kan anders zijn dan dat van je geopende project.
+
 ## 0.2.0
 
 - Zet op geeft een laag de eigen standaardstijl uit de database als die er is; de stijl van motomo blijft als tweede
