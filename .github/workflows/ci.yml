@@ -47,7 +47,8 @@ jobs:
     # test_stijlopslag.py: stijlen lezen en op een laag zetten (motomoio/core#4781). En test_stijlen_schrijven.py:
     # eigen stijlen schrijven onder de rijbeveiliging (motomoio/core#4782). En test_offline_kopie_taak.py: de
     # brontabellen naar een GeoPackage kopiëren, test_offline_project.py: het offline project ernaast,
-    # en test_offline_eind.py: van de knop tot de map (motomoio/core#4838).
+    # en test_offline_eind.py: van de knop tot de map (motomoio/core#4838). En test_offline_herkennen.py: een offline
+    # project herkennen en `motomo_kopie` teruglezen (motomoio/core#4839).
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -65,9 +66,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: scripts/ci/postgis-tls.sh
-      - run: python3 -m pytest -rs tests/qgis/test_herverbinden.py tests/qgis/test_ongeldige_laag.py tests/qgis/test_eigen_stijl.py tests/qgis/test_stijlopslag.py tests/qgis/test_stijlen_schrijven.py tests/qgis/test_offline_kopie_taak.py tests/qgis/test_offline_project.py tests/qgis/test_offline_eind.py
+      - run: python3 -m pytest -rs tests/qgis/test_herverbinden.py tests/qgis/test_ongeldige_laag.py tests/qgis/test_eigen_stijl.py tests/qgis/test_stijlopslag.py tests/qgis/test_stijlen_schrijven.py tests/qgis/test_offline_kopie_taak.py tests/qgis/test_offline_project.py tests/qgis/test_offline_eind.py tests/qgis/test_offline_herkennen.py
       - name: Geen overgeslagen test
-        run: python3 -m pytest -q tests/qgis/test_herverbinden.py tests/qgis/test_ongeldige_laag.py tests/qgis/test_eigen_stijl.py tests/qgis/test_stijlopslag.py tests/qgis/test_stijlen_schrijven.py tests/qgis/test_offline_kopie_taak.py tests/qgis/test_offline_project.py tests/qgis/test_offline_eind.py | tail -n 1 | grep -v skipped
+        run: python3 -m pytest -q tests/qgis/test_herverbinden.py tests/qgis/test_ongeldige_laag.py tests/qgis/test_eigen_stijl.py tests/qgis/test_stijlopslag.py tests/qgis/test_stijlen_schrijven.py tests/qgis/test_offline_kopie_taak.py tests/qgis/test_offline_project.py tests/qgis/test_offline_eind.py tests/qgis/test_offline_herkennen.py | tail -n 1 | grep -v skipped
 
   package:
     runs-on: ubuntu-latest
