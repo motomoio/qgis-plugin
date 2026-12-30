@@ -687,7 +687,8 @@ versie telkens opnieuw. Voor de tabellen van de gemeten klantdatabase (hoogstens
 - Punt 3: geometrie past ongewijzigd in een GeoPackage, mits de laag met een enkelvoudig type wordt geschreven of
   GDAL schrijft. Drie dingen gaan niet vanzelf goed: tweede geometriekolommen komen niet mee, `LIKE` wordt
   hoofdletterongevoelig, en `time`, `uuid`, `json`, lijsten en `interval` worden tekst.
-- Punt 4 is voorgelegd aan Coen (zie de slotsom hierboven).
+- Punt 4 is voorgelegd aan Coen en blijft binnen het ontwerp (akkoord op 2026-12-30): een kopie die langer duurt dan
+  ongeveer 15 s kost de verversing van die tabel een ronde, en dat is aanvaard.
 
 ### Niet gemeten
 
