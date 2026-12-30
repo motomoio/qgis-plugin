@@ -39,7 +39,7 @@ STAND = {
 ENTITEIT = {
     "entity": "pand",
     "known": True,
-    "refresh": "auto",
+    "refresh": "monthly",
     "title": "Pand",
     "geometry": "polygon",
     "source": {"id": "bag", "title": "BAG"},
@@ -49,15 +49,15 @@ ENTITEIT = {
     "aspects": [
         {
             "aspect": "gebruiksdoel",
-            "refresh": "auto",
+            "refresh": "monthly",
             "title": "Gebruiksdoel",
             "table": "pand__gebruiksdoel",
             "state": {"filled": False, "updatedAt": None, "rows": None, "bytes": None, "failed": True},
         },
-        {"aspect": "kaal", "refresh": "auto"},
+        {"aspect": "kaal", "refresh": "monthly"},
     ],
 }
-KAAL = {"entity": "perceel", "known": True, "refresh": "auto", "aspects": [], "projectIds": []}
+KAAL = {"entity": "perceel", "known": True, "refresh": "monthly", "aspects": [], "projectIds": []}
 
 
 def client(*antwoorden, token="t"):
@@ -107,10 +107,28 @@ def test_entities_leest_velden_aspecten_en_stand():
         "pand__gebruiksdoel",
     )
     assert gebruiksdoel.state is not None and gebruiksdoel.state.failed
-    assert kaal == catalog.Aspect(aspect="kaal", title=None, table=None, state=None)
+    assert kaal == catalog.Aspect(aspect="kaal", title=None, table=None, state=None, refresh="monthly")
     assert perceel == catalog.Entity(
-        entity="perceel", title=None, geometry=None, table=None, state=None, aspects=(), project_ids=(), source=None
+        entity="perceel",
+        title=None,
+        geometry=None,
+        table=None,
+        state=None,
+        aspects=(),
+        project_ids=(),
+        source=None,
+        refresh="monthly",
     )
+
+
+@pytest.mark.parametrize("waarde, gelezen", [("direct", "direct"), (None, None), (1, None), (["direct"], None)])
+def test_refresh_van_entiteit_en_aspect(waarde, gelezen):
+    rauw = {"entity": "pand", "aspects": [{"aspect": "gebruik"}]}
+    if waarde is not None:
+        rauw = {**rauw, "refresh": waarde, "aspects": [{"aspect": "gebruik", "refresh": waarde}]}
+    c, _ = client(json_response(200, [rauw]))
+    [entiteit] = catalog.entities(c)
+    assert (entiteit.refresh, entiteit.aspects[0].refresh) == (gelezen, gelezen)
 
 
 def test_entiteit_zonder_table_of_state_geeft_none():

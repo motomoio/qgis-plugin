@@ -60,6 +60,7 @@ class Aspect:
     title: str | None
     table: str | None
     state: TableState | None
+    refresh: str | None = None  # 'monthly' | 'daily' | 'direct' | None
 
 
 @dataclass(frozen=True)
@@ -72,6 +73,7 @@ class Entity:
     aspects: tuple[Aspect, ...]
     project_ids: tuple[str, ...]
     source: str | None = None  # de titel van de bron
+    refresh: str | None = None  # als bij Aspect (REFRESH_VALUES, stack/lib/dataset/src/org-catalog.ts)
 
 
 @dataclass(frozen=True)
@@ -473,6 +475,7 @@ def _aspect(item: Any) -> Aspect | None:
         title=_tekst(item.get("title")),
         table=_tekst(item.get("table")),
         state=_state(item.get("state")),
+        refresh=_tekst(item.get("refresh")),
     )
 
 
@@ -490,4 +493,5 @@ def _entity(item: Any) -> Entity | None:
         aspects=tuple(a for a in (_aspect(x) for x in aspecten) if a is not None) if isinstance(aspecten, list) else (),
         project_ids=_teksten(item.get("projectIds")),
         source=_tekst(bron.get("title")) if isinstance(bron, dict) else None,
+        refresh=_tekst(item.get("refresh")),
     )
