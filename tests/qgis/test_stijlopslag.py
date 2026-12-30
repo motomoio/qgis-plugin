@@ -140,7 +140,7 @@ def test_een_qml_die_niet_past_laat_een_eerdere_stijl_met_die_naam_staan(project
 
 
 def test_zonder_database_leest_een_test_niets():
-    assert stijlopslag.lees("dbname='x' host=db.invalid") == stijlopslag.Gelezen((), False)
+    assert stijlopslag.lees("dbname='x' host=db.invalid", "mila") == stijlopslag.Gelezen((), False)
     assert stijlopslag.lees_qml("dbname='x' host=db.invalid", 1) == ""
 
 
@@ -180,7 +180,7 @@ def test_lees_geeft_de_stijlen_van_alle_logins_in_een_werkthread(login_meting, r
     rij_van("vuller", tabel=TABEL, naam="motomo: standaard", standaard=True, qml=qml_met_kleur("#00ff00"))
     rij_van("schrijver", tabel=TABEL, naam="rood", standaard=True, qml=qml_met_kleur("#ff0000"))
     rij_van("schrijver", tabel=TABEL, naam="elders", standaard=True, qml=qml_met_kleur("#ff0000"), schema="werk")
-    gelezen, werkthread = in_werkthread(lambda: stijlopslag.lees(stijlopslag.verbinding(*login_meting)))
+    gelezen, werkthread = in_werkthread(lambda: stijlopslag.lees(stijlopslag.verbinding(*login_meting), "meting"))
     assert werkthread and gelezen.beschikbaar
     gevonden = sorted((s.naam, stijlen.herkomst(s)) for s in gelezen.stijlen)
     assert gevonden == [("motomo: standaard", "motomo"), ("rood", "collega")]
@@ -188,18 +188,33 @@ def test_lees_geeft_de_stijlen_van_alle_logins_in_een_werkthread(login_meting, r
 
 
 @met_database
+def test_eigen_is_wat_van_de_gegeven_login_is_en_niet_van_de_rol_van_de_verbinding(login_meting, rij_van):  # noqa: F811
+    """QGIS deelt een verbinding op haar tekst: na een wissel van lid kan ze nog als het vorige lid draaien."""
+    rij_van("vuller", tabel=TABEL, naam="van vuller", standaard=False, qml=qml_met_kleur("#00ff00"))
+    rij_van("schrijver", tabel=TABEL, naam="van schrijver", standaard=False, qml=qml_met_kleur("#ff0000"))
+    bron = stijlopslag.verbinding(*login_meting)
+
+    def van_mij(gebruiker):
+        return [s.naam for s in stijlopslag.lees(bron, gebruiker).stijlen if s.van_mij]
+
+    assert van_mij("schrijver") == ["van schrijver"]
+    assert van_mij("vuller") == ["van vuller"]
+    assert van_mij("meting") == []
+
+
+@met_database
 def test_lees_zonder_stijlen_is_wel_beschikbaar(login_meting, rij_van):  # noqa: F811
-    assert stijlopslag.lees(stijlopslag.verbinding(*login_meting)) == stijlopslag.Gelezen((), True)
+    assert stijlopslag.lees(stijlopslag.verbinding(*login_meting), "meting") == stijlopslag.Gelezen((), True)
 
 
 @met_database
 def test_lees_zonder_view_is_geen_fout(login_meting, zonder_view):  # noqa: F811
-    assert stijlopslag.lees(stijlopslag.verbinding(*login_meting)) == stijlopslag.Gelezen((), False)
+    assert stijlopslag.lees(stijlopslag.verbinding(*login_meting), "meting") == stijlopslag.Gelezen((), False)
 
 
 @met_database
 def test_lees_zonder_leesrecht_is_geen_fout(login_meting, zonder_leesrecht):  # noqa: F811
-    assert stijlopslag.lees(stijlopslag.verbinding(*login_meting)) == stijlopslag.Gelezen((), False)
+    assert stijlopslag.lees(stijlopslag.verbinding(*login_meting), "meting") == stijlopslag.Gelezen((), False)
 
 
 @met_database
@@ -209,7 +224,7 @@ def test_lees_met_een_geweigerde_login_is_onbereikbaar(login_meting):
     fout = layers.ensure_db_authcfg(verkeerd, "db-stijlopslag-fout")
     try:
         with pytest.raises(stijlopslag.Onbereikbaar) as gevangen:
-            stijlopslag.lees(stijlopslag.verbinding(login, fout))
+            stijlopslag.lees(stijlopslag.verbinding(login, fout), "meting")
     finally:
         QgsApplication.authManager().removeAuthenticationConfig(fout)
     assert "meting" not in str(gevangen.value)
@@ -235,7 +250,7 @@ def test_lees_qml_met_een_geweigerde_login_is_onbereikbaar_en_niet_leeg(login_me
 def test_lees_qml_zonder_qml_in_de_rij_is_leeg(login_meting, rij_van):  # noqa: F811
     rij_van("schrijver", tabel=TABEL, naam="leeg", standaard=False, qml=None)
     bron = stijlopslag.verbinding(*login_meting)
-    (leeg,) = stijlopslag.lees(bron).stijlen
+    (leeg,) = stijlopslag.lees(bron, "meting").stijlen
     assert stijlopslag.lees_qml(bron, leeg.id) == ""
 
 
@@ -247,7 +262,7 @@ def test_lees_qml_en_pas_toe_op_de_echte_laag(login_meting, rij_van, project):  
     qgz = qgz_voor(HOST)
     controle = layers.check_database(qgz, authcfg)
     layers.import_layers(qgz, project, PID, "Proef", authcfg, database=controle)
-    (rood,) = stijlopslag.lees(bron).stijlen
+    (rood,) = stijlopslag.lees(bron, "meting").stijlen
     qml, werkthread = in_werkthread(lambda: stijlopslag.lees_qml(bron, rood.id))
     (perceel,) = stijlopslag.lagen_voor(project, TABEL, KOLOM)
     assert werkthread and perceel.isValid()

@@ -428,6 +428,10 @@ Gemeten in `qgis/qgis:3.44.16` en `qgis/qgis:4.4.0`, tegen dezelfde PostGIS als 
 - **Eén QML ophalen zonder verbinding.** Bij een geweigerde login geeft `getStyleById` ook een lege tekst, zonder
   exception: niet te onderscheiden van een verwijderde stijl. `lees_qml` maakt daarom eerst een verbinding en draait
   `SELECT 1`, zoals `lees`, en geeft `Onbereikbaar` als dat niet lukt.
+- **Een ander lid op hetzelfde profiel.** De plugin heeft één auth-configuratie per database, dus de verbindingstekst is
+  voor elk lid gelijk, en QGIS deelt een open verbinding op die tekst. Na een wissel van `meting` naar `schrijver` gaf
+  `select current_user` nog `meting`, ook na 40 s; pas na 100 s zonder gebruik `schrijver`. `lees` vergelijkt de
+  eigenaar van een stijl daarom zelf met de naam van de login, en gebruikt `owner = current_user` niet.
 - **Waarden uit `executeSql`.** Een `timestamp` komt als `QDateTime` en NULL als `QVariant` (zie "Eigen standaard bij
   Zet op"); `stijlen.STIJLEN_SQL` houdt daar al rekening mee.
 - **Eigenschappen van de laag.** `importNamedStyle` zet altijd de eigenschappen uit de QML op de laag, en de

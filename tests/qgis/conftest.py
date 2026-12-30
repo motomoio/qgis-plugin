@@ -49,7 +49,7 @@ def lagen_zonder_database(request):
     layers.is_valid = lambda laag: True
     layers.check_database = lambda qgz, authcfg: None
     layers.read_own_defaults = lambda qgz, authcfg: {}
-    stijlopslag.lees = lambda verbinding: stijlopslag.Gelezen((), False)
+    stijlopslag.lees = lambda verbinding, gebruiker: stijlopslag.Gelezen((), False)
     stijlopslag.lees_qml = lambda verbinding, stijl_id: ""
     yield
     layers.is_valid, layers.check_database, layers.read_own_defaults = geldig, controle, standaarden

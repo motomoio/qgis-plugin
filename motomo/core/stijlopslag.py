@@ -8,7 +8,7 @@ raken het project en de stijlen van een laag. Gemeten in docs/METING.md, "Stijle
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from qgis.core import (
     QgsDataSourceUri,
@@ -60,16 +60,19 @@ def _verbind(verbinding: str):
     return provider, db
 
 
-def lees(verbinding: str) -> Gelezen:
+def lees(verbinding: str, gebruiker: str) -> Gelezen:
     """Buiten de hoofdthread: alle stijlen op tabellen in `motomo_data`, zonder hun QML. Een database zonder
     `public.layer_styles` en een login zonder leesrecht zijn geen fout (`beschikbaar=False`). `Onbereikbaar` als
-    verbinden niet lukt."""
+    verbinden niet lukt.
+
+    `gebruiker` is de databaselogin van het lid en bepaalt `van_mij`: QGIS deelt een verbinding op haar tekst, die voor
+    elk lid gelijk is, dus `current_user` kan na een wissel van lid nog het vorige lid zijn."""
     _provider, db = _verbind(verbinding)
     try:
         rijen = db.executeSql(stijlen.STIJLEN_SQL)
     except QgsProviderConnectionException:
         return Gelezen((), False)
-    return Gelezen(stijlen.uit_rijen(rijen), True)
+    return Gelezen(tuple(replace(s, van_mij=s.eigenaar == gebruiker) for s in stijlen.uit_rijen(rijen)), True)
 
 
 def lees_qml(verbinding: str, stijl_id: int) -> str:

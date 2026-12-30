@@ -74,6 +74,7 @@ class StijlenTab(QWidget):
         self._geladen = False
         self._was_ingelogd: bool | None = None
         self._verbinding: str | None = None  # waarmee `_lagen` is gelezen
+        self._gebruiker: str | None = None  # de databaselogin waarvoor `_lagen` is gelezen
         self._lagen: tuple[stijlen.Laag, ...] = ()
         self.bezig = False
 
@@ -146,7 +147,7 @@ class StijlenTab(QWidget):
         if not ingelogd:
             self.annuleer()
             self._geladen = False
-            self._weergeven((), None)
+            self._weergeven((), None, None)
         self._weergave_bijwerken()
         self.ververs_als_nodig()
 
@@ -190,14 +191,14 @@ class StijlenTab(QWidget):
         levering, login = resultaat
         if login is None:
             self._klaar_met_laden(levering_tekst(levering) or LEVERING_ONBEKEND)
-            self._weergeven((), None)
+            self._weergeven((), None, None)
             return
         try:
             # Kan het venster voor het hoofdwachtwoord openen; daarbinnen kan de sessie verlopen of de plugin sluiten.
             authcfg = layers.ensure_db_authcfg(login, levering.database_id)
             if self._ingehaald(volgnummer):
                 return
-            self._lezen(volgnummer, stijlopslag.verbinding(login, authcfg))
+            self._lezen(volgnummer, stijlopslag.verbinding(login, authcfg), login.username)
         except Exception as mislukt:  # noqa: BLE001 - elke fout wordt een melding, nooit een traceback in QGIS
             if not self._ingehaald(volgnummer):
                 self._laden_mislukt(mislukt)
@@ -205,13 +206,13 @@ class StijlenTab(QWidget):
     def _ingehaald(self, volgnummer: int) -> bool:
         return volgnummer != self._volgnummer or self._beheer.gesloten
 
-    def _lezen(self, volgnummer: int, verbinding: str) -> None:
+    def _lezen(self, volgnummer: int, verbinding: str, gebruiker: str) -> None:
         def werk(task: QgsTask):
             # Een database die niet antwoordt houdt zo de taak vast en niet QGIS.
-            return (stijlopslag.lees(verbinding),)  # een tupel: een leeg resultaat komt niet door TaakBeheer
+            return (stijlopslag.lees(verbinding, gebruiker),)  # een tupel: een leeg resultaat komt niet door TaakBeheer
 
         def klaar(fout: BaseException | None, resultaat) -> None:
-            self._klaar(volgnummer, verbinding, fout, resultaat)
+            self._klaar(volgnummer, verbinding, gebruiker, fout, resultaat)
 
         self._beheer.start("motomo: stijlen lezen", werk, klaar)
 
@@ -219,6 +220,7 @@ class StijlenTab(QWidget):
         self,
         volgnummer: int,
         verbinding: str,
+        gebruiker: str,
         fout: BaseException | None,
         resultaat: tuple[stijlopslag.Gelezen] | None,
     ) -> None:
@@ -231,7 +233,7 @@ class StijlenTab(QWidget):
             (gelezen,) = resultaat
             lagen = stijlen.per_laag(gelezen.stijlen) if gelezen.beschikbaar else ()
             self._klaar_met_laden("" if lagen else GEEN_STIJLEN)
-            self._weergeven(lagen, verbinding)
+            self._weergeven(lagen, verbinding, gebruiker)
         except Exception as mislukt:  # noqa: BLE001 - QGIS slikt een fout in een terugroep in; dan bleef het bezig
             self._laden_mislukt(mislukt)
 
@@ -392,10 +394,10 @@ class StijlenTab(QWidget):
         gekozen = self.boom.selectedItems()  # niet currentItem: die blijft staan als de selectie wordt opgeheven
         return gekozen[0].data(0, STIJL_ID) if gekozen else None
 
-    def _weergeven(self, lagen: tuple[stijlen.Laag, ...], verbinding: str | None) -> None:
+    def _weergeven(self, lagen: tuple[stijlen.Laag, ...], verbinding: str | None, gebruiker: str | None) -> None:
         """Bouwt de boom opnieuw op; de gekozen stijl blijft gekozen als zijn id er nog is."""
         gekozen = self._gekozen_id()
-        self._lagen, self._verbinding = lagen, verbinding
+        self._lagen, self._verbinding, self._gebruiker = lagen, verbinding, gebruiker
         self.boom.clear()
         for laag in lagen:
             ouder = QTreeWidgetItem(self.boom, [laag.titel])

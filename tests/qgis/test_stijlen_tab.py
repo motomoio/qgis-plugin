@@ -53,7 +53,7 @@ def gelezen(monkeypatch, *rijen, beschikbaar=True):
     """Laat `stijlopslag.lees` deze rijen geven; de lijst die terugkomt onthoudt op welke threads dat gebeurde."""
     threads = []
 
-    def lees(verbinding):
+    def lees(verbinding, gebruiker):
         threads.append(threading.current_thread())
         return stijlopslag.Gelezen(stijlen.uit_rijen(rijen), beschikbaar)
 
@@ -193,7 +193,7 @@ def test_een_database_zonder_stijlen_is_geen_fout(monkeypatch, beschikbaar):
 
 
 def test_een_onbereikbare_database_is_een_melding_en_vernieuwen_werkt_daarna(monkeypatch):
-    def kapot(verbinding):
+    def kapot(verbinding, gebruiker):
         raise stijlopslag.Onbereikbaar()
 
     monkeypatch.setattr(stijlopslag, "lees", kapot)
@@ -255,7 +255,7 @@ def logboek_volgen():
 
 
 def test_een_onverwachte_fout_noemt_alleen_het_type_in_het_logboek(monkeypatch):
-    def kapot(verbinding):
+    def kapot(verbinding, gebruiker):
         raise RuntimeError("geheim")
 
     monkeypatch.setattr(stijlopslag, "lees", kapot)
@@ -325,7 +325,7 @@ def test_een_fout_bij_het_vullen_van_de_lijst_laat_het_tabblad_niet_bezig(monkey
 def test_uitloggen_tijdens_het_laden_laat_een_lege_lijst_en_geen_late_vulling(monkeypatch):
     wacht, begonnen, klaar = threading.Event(), threading.Event(), threading.Event()
 
-    def traag(verbinding):
+    def traag(verbinding, gebruiker):
         begonnen.set()
         wacht.wait(5)
         klaar.set()
@@ -359,10 +359,31 @@ def test_uitloggen_haalt_de_lijst_weg_en_opnieuw_inloggen_laadt_weer(monkeypatch
     pomp(lambda: not o.tab.bezig and o.tab.boom.topLevelItemCount() == 2)
 
 
+def test_het_lezen_krijgt_de_login_van_het_lid_ook_na_een_wissel(monkeypatch):
+    gevraagd = []
+
+    def lees(verbinding, gebruiker):
+        gevraagd.append((verbinding, gebruiker))
+        return stijlopslag.Gelezen(stijlen.uit_rijen(RIJEN), True)
+
+    monkeypatch.setattr(stijlopslag, "lees", lees)
+    o = StijlOpzet()
+    o.laad()
+    assert [g for _, g in gevraagd] == [LOGIN["username"]] and o.tab._gebruiker == LOGIN["username"]
+    o.ingelogd = False
+    o.tab.sessie_bijgewerkt()
+    assert o.tab._gebruiker is None and o.tab._verbinding is None
+    o.routes.login = json_response(200, {**LOGIN, "username": "sam_b"})
+    o.ingelogd = True
+    o.laad()
+    assert [g for _, g in gevraagd] == [LOGIN["username"], "sam_b"] and o.tab._gebruiker == "sam_b"
+    assert gevraagd[0][0] == gevraagd[1][0]  # dezelfde verbindingstekst: alleen de naam onderscheidt de leden
+
+
 def test_een_ingehaalde_aanvraag_doet_niets_meer(monkeypatch):
     wacht, begonnen = threading.Event(), threading.Event()
 
-    def traag(verbinding):
+    def traag(verbinding, gebruiker):
         begonnen.set()
         wacht.wait(5)
         raise RuntimeError("te laat")
