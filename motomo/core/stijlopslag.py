@@ -131,7 +131,7 @@ def _verbind_als(verbinding: str, gebruiker: str):
 
 
 def _eis_id(stijl_id: int) -> None:
-    if not isinstance(stijl_id, int) or isinstance(stijl_id, bool):
+    if type(stijl_id) is not int:  # ook geen subklasse: `str()` daarvan kan elke tekst zijn
         raise TypeError("het id van een stijl is een geheel getal")
 
 
@@ -149,6 +149,11 @@ def _wijzig(verbinding: str, gebruiker: str, sql: str, stijl_id: int) -> bool:
     return _raakt(db, sql, stijl_id)
 
 
+def _sla_op(provider, bron: str, naam: str, qml: str, sld: str) -> bool:
+    # Niet als standaard. Het laatste argument (de foutmelding) is in Python verplicht.
+    return provider.saveStyle(bron, qml, sld, naam, "", "", False, "")
+
+
 def bewaar(
     verbinding: str,
     gebruiker: str,
@@ -162,21 +167,30 @@ def bewaar(
     """Buiten de hoofdthread: bewaart de stijl als eigen rij, niet als standaard. Een eigen stijl met deze naam wordt
     overschreven; had die de standaardvlag, geef dan zijn id als `was_standaard`, want QGIS haalt de vlag eraf.
 
-    Geeft wat QGIS meldt. Dat is ook True als de naam van een ander is en er niets is bewaard: beoordeel de naam vooraf
-    (`stijlen.naam_oordeel`). `Onbereikbaar` als verbinden niet lukt, `AndereLogin` als de verbinding niet van
-    `gebruiker` is."""
+    - True: bewaard, en met `was_standaard` staat de vlag er weer op.
+    - False: de naam is op deze laag van een ander of QGIS kon niet bewaren (er is dan niets geschreven), of de stijl
+      is wel bewaard maar `was_standaard` is geen eigen rij (meer), zodat de vlag niet terugkwam.
+    - `AndereLogin`: de verbinding is niet van `gebruiker`; er is niets geschreven.
+    - `Onbereikbaar`: verbinden, lezen of schrijven mislukte. Met `was_standaard` kan de stijl dan al bewaard zijn,
+      zonder de vlag."""
     if was_standaard is not None:
         _eis_id(was_standaard)
     provider, db = _verbind_als(verbinding, gebruiker)
     uri = QgsDataSourceUri(verbinding)
     uri.setDataSource(stijlen.SCHEMA, tabel, geometriekolom)
     try:
-        # Het laatste argument (de foutmelding) is in Python verplicht.
-        gelukt = provider.saveStyle(uri.uri(False), qml, sld, naam, "", "", False, "")
+        # De SQL van QGIS kijkt niet naar de eigenaar: een stijl van een ander met deze naam zou ze overschrijven.
+        aanwezig = stijlen.uit_rijen(db.executeSql(stijlen.STIJLEN_SQL))
+        if any(
+            (s.tabel, s.geometriekolom, s.naam) == (tabel, geometriekolom, naam) and s.eigenaar != gebruiker
+            for s in aanwezig
+        ):
+            return False
+        gelukt = _sla_op(provider, uri.uri(False), naam, qml, sld)
     except QgsProviderConnectionException:
         raise Onbereikbaar(ONBEREIKBAAR) from None
     if gelukt and was_standaard is not None:
-        _raakt(db, STANDAARD_TERUG_SQL, was_standaard)
+        return _raakt(db, STANDAARD_TERUG_SQL, was_standaard)
     return gelukt
 
 
@@ -220,14 +234,13 @@ def lagen_in(project: QgsProject) -> set[tuple[str, str]]:
 
 
 def stijl_van(laag: QgsMapLayer) -> tuple[str, str] | None:
-    """De stijl die nu op de laag staat, als (QML, SLD). None als QGIS een van de twee niet kan maken."""
+    """De stijl die nu op de laag staat, als (QML, SLD). None als QGIS de QML niet kan maken of een van de
+    twee leeg is. Wat SLD niet kent (een verloop, een warmtekaart) is geen reden om te weigeren: QGIS geeft daar een
+    fout bij, maar ook een document, en bewaart zo'n stijl zelf ook. De QML is volledig."""
     qml = QDomDocument()
     if laag.exportNamedStyle(qml):  # de foutmelding, of leeg
         return None
-    context = QgsSldExportContext()
-    sld = laag.exportSldStyleV3(context)  # `exportSldStyle` geeft in Python zijn foutmelding niet terug
-    if context.errors():
-        return None
+    sld = laag.exportSldStyleV3(QgsSldExportContext())
     teksten = qml.toString(), sld.toString()
     return teksten if all(teksten) else None
 

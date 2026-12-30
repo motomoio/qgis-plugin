@@ -20,7 +20,10 @@ from test_eigen_stijl import (
 from test_herverbinden import BEHEER, HOST, WACHTWOORD, qgz_voor
 from test_layers import qml_met_kleur, vulkleur
 from test_ongeldige_laag import in_werkthread
-from test_stijlopslag import pg_omgeving  # noqa: F401 - fixture
+from test_stijlopslag import (
+    BUITEN_SLD,
+    pg_omgeving,  # noqa: F401 - fixture
+)
 
 from motomo.api.catalog import DbLogin
 from motomo.core import layers, stijlen, stijlopslag
@@ -34,6 +37,16 @@ pytestmark = [
 
 WACHTWOORDEN = {"meting": WACHTWOORD, "vuller": BEHEER, "schrijver": SCHRIJVER, "postgres": BEHEER}
 SLD = "<sld/>"
+
+
+class GetalMetTekst(int):
+    """Een `int` die als tekst iets anders is dan een getal."""
+
+    def __str__(self):
+        return "1', true); delete from public.layer_styles; select set_config('motomo.stijl', '1"
+
+
+GEEN_ID = ["1", "1; delete from public.layer_styles", True, 1.0, GetalMetTekst(1)]
 RIJ_ACTIES = [stijlopslag.maak_standaard, stijlopslag.geen_standaard, stijlopslag.verwijder]
 
 
@@ -144,12 +157,64 @@ def test_overschrijven_van_een_eigen_standaard_houdt_de_standaard_en_de_andere_v
     assert na["mijn"][4] != voor["mijn"][4] and na["mijn"][5] == voor["mijn"][5]  # nieuwe QML, zelfde tijd
 
 
-def test_bewaren_op_de_naam_van_een_collega_schrijft_niets(bron, rij_van, rood, donkerrood):  # noqa: F811
+@pytest.mark.parametrize("soort", BUITEN_SLD)
+def test_bewaren_van_een_stijl_die_sld_niet_kent(bron, rij_van, soort):  # noqa: F811
+    qml, sld = stijlopslag.stijl_van(BUITEN_SLD[soort]())
+    assert stijlopslag.bewaar(bron("schrijver"), "schrijver", TABEL, KOLOM, soort, qml, sld) is True
+    assert [(r[1], r[2]) for r in rijen()] == [(soort, "schrijver")]
+
+
+@pytest.fixture
+def opgeslagen(monkeypatch):
+    """De namen waarvoor `saveStyle` van QGIS echt is aangeroepen."""
+    namen, echt = [], stijlopslag._sla_op
+
+    def sla_op(provider, bron, naam, qml, sld):
+        namen.append(naam)
+        return echt(provider, bron, naam, qml, sld)
+
+    monkeypatch.setattr(stijlopslag, "_sla_op", sla_op)
+    return namen
+
+
+# Voor `postgres` geldt de rijbeveiliging niet: daar houdt alleen de controle van `bewaar` het tegen.
+@pytest.mark.parametrize("login", ["schrijver", "postgres"])
+def test_bewaren_op_de_naam_van_een_collega_schrijft_niets(
+    bron,
+    rij_van,  # noqa: F811
+    opgeslagen,
+    rood,
+    donkerrood,
+    login,
+):
     rij_van("vuller", tabel=TABEL, naam="van collega", standaard=False, qml=rood)
     voor = rijen()
-    # QGIS meldt succes; daarom beoordeelt `stijlen.naam_oordeel` de naam vóór het bewaren.
-    assert stijlopslag.bewaar(bron("schrijver"), "schrijver", TABEL, KOLOM, "van collega", donkerrood, SLD) is True
+    assert stijlopslag.bewaar(bron(login), login, TABEL, KOLOM, "van collega", donkerrood, SLD) is False
     assert rijen() == voor
+    assert opgeslagen == []
+
+
+def test_de_naam_van_een_collega_op_een_andere_laag_is_vrij(bron, rij_van, opgeslagen, rood):  # noqa: F811
+    rij_van("vuller", tabel="pand", naam="zelfde", standaard=False, qml=rood)
+    rij_van("vuller", tabel=TABEL, naam="zelfde", standaard=False, qml=rood, kolom="andere_kolom")
+    assert stijlopslag.bewaar(bron("schrijver"), "schrijver", TABEL, KOLOM, "zelfde", rood, SLD) is True
+    assert opgeslagen == ["zelfde"] and [r[2] for r in rijen()] == ["vuller", "vuller", "schrijver"]
+
+
+def test_bewaren_is_niet_gelukt_als_de_standaard_niet_terugkomt(bron, rij_van, rood, donkerrood):  # noqa: F811
+    rij_van("vuller", tabel=TABEL, naam="van collega", standaard=False, qml=rood)
+    rij_van("schrijver", tabel=TABEL, naam="mijn", standaard=True, qml=rood)
+    voor = {r[1]: r for r in rijen()}
+    van_een_ander = voor["van collega"][0]
+    assert (
+        stijlopslag.bewaar(
+            bron("schrijver"), "schrijver", TABEL, KOLOM, "mijn", donkerrood, SLD, was_standaard=van_een_ander
+        )
+        is False
+    )
+    na = {r[1]: r for r in rijen()}
+    assert na["van collega"] == voor["van collega"]
+    assert na["mijn"][4] != voor["mijn"][4] and na["mijn"][3] is False  # wel bewaard, de vlag is weg
 
 
 def test_een_lezend_lid_bewaart_niets(bron, rij_van, rood):  # noqa: F811
@@ -208,7 +273,7 @@ def test_een_lezend_lid_wijzigt_niets(bron, rij_van, rood, actie):  # noqa: F811
     assert rijen() == voor
 
 
-@pytest.mark.parametrize("stijl_id", ["1", "1; delete from public.layer_styles", True, None, 1.0])
+@pytest.mark.parametrize("stijl_id", [*GEEN_ID, None], ids=repr)
 @pytest.mark.parametrize("actie", RIJ_ACTIES)
 def test_een_id_dat_geen_geheel_getal_is_gaat_niet_naar_de_database(
     bron,
@@ -224,7 +289,7 @@ def test_een_id_dat_geen_geheel_getal_is_gaat_niet_naar_de_database(
     assert rijen() == voor
 
 
-@pytest.mark.parametrize("was_standaard", ["1", True, 1.0])
+@pytest.mark.parametrize("was_standaard", GEEN_ID, ids=repr)
 def test_bewaren_met_een_id_dat_geen_geheel_getal_is_bewaart_niets(bron, rij_van, rood, was_standaard):  # noqa: F811
     with pytest.raises(TypeError):
         stijlopslag.bewaar(bron("schrijver"), "schrijver", TABEL, KOLOM, "mijn", rood, SLD, was_standaard=was_standaard)

@@ -6,7 +6,17 @@ met `met_database` draaien tegen de PostGIS van test_eigen_stijl.py (CI-job `her
 omgeving overgeslagen."""
 
 import pytest
-from qgis.core import QgsApplication, QgsDataSourceUri
+from qgis.core import (
+    QgsApplication,
+    QgsDataSourceUri,
+    QgsFillSymbol,
+    QgsGradientFillSymbolLayer,
+    QgsHeatmapRenderer,
+    QgsNullSymbolRenderer,
+    QgsSingleSymbolRenderer,
+    QgsSldExportContext,
+    QgsVectorLayer,
+)
 from qgis.PyQt.QtXml import QDomDocument
 from test_eigen_stijl import (
     KOLOM,
@@ -164,28 +174,54 @@ def test_stijl_van_geeft_de_stijl_die_nu_op_de_laag_staat(project):  # noqa: F81
     assert stijlopslag.pas_toe(pand, "terug", qml) and vulkleur(pand) == "#ff0000"
 
 
-class _LaagMetFout:
-    """Een laag waarvan een van de twee exports mislukt; met een echte laag is dat niet uit te lokken."""
+def _laag_met(vorm, renderer):
+    laag = QgsVectorLayer(f"{vorm}?crs=EPSG:4326", "voorbeeld", "memory")
+    laag.setRenderer(renderer)
+    return laag
 
-    def __init__(self, named="", sld=""):
-        self.named, self.sld = named, sld
+
+# Stijlen die SLD niet kent: QGIS meldt een fout, maar geeft wel een document en bewaart ze zelf ook.
+BUITEN_SLD = {
+    "verloop": lambda: _laag_met("Polygon", QgsSingleSymbolRenderer(QgsFillSymbol([QgsGradientFillSymbolLayer()]))),
+    "warmtekaart": lambda: _laag_met("Point", QgsHeatmapRenderer()),
+    "geen symbolen": lambda: _laag_met("Polygon", QgsNullSymbolRenderer()),
+}
+
+
+@pytest.mark.parametrize("soort", BUITEN_SLD)
+def test_stijl_van_geeft_ook_een_stijl_die_sld_niet_kent(soort):
+    laag = BUITEN_SLD[soort]()
+    context = QgsSldExportContext()
+    laag.exportSldStyleV3(context)
+    assert context.errors()  # anders bewijst deze test niets
+    qml, sld = stijlopslag.stijl_van(laag)
+    assert laag.renderer().type() in qml and "StyledLayerDescriptor" in sld
+
+
+class _LaagZonderExport:
+    """Een laag waarvan de QML een fout geeft of een van de twee documenten leeg is; met een echte laag is dat niet
+    gezien."""
+
+    def __init__(self, fout="", qml="<qgis/>", sld="<sld/>"):
+        self.fout, self.qml, self.sld = fout, qml, sld
 
     def exportNamedStyle(self, doc):
-        doc.setContent("<qgis/>")
-        return self.named
+        if self.qml:
+            doc.setContent(self.qml)
+        return self.fout
 
     def exportSldStyleV3(self, context):
-        if self.sld:
-            context.pushError(self.sld)
         doc = QDomDocument()
-        doc.setContent("<sld/>")
+        if self.sld:
+            doc.setContent(self.sld)
         return doc
 
 
-def test_stijl_van_is_niets_als_een_export_een_fout_geeft():
-    assert stijlopslag.stijl_van(_LaagMetFout()) is not None
-    assert stijlopslag.stijl_van(_LaagMetFout(named="fout")) is None
-    assert stijlopslag.stijl_van(_LaagMetFout(sld="fout")) is None
+def test_stijl_van_is_niets_bij_een_fout_in_de_qml_of_een_leeg_document():
+    assert stijlopslag.stijl_van(_LaagZonderExport()) is not None
+    assert stijlopslag.stijl_van(_LaagZonderExport(fout="fout")) is None
+    assert stijlopslag.stijl_van(_LaagZonderExport(qml="")) is None
+    assert stijlopslag.stijl_van(_LaagZonderExport(sld="")) is None
 
 
 @pytest.mark.parametrize(
