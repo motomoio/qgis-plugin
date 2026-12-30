@@ -46,7 +46,8 @@ jobs:
     # test_eigen_stijl.py: Zet op met een eigen standaardstijl in `layer_styles` (motomoio/core#4780). En
     # test_stijlopslag.py: stijlen lezen en op een laag zetten (motomoio/core#4781). En test_stijlen_schrijven.py:
     # eigen stijlen schrijven onder de rijbeveiliging (motomoio/core#4782). En test_offline_kopie_taak.py: de
-    # brontabellen naar een GeoPackage kopiëren (motomoio/core#4838).
+    # brontabellen naar een GeoPackage kopiëren, en test_offline_project.py: het offline project ernaast
+    # (motomoio/core#4838).
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -64,9 +65,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: scripts/ci/postgis-tls.sh
-      - run: python3 -m pytest -rs tests/qgis/test_herverbinden.py tests/qgis/test_ongeldige_laag.py tests/qgis/test_eigen_stijl.py tests/qgis/test_stijlopslag.py tests/qgis/test_stijlen_schrijven.py tests/qgis/test_offline_kopie_taak.py
+      - run: python3 -m pytest -rs tests/qgis/test_herverbinden.py tests/qgis/test_ongeldige_laag.py tests/qgis/test_eigen_stijl.py tests/qgis/test_stijlopslag.py tests/qgis/test_stijlen_schrijven.py tests/qgis/test_offline_kopie_taak.py tests/qgis/test_offline_project.py
       - name: Geen overgeslagen test
-        run: python3 -m pytest -q tests/qgis/test_herverbinden.py tests/qgis/test_ongeldige_laag.py tests/qgis/test_eigen_stijl.py tests/qgis/test_stijlopslag.py tests/qgis/test_stijlen_schrijven.py tests/qgis/test_offline_kopie_taak.py | tail -n 1 | grep -v skipped
+        run: python3 -m pytest -q tests/qgis/test_herverbinden.py tests/qgis/test_ongeldige_laag.py tests/qgis/test_eigen_stijl.py tests/qgis/test_stijlopslag.py tests/qgis/test_stijlen_schrijven.py tests/qgis/test_offline_kopie_taak.py tests/qgis/test_offline_project.py | tail -n 1 | grep -v skipped
 
   package:
     runs-on: ubuntu-latest
