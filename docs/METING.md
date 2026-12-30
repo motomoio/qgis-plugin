@@ -509,3 +509,194 @@ De tests die dit vasthouden staan in `tests/qgis/test_stijlen_schrijven.py`, in 
 - Editor-widgets (`ValueMap` op `aard`): de meting las ze niet betrouwbaar uit (ook niet bij het bronproject zelf).
 - Het kaartbeeld uit het bronproject: de schrijver van core zet geen `<ProjectViewSettings>` met een standaardbeeld,
   dus er valt niets over te nemen; alleen het CRS (EPSG:28992) gaat mee naar een leeg project.
+
+## Offline kopie naar een GeoPackage (2026-12-30, motomoio/core#4837)
+
+De meting vóór de bouw van stap 4 (offline werken met een lokale kopie, epic motomoio/core#4296). Geen plugincode:
+alleen wat QGIS en GDAL doen. Gemeten in QGIS 3.44.8 en 4.4.0 op macOS (arm64), zonder venster met de Python van de
+app zelf (`QT_QPA_PLATFORM=offscreen /Applications/<app>/Contents/MacOS/python`), één keer in de draaiende
+QGIS-desktop 3.44.8, en voor punt 2 ook in `qgis/qgis:3.44.16` en `qgis/qgis:4.4.0` (Linux). **Windows was niet
+beschikbaar en is niet gemeten.**
+
+```sh
+# eigen PostGIS met de fixtures (filters, alle kolomtypes, gebogen en gemengde geometrie, 1 miljoen vlakken)
+docker run -d --name motomo-qgis-meting-kopie-pg -e POSTGRES_PASSWORD=... -e POSTGRES_DB=klant -p 127.0.0.1:55433:5432 postgis/postgis:17-3.6-alpine
+psql -h 127.0.0.1 -p 55433 -U postgres -d klant -f scripts/meting/kopie-fixtures.sql
+export MEET_HOST=127.0.0.1 MEET_POORT=55433 MEET_DB=klant MEET_GEBRUIKER=postgres MEET_WACHTWOORD=... QT_QPA_PLATFORM=offscreen
+PY=/Applications/QGIS.app/Contents/MacOS/python
+$PY scripts/meting/meet-kopie.py kopie groot geometrie id /tmp/meting        # punt 1
+$PY scripts/meting/meet-kopie.py vervang /tmp/meting                         # punt 2
+$PY scripts/meting/meet-kopie.py trouw typeproef geometrie id /tmp/meting    # punt 3
+$PY scripts/meting/meet-kopie.py filters /tmp/meting                         # punt 3
+scripts/meting/meet-wissel.sh $PY /tmp/meting lees                           # punt 4 (ook: open, kopie groot)
+```
+
+Tegen een klantdatabase is alleen gelezen (`kopie`, `alles` en `trouw`, met `default_transaction_read_only=on`): de
+database van één organisatie, met BGT-, BAG- en plantabellen van een gemeente. De verbinding liep door een tunnel en
+niet over de weg van een lid (publieke route, eigen login); de tijden hieronder zeggen dus niets over die route. De
+foutmelding van QGIS bij een mislukte verbinding bevat de hele verbindingsregel met het wachtwoord: `meet-kopie.py`
+toont die melding daarom nooit.
+
+In alle metingen gaven 3.44 en 4.4 dezelfde uitkomst, op de tijden na.
+
+### 1. Tijd, grootte en of QGIS bruikbaar blijft
+
+De grootste tabel van de klantdatabase is klein (`grondgebruik`, 36.384 rijen); een grote tabel is daarom nagemaakt in
+de eigen PostGIS (`groot`: 1 miljoen vlakken van 17 punten met vijf kenmerken, 452 MB met indexen, zelfde machine).
+
+| wat | rijen | GeoPackage | 3.44 | 4.4 |
+| --- | --- | --- | --- | --- |
+| `groot`, `QgsVectorFileWriterTask` | 1.000.000 | 512 MB | 12,5 s | 16,0 s |
+| `groot`, `writeAsVectorFormatV3` in een `QgsTask` in Python | 1.000.000 | 512 MB | 12,6 s | 16,7 s |
+| `groot`, `gdal.VectorTranslate` in een `QgsTask` in Python | 1.000.000 | 512 MB | 7,5 s | 7,5 s |
+| `groot` in de QGIS-desktop, `QgsVectorFileWriterTask` | 1.000.000 | 512 MB | 13,3 s | niet gemeten |
+| klantdatabase, `grondgebruik`, `QgsVectorFileWriterTask` | 36.384 | 30 MB | 4,4 s | 3,8 s |
+| klantdatabase, alle 16 tabellen na elkaar in één bestand | 196.804 | 186 MB | 36 s | 35 s |
+
+- Het GeoPackage is ongeveer zo groot als de tabel met indexen in PostgreSQL (452 MB wordt 512 MB; 30 MB blijft
+  30 MB). De ruimtelijke index zit erin.
+- QGIS blijft bruikbaar. Tijdens elke kopie liepen twee timers van 20 ms mee op de hoofddraad, één met een slot in C++
+  en één in Python. In alle runs kwam 99,9 tot 100% van de tikken door en was het grootste gat 21 tot 34 ms, ook
+  als de schrijver vanuit een taak in Python wordt aangeroepen (die houdt de GIL dus niet vast). In de desktop: 663
+  van 663 tikken, grootste gat 25 ms, en de vier lagen van het open project bleven onaangeroerd (de laag is niet aan
+  het project toegevoegd).
+- De 36 s voor de klantdatabase is inclusief het openen van elke laag door de tunnel (ongeveer een seconde per nieuwe
+  verbinding); het schrijven zelf kostte 0,05 tot 4,3 s per tabel.
+
+### 2. Een tabel vervangen terwijl het project hem open heeft
+
+Een GeoPackage met de tabellen `a` (5.000 rijen) en `b`, beide als laag in `QgsProject.instance()`. Daarna `a`
+vervangen door 7.000 rijen met een kolom erbij, op twee manieren: de tabel overschrijven
+(`CreateOrOverwriteLayer`) of een nieuw bestand ernaast schrijven en dat met `os.replace` over het oude zetten.
+macOS en Linux, 3.44 en 4.4: overal hetzelfde.
+
+| toestand van laag `a` | tabel overschrijven | heel bestand vervangen |
+| --- | --- | --- |
+| open, niemand leest | lukt | lukt |
+| een iterator halverwege (zoals een tekening die loopt) | lukt; de lopende lezer krijgt 4.864 van de 5.000 rijen en geen fout | lukt; de lopende lezer leest de oude 5.000 rijen uit |
+| in bewerking, met een niet-opgeslagen wijziging | lukt; opslaan daarna lukt ook en de wijziging komt in de nieuwe tabel terecht | **het bestand is kapot** (`database disk image is malformed`), de laag wordt ongeldig |
+
+- Na het vervangen leest de open laag de nieuwe rijen, maar `featureCount()` blijft 5.000 tot
+  `dataProvider().reloadData()`, en de nieuwe kolom verschijnt pas na `setDataSource(...)` met dezelfde bron.
+  Verversen moet de laag dus opnieuw laten laden, en bij een gewijzigde kolommenlijst de bron opnieuw zetten.
+- De andere laag in hetzelfde bestand (`b`) merkt niets. `PRAGMA integrity_check` is `ok` in alle gevallen behalve
+  het kapotte.
+- Een laag in bewerking zet het bestand in WAL-modus. Het hele bestand vervangen is dan onveilig; de tabel
+  overschrijven niet. Verversen per tabel past dus, en een laag in bewerking moet eerst worden opgeslagen of
+  teruggedraaid voordat hij ververst wordt (anders belandt een oude wijziging in nieuwe data).
+- Windows houdt een open bestand anders vast dan macOS en Linux; wat daar gebeurt is hier niet gemeten.
+
+### 3. Filters, geometrie en kolomtypes
+
+**Laagfilters.** Negentien filters in de vormen die `toSqlFilter` van core schrijft
+(`stack/lib/styles/src/project/filter.ts`), op de PostGIS-laag en op dezelfde tabel in een GeoPackage. Alle negentien
+worden aangenomen, achttien geven dezelfde rijen: `=`, `<>` met `OR ... IS NULL`, `IN`, `NOT IN`, `>=` en `<`,
+`= TRUE` en `= FALSE`, `IS NULL`, een naam met een dubbel aanhalingsteken erin, en `LIKE` met `\%`, `\_` en `\\`.
+Het verschil: **`LIKE` let in een GeoPackage niet op hoofdletters.** `"naam" LIKE 'ab%'` geeft in PostGIS alleen
+`abc`, in het GeoPackage ook `ABC`, `Abd` en `AB groot`. Een filter uit `starts_with` kan offline dus meer rijen
+tonen dan online.
+
+**Geometrie.** Vergeleken per rij: de WKB uit de kopie tegen `ST_AsBinary` uit de database, byte voor byte.
+
+- `bgt_wegdeel` uit de klantdatabase (kolom `geometry(Geometry, 4326)`, 12.635 `POLYGON` en 2.619 `CURVEPOLYGON`, 2.426 met
+  bogen): alle 15.254 rijen byte-gelijk, met de schrijver van QGIS en met GDAL, en de 2.426 bogen zijn bogen gebleven.
+- De fixture met `CURVEPOLYGON`, `MULTISURFACE`, `MULTICURVE`, `POLYGON` en `MULTIPOLYGON` in één kolom: byte-gelijk
+  als de laag met een enkelvoudig type wordt gevraagd of GDAL de tabel schrijft.
+- Een PostGIS-laag zonder `type=` op zo'n gemengde kolom is ongeldig zodra er vlakken en lijnen in staan. Met
+  `type=` geeft QGIS de hele familie: `type=Polygon` en `type=CurvePolygon` geven allebei alle vlakken (ook
+  `MULTISURFACE` en `MULTIPOLYGON`), `type=MultiCurve` de lijnen.
+- **De schrijver van QGIS verandert het type als de laag een meervoudig type heeft.** Een laag met
+  `type=MultiPolygon` of `type=MultiSurface` schrijft een `POLYGON` weg als `MULTIPOLYGON` (2 van de 4 rijen in de
+  fixture). De vorm is dezelfde, het type niet. Met `type=Polygon` of `type=CurvePolygon` gebeurt dat niet; GDAL
+  waarschuwt dan wel dat een `MULTISURFACE` in een tabel van type `CURVEPOLYGON` niet volgens de standaard is.
+- GDAL (`gdal.VectorTranslate` uit PostGIS, in beide apps aanwezig) schrijft de kolom als `GEOMETRY` en laat elke rij
+  zoals hij is. QGIS opent die ene tabel per soort met `|layername=<tabel>|geometrytype=<Soort>`; de sublagen die QGIS
+  zelf vindt zijn per familie (`MultiCurve`, `MultiSurface`). Vraag je daarbij een meervoudig type, dan maakt QGIS bij
+  het lezen van een `POLYGON` een `MULTIPOLYGON`; het bestand zelf blijft ongewijzigd.
+- **Een tabel met meer dan één geometriekolom.** QGIS geeft de andere geometriekolommen (`kruinlijn`,
+  `geometrie_punt`: alle tabellen van de klantdatabase hebben er minstens één) als kenmerk van het type `geometry`, en de
+  schrijver weigert de hele laag: `Unsupported type for field kruinlijn`. Met die kenmerken uitgesloten
+  (`SaveVectorOptions.attributes`) lukt het. Een tabel in een GeoPackage heeft één geometriekolom; de andere komen
+  alleen mee als eigen tabel.
+
+**Kolomtypes.** Wat er van elke kolom wordt, met de schrijver van QGIS en met GDAL (waarden vergeleken per rij):
+
+| PostgreSQL | in het GeoPackage | QGIS leest | waarden |
+| --- | --- | --- | --- |
+| `text`, `varchar(n)` | `TEXT`, `TEXT(n)` | String | gelijk |
+| `integer`, `smallint` | `MEDIUMINT` (GDAL: `SMALLINT` voor `smallint`) | Integer | gelijk |
+| `bigint` | `INTEGER` | Integer64 | gelijk, ook boven 2^53 |
+| `double precision`, `real` | `REAL` (GDAL: `FLOAT` voor `real`) | Real | gelijk |
+| `numeric`, `numeric(10,2)` | `REAL` | Real | een getal met meer dan 15 cijfers verliest de rest (al bij het lezen uit PostGIS) |
+| `boolean` | `BOOLEAN` | Boolean | gelijk |
+| `date` | `DATE` | Date | gelijk |
+| `timestamp`, `timestamptz` | `DATETIME` | DateTime | milliseconden, geen microseconden; `timestamptz` staat er als UTC |
+| `time` | **`TEXT`** | String | `12:34:56` |
+| `uuid` | **`TEXT`** | String | gelijk |
+| `json`, `jsonb` | **`TEXT`** (subtype JSON) | JSON | gelijk |
+| `text[]`, `integer[]` | **`TEXT`** (subtype JSON) | JSON (lijst) | gelijk; GDAL maakt van een lege lijst `NULL` |
+| `bytea` | `BLOB` | Binary | gelijk |
+| `interval` | QGIS: **kolom ontbreekt** (ook al in de PostGIS-laag); GDAL: `TEXT` | String | `1 day 02:03:04` |
+| tweede `geometry`-kolom | komt niet mee (zie boven) | | |
+
+In de tabellen van de klantdatabase komen voor: `text`, `timestamptz`, `double precision`, `date`, `integer`, `boolean`,
+`text[]`, `jsonb` en `numeric`. Het GeoPackage krijgt een eigen sleutelkolom `fid`; de sleutel van de tabel
+(`gml_id`, of een samengestelde) blijft een gewone kolom.
+
+### 4. Een leesvraag tegenover de verversing van dezelfde tabel
+
+Nagebootst tegen de eigen PostGIS, niet met de echte materializer: `meet-wissel.sh` doet wat `runSwap` in
+`stack/apps/materializer/src/swap.ts` van core doet (nieuwe versietabel bouwen, de view omzetten met
+`lock_timeout = '5s'` en hoogstens drie pogingen, de oude versie weggooien) terwijl QGIS de view leest.
+
+- QGIS leest met een cursor in één transactie (`FETCH FORWARD 2000 FROM qgis_1`, sessie `idle in transaction`) en
+  houdt zolang een `AccessShareLock` op de view en op de versietabel erachter. Dat is gezien bij een gewone
+  leesvraag en bij de schrijver van QGIS tijdens een kopie.
+- **Zolang die leesvraag loopt, mislukt de wissel.** Bij een leesvraag van een minuut: drie pogingen van 5,1 s,
+  alle drie `canceling statement due to lock timeout`, de view wijst nog naar de oude versie. Direct nadat QGIS klaar
+  is lukt de wissel in 0,1 s.
+- De leesvraag zelf wordt niet afgebroken: QGIS las alle 100.000 rijen, zonder fout, uit de oude versie.
+- Een nieuwe lezer die binnenkomt terwijl de wissel op het slot wacht, wacht mee: zijn `count(*)` kwam na 4,1 s terug
+  in plaats van direct. Elke mislukte poging zet nieuwe lezers dus hoogstens 5 s stil.
+- Een laag die alleen open staat in een project (geen leesvraag bezig) houdt niets vast: de wissel lukt in 0,1 s, de
+  oude versie gaat weg, en de laag leest daarna zonder fout de nieuwe versie.
+- Tijdens een echte kopie van `groot` (12,5 s in 3.44, 16 s in 4.4) mislukte poging 1 in 3.44 en lukte poging 2 na
+  2,5 s; in 4.4 mislukten poging 1 en 2 en lukte poging 3 na 2,1 s. De drie pogingen overbruggen samen ongeveer 15 s:
+  een kopie die korter duurt kost de verversing alleen wachttijd, een langere kost een ronde.
+
+Wat een mislukte ronde betekent, gelezen in de code van core (niet gemeten):
+
+- De laag faalt en de oude data blijft staan en geserveerd; de fout wordt gelogd als
+  `materializer_layer_refresh_failed` (`refresh-block.ts:196-202`).
+- De volgende poging kiest hetzelfde versienummer en begint met `DROP TABLE IF EXISTS` op de net gebouwde tabel
+  (`swap.ts:80`, `swap.ts:141-145`): elke mislukte ronde kost een hele COPY, en tot die tijd staan twee versies
+  naast elkaar.
+- De volgende poging komt bij de eerstvolgende tik van de scheduler, standaard 60 s (`scheduler.ts:208`); een
+  mislukte laag blijft aan de beurt, de gelukte lagen van hetzelfde blok niet (`refresh-block.ts:237-241`).
+
+De slotsom voor punt 4: kopiëren breekt niets en de lezer merkt niets, maar **een kopie die langer duurt dan ongeveer
+15 s houdt de verversing van die ene tabel op tot hij klaar is**, en de materializer bouwt in die tijd de nieuwe
+versie telkens opnieuw. Voor de tabellen van de gemeten klantdatabase (hoogstens 4,3 s per tabel) blijft dat binnen de drie pogingen.
+
+### Wat dit voor het ontwerp betekent
+
+- Punt 1 pakt goed uit: geen waarschuwing vooraf nodig om QGIS bruikbaar te houden; `state.rows` blijft nuttig om de
+  duur en de schijfruimte te noemen.
+- Punt 2 pakt goed uit: verversen per tabel kan, met `reloadData()` of `setDataSource()` erna. Niet het hele bestand
+  vervangen, en een laag in bewerking niet verversen.
+- Punt 3: geometrie past ongewijzigd in een GeoPackage, mits de laag met een enkelvoudig type wordt geschreven of
+  GDAL schrijft. Drie dingen gaan niet vanzelf goed: tweede geometriekolommen komen niet mee, `LIKE` wordt
+  hoofdletterongevoelig, en `time`, `uuid`, `json`, lijsten en `interval` worden tekst.
+- Punt 4 is voorgelegd aan Coen en blijft binnen het ontwerp (akkoord op 2026-12-30): een kopie die langer duurt dan
+  ongeveer 15 s kost de verversing van die tabel een ronde, en dat is aanvaard.
+
+### Niet gemeten
+
+- Windows, voor alle vier de punten.
+- De publieke route met TLS en de login van een lid; een tabel van meer dan een miljoen rijen over het netwerk.
+- De echte materializer: punt 4 is een nabootsing van de wissel, en wat er na een mislukte ronde gebeurt is uit de
+  code gelezen. Upsert-lagen (zonder view-wissel) en de DDL van de catalogus-sync (`catalogus/sync.ts`, zelfde 5 s)
+  zijn niet nagebootst.
+- QGIS 4.0.2, en de desktop van 4.x (de desktopmeting is alleen in 3.44.8 gedaan).
+- Hoe core een kolom met gemengde geometrie nu in het `.qgz` zet (welk `type=` per laag); dat bepaalt of de
+  schrijver van QGIS het type verandert.
