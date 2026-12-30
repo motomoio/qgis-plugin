@@ -1,7 +1,11 @@
+import pytest
+
 from motomo.core.stijlen import (
+    eigen_met_naam,
     eigen_standaarden,
     herkomst,
     kies_laag,
+    naam_oordeel,
     per_laag,
     standaard_per_laag,
     uit_rijen,
@@ -125,3 +129,47 @@ def test_kies_laag():
     assert kies_laag(["a", "b"], {"x"}) == "a"
     assert kies_laag(["a", "b"], set()) == "a"
     assert kies_laag([], {"b"}) is None
+
+
+def laag_met(*rijen):
+    (laag,) = per_laag(uit_rijen(rijen))
+    return laag
+
+
+LAAG = (
+    rij(1, "perceel", "geometrie", "motomo: standaard", True, "vuller", "t", False),
+    rij(2, "perceel", "geometrie", "rood", False, "zij", "t", False),
+    rij(3, "perceel", "geometrie", "groen", False, "ik", "t", True),
+)
+
+
+@pytest.mark.parametrize(
+    "naam, oordeel",
+    [
+        ("", "leeg"),
+        ("motomo: iets", "motomo"),
+        ("Motomo : iets", "motomo"),
+        ("MOTOMO:", "motomo"),
+        ("motomo standaard", "nieuw"),
+        ("rood", "collega"),
+        ("groen", "overschrijven"),
+        ("Groen", "nieuw"),
+        ("blauw", "nieuw"),
+    ],
+)
+def test_naam_oordeel(naam, oordeel):
+    assert naam_oordeel(naam, laag_met(*LAAG)) == oordeel
+
+
+def test_eigen_met_naam_kiest_bij_dubbele_namen_het_grootste_id():
+    laag = laag_met(*LAAG, rij(9, "perceel", "geometrie", "groen", False, "ik", "t", True))
+    assert eigen_met_naam(laag, "groen").id == 9
+    assert eigen_met_naam(laag, "rood") is None
+
+
+def test_een_laag_zonder_stijl_staat_in_de_lijst_als_hij_gevraagd_is():
+    lagen = per_laag(uit_rijen(LAAG), ook=[("pand_actueel", "geometrie"), ("perceel", "geometrie")])
+    assert [(la.titel, len(la.stijlen), la.standaard is None) for la in lagen] == [
+        ("pand_actueel", 0, True),
+        ("perceel", 3, False),
+    ]
