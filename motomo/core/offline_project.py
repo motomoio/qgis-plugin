@@ -25,25 +25,27 @@ from qgis.core import (
 )
 
 from ..tasks.offline_kopie import MOTOMO_KOPIE, Gekopieerd, KopieFout, _gdal_stil, _GdalFout
-from .offline_inventaris import Inventaris
+from . import layers
+from .offline_inventaris import REDEN_FILTER, REDEN_LATER_TOEGEVOEGD, Inventaris, NietMee, _motomo_bron
 from .offline_kopie import OFFLINE_ACHTERVOEGSEL, Paden
 
 GROEP_OVER = "Over deze kopie"
 LAAG_OVER = "Gekopieerde tabellen"
 MISLUKT = "Het offline project kon niet worden geschreven."
-FILTER_WERKT_NIET = "Het filter van de laag '{laag}' werkt niet in een offline kopie. Pas het aan en probeer opnieuw."
 
 EIGENSCHAP = ("motomo", "offline")
 TIJDELIJK = "open-project.tijdelijk.qgz"
-# De groepen projecteigenschappen waarin `QgsProject.write()` zelf sleutels zet, als het project die nog niet heeft.
+# De groepen projecteigenschappen waarin `QgsProject.write()` zelf sleutels zet, met de instellingen van dat moment.
 OPSLAGGROEPEN = ("Digitizing", "Gui", "Measurement", "PAL", "PositionPrecision")
 
 
 def schrijf_offline_project(
     project: QgsProject, paden: Paden, gekopieerd: Sequence[Gekopieerd], inventaris: Inventaris
-) -> None:
-    """Schrijft `paden.qgz` naast het gevulde GeoPackage. `KopieFout` als dat niet lukt; `paden.map` opruimen is dan
-    aan de aanroeper."""
+) -> tuple[NietMee, ...]:
+    """Schrijft `paden.qgz` naast het gevulde GeoPackage en geeft de motomo-lagen die er alsnog niet in staan, naast
+    die in `inventaris.niet_mee`: hun filter werkt offline niet, of ze kwamen er tijdens het kopiëren bij.
+
+    `KopieFout` als het niet lukt; `paden.map` opruimen is dan aan de aanroeper."""
     tijdelijk = os.path.join(paden.map, TIJDELIJK)
     offline = QgsProject()
     try:
@@ -51,9 +53,10 @@ def schrijf_offline_project(
             geschreven = project.write(tijdelijk)
         if not geschreven or not offline.read(tijdelijk, Qgis.ProjectReadFlag.DontResolveLayers):
             raise KopieFout(MISLUKT)
-        _zet_om(project, offline, paden, gekopieerd, inventaris)
+        niet_mee = _zet_om(project, offline, paden, gekopieerd, inventaris)
         if not offline.write(paden.qgz):
             raise KopieFout(MISLUKT)
+        return niet_mee
     finally:
         offline.clear()  # laat het GeoPackage los
         if os.path.exists(tijdelijk):
@@ -62,13 +65,17 @@ def schrijf_offline_project(
 
 @contextmanager
 def _onveranderd(project: QgsProject) -> Iterator[None]:
-    """Zet na een `write()` naar een ander bestand de bestandsnaam, de gewijzigd-vlag en de eigenschappen terug."""
-    bestand, gewijzigd, sleutels = project.fileName(), project.isDirty(), _sleutels(project)
+    """Zet na een `write()` naar een ander bestand de bestandsnaam, de gewijzigd-vlag en de eigenschappen terug: wat er
+    bij kwam gaat weg, wat een andere waarde kreeg krijgt de oude."""
+    bestand, gewijzigd = project.fileName(), project.isDirty()
+    voor = {(groep, sleutel): _lees(project, groep, sleutel) for groep, sleutel in _sleutels(project)}
     try:
         yield
     finally:
-        for groep, sleutel in _sleutels(project) - sleutels:
+        for groep, sleutel in _sleutels(project) - voor.keys():
             project.removeEntry(groep, sleutel)
+        for (groep, sleutel), waarde in voor.items():
+            _herstel(project, groep, sleutel, waarde)
         project.setFileName(bestand)
         project.setDirty(gewijzigd)  # als laatste: de regels hierboven zetten hem aan
 
@@ -83,20 +90,57 @@ def _sleutels(project: QgsProject) -> set[tuple[str, str]]:
     return {paar for groep in OPSLAGGROEPEN for paar in onder(groep, "")}
 
 
+def _lees(project: QgsProject, groep: str, sleutel: str) -> tuple[tuple[object, bool], ...]:
+    """De eigenschap zoals elke lezer van `QgsProject` hem geeft; QGIS vertelt niet welke soort waarde het is."""
+    lezers = (
+        project.readBoolEntry,
+        project.readNumEntry,
+        project.readDoubleEntry,
+        project.readEntry,
+        project.readListEntry,
+    )
+    return tuple(lees(groep, sleutel) for lees in lezers)
+
+
+def _herstel(project: QgsProject, groep: str, sleutel: str, waarde: tuple[tuple[object, bool], ...]) -> None:
+    """Zet de eigenschap terug als de soort waarbij elke lezer weer hetzelfde geeft als ervoor."""
+    schrijvers = (
+        project.writeEntryBool,
+        project.writeEntry,
+        project.writeEntryDouble,
+        project.writeEntry,
+        project.writeEntry,
+    )
+    for schrijf, (oud, _gelukt) in zip(schrijvers, waarde):
+        if _lees(project, groep, sleutel) == waarde:
+            return
+        project.removeEntry(groep, sleutel)  # QGIS slaat het schrijven anders over als `0` op `False` volgt
+        schrijf(groep, sleutel, oud)
+
+
 def _zet_om(
     project: QgsProject, offline: QgsProject, paden: Paden, gekopieerd: Sequence[Gekopieerd], inventaris: Inventaris
-) -> None:
+) -> tuple[NietMee, ...]:
+    niet_mee = []
     aanwezig = {kopie.gpkg_tabel for kopie in gekopieerd}
     for bron in inventaris.mee:
         if bron.gpkg_tabel not in aanwezig:
             raise KopieFout(MISLUKT)
         for laag_id in bron.laag_ids:
             laag = offline.mapLayer(laag_id)
-            if laag is not None:  # tijdens het kopiëren uit het open project gehaald
-                _zet_op_kopie(laag, project.mapLayer(laag_id).wkbType(), paden.gpkg, bron.gpkg_tabel)
-                # Met de hand verplaatste labels: `DontResolveLayers` koppelt die niet.
-                laag.loadAuxiliaryLayer(offline.auxiliaryStorage())
-    offline.removeMapLayers([laag.laag_id for laag in inventaris.niet_mee if offline.mapLayer(laag.laag_id)])
+            if laag is None:  # tijdens het kopiëren uit het open project gehaald
+                continue
+            if not _zet_op_kopie(laag, project.mapLayer(laag_id).wkbType(), paden.gpkg, bron.gpkg_tabel):
+                niet_mee.append(NietMee(laag_id, laag.name(), REDEN_FILTER))
+                continue
+            # Met de hand verplaatste labels: `DontResolveLayers` koppelt die niet.
+            laag.loadAuxiliaryLayer(offline.auxiliaryStorage())
+    bekend = {laag.laag_id for laag in (*inventaris.niet_mee, *niet_mee)}
+    for laag_id, laag in offline.mapLayers().items():
+        if laag_id not in bekend and _motomo_bron(laag) is not None:  # staat nog op de database
+            niet_mee.append(NietMee(laag_id, laag.name(), REDEN_LATER_TOEGEVOEGD))
+    weg = {laag.laag_id for laag in (*inventaris.niet_mee, *niet_mee)}
+    offline.removeMapLayers([laag_id for laag_id in offline.mapLayers() if laag_id in weg])
 
     over = QgsVectorLayer(f"{paden.gpkg}|layername={MOTOMO_KOPIE}", LAAG_OVER, "ogr")
     if not over.isValid():
@@ -107,13 +151,16 @@ def _zet_om(
 
     titel = offline.title() or os.path.splitext(os.path.basename(paden.qgz))[0]
     offline.setTitle(titel + OFFLINE_ACHTERVOEGSEL)
-    projecten = [{"id": pid, "naam": naam} for pid, naam in inventaris.projecten]
+    met_laag = {laag.customProperty(layers.PROJECT_PROPERTY) for laag in offline.mapLayers().values()}
+    projecten = [{"id": pid, "naam": naam} for pid, naam in inventaris.projecten if pid in met_laag]
     offline.writeEntry(*EIGENSCHAP, json.dumps({"projecten": projecten}, ensure_ascii=False))
     offline.writeEntryBool("Paths", "/Absolute", False)
+    return tuple(niet_mee)
 
 
-def _zet_op_kopie(laag: QgsVectorLayer, soort: Qgis.WkbType, gpkg: str, tabel: str) -> None:
-    """Zet de bron op de tabel in het GeoPackage; laag-id, stijl, eigenschappen en filter blijven.
+def _zet_op_kopie(laag: QgsVectorLayer, soort: Qgis.WkbType, gpkg: str, tabel: str) -> bool:
+    """Zet de bron op de tabel in het GeoPackage; laag-id, stijl, eigenschappen en filter blijven. False, en de laag
+    zoals hij was, als het filter daar niet werkt.
 
     Het filter gaat in één keer mee in de bron. `setSubsetString` erna geeft dezelfde bron, maar opent het bestand
     opnieuw terwijl andere lagen het open hebben; gemeten in 3.44 en 4.4: de volgende lagen kunnen het dan soms niet
@@ -124,21 +171,32 @@ def _zet_op_kopie(laag: QgsVectorLayer, soort: Qgis.WkbType, gpkg: str, tabel: s
         bron += f"|geometrytype={_ogr_soort(soort)}"
     if uri.sql():
         if not _filter_werkt(gpkg, tabel, uri.sql()):
-            raise KopieFout(FILTER_WERKT_NIET.format(laag=laag.name()))
+            return False
         bron += f"|subset={uri.sql()}"  # altijd als laatste
     laag.setDataSource(bron, laag.name(), "ogr", QgsDataProvider.ProviderOptions(), False)
     if not laag.isValid() or laag.subsetString() != uri.sql():
         raise KopieFout(MISLUKT)
     laag.setReadOnly(True)
+    return True
 
 
 def _filter_werkt(gpkg: str, tabel: str, filter_: str) -> bool:
     """QGIS neemt ook een filter aan dat SQLite niet kent (`ILIKE`, `~`, `::text`); de laag is dan geldig
-    en stil leeg. Eén rij lezen met GDAL laat de fout wel zien."""
+    en stil leeg. Eén rij lezen met GDAL laat de fout wel zien. `KopieFout` als de tabel ook zonder filter niet te
+    lezen is."""
+    laag = None
     try:
         with _gdal_stil():
             bestand = gdal.OpenEx(gpkg, gdal.OF_VECTOR)
-            laag = bestand.GetLayerByName(tabel)
+            laag = None if bestand is None else bestand.GetLayerByName(tabel)
+            if laag is not None:
+                laag.GetNextFeature()
+    except _GdalFout:
+        laag = None
+    if laag is None:
+        raise KopieFout(MISLUKT)
+    try:
+        with _gdal_stil():
             laag.SetAttributeFilter(filter_)
             laag.GetNextFeature()
             laag = bestand = None  # laat het bestand los

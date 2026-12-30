@@ -12,6 +12,7 @@ from dataclasses import replace
 
 import pytest
 from qgis.core import (
+    Qgis,
     QgsApplication,
     QgsAuthMethodConfig,
     QgsFeature,
@@ -36,14 +37,21 @@ from test_offline_kopie_taak import draai, login_van
 from test_ongeldige_laag import beheer
 
 from motomo.core import layers, tls
-from motomo.core.offline_inventaris import REDEN_GEEN_LEESRECHT, inventaris, zonder
+from motomo.core.offline_inventaris import (
+    REDEN_FILTER,
+    REDEN_GEEN_LEESRECHT,
+    REDEN_LATER_TOEGEVOEGD,
+    NietMee,
+    inventaris,
+    zonder,
+)
 from motomo.core.offline_kopie import OFFLINE_ACHTERVOEGSEL, paden
 from motomo.core.offline_project import (
     EIGENSCHAP,
-    FILTER_WERKT_NIET,
     GROEP_OVER,
     MISLUKT,
     OPSLAGGROEPEN,
+    _filter_werkt,
     schrijf_offline_project,
 )
 from motomo.tasks.offline_kopie import MOTOMO_KOPIE, KopieFout, OfflineKopieTask
@@ -94,7 +102,7 @@ class Opzet:
 
     def maak(self, inv=None):
         inv = inv or self.inventaris()
-        schrijf_offline_project(self.project, self.paden, self.kopieer(inv), inv)
+        return schrijf_offline_project(self.project, self.paden, self.kopieer(inv), inv)
 
     def id(self, naam):
         return self.lagen[naam].id()
@@ -194,10 +202,14 @@ def eigenschappen_van(project):
 
     def loop(groep, pad):
         for sleutel in project.entryList(groep, pad):
-            uit[groep, f"{pad}/{sleutel}"] = (
-                project.readEntry(groep, f"{pad}/{sleutel}"),
-                project.readListEntry(groep, f"{pad}/{sleutel}"),
+            lezers = (
+                project.readEntry,
+                project.readListEntry,
+                project.readNumEntry,
+                project.readDoubleEntry,
+                project.readBoolEntry,
             )
+            uit[groep, f"{pad}/{sleutel}"] = tuple(lees(groep, f"{pad}/{sleutel}") for lees in lezers)
         for sub in project.subkeyList(groep, pad):
             loop(groep, f"{pad}/{sub}")
 
@@ -278,16 +290,29 @@ def test_open_project_blijft_gelijk(opzet, tmp_path, opgeslagen, gewijzigd):
     assert kladlaag.rollBack()
 
 
-def test_een_eigen_instelling_van_het_open_project_blijft_staan(opzet):
-    """Een sleutel die er al was, wordt niet met de standaardinstellingen van `write()` opgeruimd."""
-    kleur = QColor(12, 34, 56)
-    opzet.project.setBackgroundColor(kleur)
-    opzet.project.writeEntry("Gui", "/CanvasColorRedPart", 12)
-    opzet.project.writeEntry("Measurement", "/Eigen", "x")
-    voor = eigenschappen_van(opzet.project)
+def test_een_instelling_die_nog_niet_is_opgeslagen_verandert_de_eigenschappen_niet(opzet, tmp_path):
+    """De eigenschap loopt achter op de instelling: `write()` zet er de nieuwe waarde in, en die moet er weer uit."""
+    project = opzet.project
+    project.writeEntry("Measurement", "/Eigen", "x")
+    assert project.write(str(tmp_path / "open.qgz"))
+    kleur, selectie = QColor(12, 34, 56), QColor(4, 5, 6, 7)
+    project.setBackgroundColor(kleur)
+    project.setSelectionColor(selectie)
+    project.setDistanceUnits(Qgis.DistanceUnit.Feet)
+    # Van elke soort waarde één die `write()` anders zou schrijven, en een lijst.
+    project.writeEntry("Measurement", "/DistanceUnits", "eigen tekst")
+    project.writeEntryDouble("PAL", "/CandidatesPolygonPerCM", 7.25)
+    project.writeEntry("PAL", "/SearchMethod", 3)
+    project.writeEntryBool("PAL", "/DrawUnplaced", True)
+    project.writeEntry("Digitizing", "/AvoidIntersectionsList", ["a", "b"])
+    voor = stand(project)
+    assert voor["eigenschappen"]["Gui", "/SelectionColorRedPart"][0] == ("255", True)
+
     opzet.maak()
-    assert eigenschappen_van(opzet.project) == voor
-    assert opzet.project.backgroundColor() == kleur
+
+    assert stand(project) == voor
+    assert (project.backgroundColor(), project.selectionColor()) == (kleur, selectie)
+    assert project.distanceUnits() == Qgis.DistanceUnit.Feet
 
 
 def test_opslaggroepen_zijn_alle_groepen_die_write_zelf_zet(tmp_path):
@@ -312,7 +337,7 @@ def test_mislukt_het_schrijven_dan_is_het_open_project_hersteld(opzet):
 def test_offline_project_opent_zonder_verbinding(opzet, offline):
     opzet.lagen["Vlakken"].renderer().symbol().setColor(QColor("#123456"))
     inv = opzet.inventaris()
-    opzet.maak(inv)
+    assert opzet.maak(inv) == ()
 
     assert sorted(os.listdir(opzet.paden.map)) == ["Proef.gpkg", "Proef.qgz"]
     project = offline()
@@ -449,7 +474,7 @@ def test_zonder_titel_heet_het_project_naar_de_map(opzet, offline):
 def test_niet_mee_staat_er_niet_in(opzet, offline):
     inv = zonder(opzet.inventaris(), {("meetpunt", "geometry"): REDEN_GEEN_LEESRECHT})
     assert [n.laag_id for n in inv.niet_mee] == [opzet.id("Meetpunt")]
-    opzet.maak(inv)
+    assert opzet.maak(inv) == ()  # alleen wat er nieuw bij komt
     project = offline()
     assert project.mapLayer(opzet.id("Meetpunt")) is None
     assert project.layerTreeRoot().findLayer(opzet.id("Meetpunt")) is None
@@ -474,14 +499,44 @@ def test_een_andere_laag_uit_een_bestand_blijft_werken(opzet, offline, tmp_path)
     assert not laag.readOnly()
 
 
+def staat_er_niet_in(project, laag_id):
+    return project.mapLayer(laag_id) is None and project.layerTreeRoot().findLayer(laag_id) is None
+
+
 @pytest.mark.parametrize("filter_", ["\"id\" ~ '^vlak'", "\"id\" ILIKE 'VLAK'", "\"id\"::text = 'vlak'"])
-def test_een_filter_dat_offline_niet_werkt_is_een_fout(opzet, filter_):
+def test_een_laag_met_een_filter_dat_offline_niet_werkt_gaat_niet_mee(opzet, offline, filter_):
     """QGIS neemt het filter aan, en de laag zou offline zonder melding leeg zijn."""
     laag = opzet.laag("Eigen filter", "gemengd", "geometrie", "Polygon", filter_)
-    with pytest.raises(KopieFout) as fout:
-        opzet.maak()
-    assert fout.value.tekst == FILTER_WERKT_NIET.format(laag=laag.name())
-    assert os.listdir(opzet.paden.map) == ["Proef.gpkg"]
+    laag.setCustomProperty(layers.PROJECT_PROPERTY, "ander-project")
+    assert opzet.maak() == (NietMee(laag.id(), "Eigen filter", REDEN_FILTER),)
+    project = offline()
+    assert staat_er_niet_in(project, laag.id())
+    assert project.mapLayer(opzet.id("Vlakken")).featureCount() == 2  # de tabel en de andere lagen blijven
+    # Van dit project staat er geen laag meer in.
+    projecten = json.loads(project.readEntry(*EIGENSCHAP)[0])["projecten"]
+    assert [p["id"] for p in projecten] == [PID]
+    assert opzet.project.mapLayer(laag.id()) is laag
+
+
+def test_een_bestand_dat_niet_te_lezen_is_ligt_niet_aan_het_filter(opzet):
+    inv = opzet.inventaris()
+    opzet.kopieer(inv)
+    for gpkg, tabel in ((opzet.paden.gpkg + ".weg", "gemengd"), (opzet.paden.gpkg, "bestaat_niet")):
+        with pytest.raises(KopieFout) as fout:
+            _filter_werkt(gpkg, tabel, FILTER)
+        assert fout.value.tekst == MISLUKT
+
+
+def test_een_laag_die_er_tijdens_het_kopieren_bij_komt_gaat_niet_mee(opzet, offline):
+    inv = opzet.inventaris()
+    gekopieerd = opzet.kopieer(inv)
+    laag = opzet.laag("Later", "gemengd", "geometrie", "Polygon")
+    niet_mee = schrijf_offline_project(opzet.project, opzet.paden, gekopieerd, inv)
+    assert niet_mee == (NietMee(laag.id(), "Later", REDEN_LATER_TOEGEVOEGD),)
+    project = offline()
+    assert staat_er_niet_in(project, laag.id())
+    assert "postgres" not in {la.providerType() for la in project.mapLayers().values()}
+    assert opzet.project.mapLayer(laag.id()) is laag
 
 
 def test_een_tabel_die_niet_gekopieerd_is_is_een_fout(opzet):

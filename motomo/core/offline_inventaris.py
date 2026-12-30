@@ -17,6 +17,8 @@ from .offline_kopie import HOOFDGEOMETRIE, gpkg_tabel
 REDEN_ONGELDIG = "De laag is niet geladen."
 REDEN_GEEN_TABEL = "De laag komt niet rechtstreeks uit een tabel."
 REDEN_GEEN_LEESRECHT = "Je mag deze tabel niet lezen, of hij bestaat niet meer."
+REDEN_FILTER = "Het filter van deze laag werkt niet in een offline kopie."
+REDEN_LATER_TOEGEVOEGD = "De laag kwam erbij terwijl de offline map werd gemaakt."
 
 # Van deze providers kan de bron een lokaal bestand zijn; die van de laatste twee zit in het project zelf.
 BESTANDSPROVIDERS = ("ogr", "gdal", "delimitedtext")
