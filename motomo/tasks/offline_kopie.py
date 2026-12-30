@@ -141,6 +141,7 @@ class OfflineKopieTask(QgsTask):
         self.klaar: Callable[[KopieFout | None, tuple[Gekopieerd, ...] | None], None] | None = None
         self.fout: KopieFout | None = None
         self.resultaat: tuple[Gekopieerd, ...] = ()
+        self._afgebroken = False
 
     # -- werkthread --------------------------------------------------------------------------------------
 
@@ -160,7 +161,7 @@ class OfflineKopieTask(QgsTask):
                 _log(fout)
                 self.fout = KopieFout(MISLUKT)
         if eigen_map:
-            self._ruim_op()
+            ruim_map_op(self._paden.map)
         return False
 
     def _maak_map(self) -> None:
@@ -174,12 +175,6 @@ class OfflineKopieTask(QgsTask):
             tekst = MAP_NIET_GEMAAKT
         if tekst:
             raise KopieFout(tekst)  # buiten de except: zo hangt de oorspronkelijke fout er niet aan
-
-    def _ruim_op(self) -> None:
-        try:
-            shutil.rmtree(self._paden.map)
-        except OSError as fout:
-            _log(fout)
 
     def _kopieer(self) -> tuple[Gekopieerd, ...]:
         # GDAL eerst: lukt verbinden niet, dan probeert QGIS het niet ook nog. Die zou om een login vragen en de
@@ -275,9 +270,25 @@ class OfflineKopieTask(QgsTask):
 
     # -- hoofdthread -------------------------------------------------------------------------------------
 
+    def cancel(self) -> None:
+        self._afgebroken = True
+        super().cancel()
+
     def finished(self, result: bool) -> None:
+        if result and self._afgebroken:
+            # Geannuleerd nadat `run` klaar was: QGIS noemt de taak dan gelukt en `run` ruimde niets op.
+            ruim_map_op(self._paden.map)
+            result = False
         if self.klaar is not None:
             self.klaar(self.fout, self.resultaat if result else None)
+
+
+def ruim_map_op(pad: str) -> None:
+    """Haalt een zelf gemaakte offline map weg; lukt dat niet, dan staat alleen de soort fout in het logboek."""
+    try:
+        shutil.rmtree(pad)
+    except OSError as fout:
+        _log(fout)
 
 
 @contextmanager

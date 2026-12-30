@@ -100,6 +100,11 @@ def inventaris(
     return Inventaris(mee, tuple(niet_mee), tuple(verbinding_nodig), _projecten(mee, projectnamen))
 
 
+def heeft_motomo_lagen(project: QgsProject) -> bool:
+    """Of er een laag van motomo uit de database in het project staat, ook als die nu niet laadt."""
+    return any(_motomo_bron(laag) is not None for laag in project.mapLayers().values())
+
+
 def zonder(inv: Inventaris, onleesbaar: Mapping[tuple[str, str], str]) -> Inventaris:
     """De inventaris zonder de paren in `onleesbaar` (met hun reden): hun lagen staan in `niet_mee`."""
     mee = []
