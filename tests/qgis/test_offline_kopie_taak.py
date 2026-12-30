@@ -23,7 +23,7 @@ from test_projects_tab import pomp
 
 from motomo.api.catalog import DbLogin
 from motomo.core import layers, stijlopslag, tls
-from motomo.core.offline_inventaris import REDEN_GEEN_LEESRECHT, REDEN_GEEN_TABEL, Brontabel
+from motomo.core.offline_inventaris import REDEN_BESTAAT_NIET, REDEN_GEEN_LEESRECHT, Brontabel
 from motomo.core.offline_kopie import gpkg_tabel, paden
 from motomo.tasks import offline_kopie
 from motomo.tasks.offline_kopie import MOTOMO_KOPIE, Gekopieerd, KopieFout, OfflineKopieTask, leesbaar
@@ -37,6 +37,7 @@ SCHRIJVER = os.environ.get("MOTOMO_TEST_PG_SCHRIJVER", "")  # een tweede lid
 FOUT_WACHTWOORD = "fout-wachtwoord-4838"
 VROEG = "2026-12-30T10:00:00.000Z"
 LAAT = "2026-12-30T11:00:00.000Z"
+LATER = "2026-12-30T12:00:00.000Z"
 
 
 def bron(tabel, kolom=""):
@@ -167,14 +168,14 @@ def test_motomo_kopie(maak, doel):
 
     def bijgewerkt():
         aanroepen.append(1)
-        # Per tabel twee keer: tijdens de kopie van `gemengd (geometrie)` is de bron ververst.
-        return {"gemengd": VROEG if len(aanroepen) == 1 else LAAT}
+        # Voor de eerste tabel en na elke tabel. De bron is ververst tijdens elke kopie van `gemengd`.
+        return {"gemengd": (VROEG, LAAT, LATER)[min(len(aanroepen), 3) - 1]}
 
     fout, resultaat = draai(maak(bijgewerkt=bijgewerkt))
     nu = datetime.now(timezone.utc)
 
     assert fout is None
-    assert len(aanroepen) == 6
+    assert len(aanroepen) == 4
     laag = gpkg(doel, MOTOMO_KOPIE)
     assert laag.fields().names() == ["fid", "brontabel", "geometriekolom", "gekopieerd_op", "bron_bijgewerkt", "rijen"]
     rijen = list(laag.getFeatures())
@@ -339,8 +340,8 @@ def test_leesbaar(db):  # noqa: F811
     assert werkthread
     assert onleesbaar == {
         ("verboden", ""): REDEN_GEEN_LEESRECHT,
-        ("bestaat_niet", "geometrie"): REDEN_GEEN_TABEL,
-        ("perceel", "bestaat_niet"): REDEN_GEEN_TABEL,
+        ("bestaat_niet", "geometrie"): REDEN_BESTAAT_NIET,
+        ("perceel", "bestaat_niet"): REDEN_BESTAAT_NIET,
     }
 
 

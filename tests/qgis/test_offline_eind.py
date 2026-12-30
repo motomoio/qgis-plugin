@@ -191,7 +191,7 @@ def test_annuleren_via_de_knop(o, tmp_path, monkeypatch):
     geschreven, poort = threading.Event(), threading.Event()
 
     def antwoord():
-        """De taak vraagt de tijden voor en na elke tabel: de tweede keer staat de eerste tabel in het bestand."""
+        """De taak vraagt de tijden aan het begin en na elke tabel: de tweede keer staat de eerste in het bestand."""
         vragen.append(1)
         if len(vragen) == 2:
             geschreven.set()

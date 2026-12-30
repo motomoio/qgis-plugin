@@ -16,7 +16,8 @@ from .offline_kopie import HOOFDGEOMETRIE, gpkg_tabel
 
 REDEN_ONGELDIG = "De laag is niet geladen."
 REDEN_GEEN_TABEL = "De laag komt niet rechtstreeks uit een tabel."
-REDEN_GEEN_LEESRECHT = "Je mag deze tabel niet lezen, of hij bestaat niet meer."
+REDEN_BESTAAT_NIET = "De tabel of de geometriekolom bestaat niet meer."
+REDEN_GEEN_LEESRECHT = "Je mag deze tabel niet lezen."
 REDEN_ANDERE_DATABASE = "De laag hoort bij een andere database of verbinding dan je login."
 REDEN_FILTER = "Het filter van deze laag werkt niet in een offline kopie."
 REDEN_LATER_TOEGEVOEGD = "De laag kwam erbij terwijl de offline map werd gemaakt."
@@ -75,7 +76,7 @@ def inventaris(
         if uri is None:
             if _heeft_verbinding_nodig(laag):
                 verbinding_nodig.append(laag.name())
-        elif uri.table().startswith("("):  # een subquery
+        elif uri.table().lstrip().startswith("("):  # een subquery
             niet_mee.append(NietMee(laag.id(), laag.name(), REDEN_GEEN_TABEL))
         elif bij_login is not None and not bij_login(laag):
             niet_mee.append(NietMee(laag.id(), laag.name(), REDEN_ANDERE_DATABASE))

@@ -65,8 +65,9 @@ def postgis(project, naam, tabel, kolom="geometrie", sql="", motomo=PID, schema=
     return voeg_toe(project, laag)
 
 
-def subquery(project, naam):
-    bron = "dbname='klant' host=db.invalid key='id' table=\"(SELECT * FROM motomo_data.perceel)\" (geometrie) sql="
+def subquery(project, naam, ervoor=""):
+    vraag = f"{ervoor}(SELECT * FROM motomo_data.perceel)"
+    bron = f"dbname='klant' host=db.invalid key='id' table=\"{vraag}\" (geometrie) sql="
     laag = QgsVectorLayer(bron, naam, "postgres")
     laag.setCustomProperty(layers.PROJECT_PROPERTY, PID)
     return voeg_toe(project, laag)
@@ -129,6 +130,13 @@ def test_rijen_komen_van_de_entiteit_of_het_aspect_van_die_tabel(gevuld):
 def test_een_laag_op_een_subquery_kan_niet_mee(gevuld):
     inv = inventaris(gevuld, ENTITEITEN, NAMEN, alles_geldig)
     assert inv.niet_mee == (NietMee(id_van(gevuld, "Selectie"), "Selectie", REDEN_GEEN_TABEL),)
+
+
+@pytest.mark.parametrize("ervoor", [" ", "\n  "])
+def test_witruimte_voor_een_subquery_maakt_er_geen_tabel_van(project, ervoor):
+    laag = subquery(project, "Selectie", ervoor)
+    inv = inventaris(project, ENTITEITEN, NAMEN, alles_geldig)
+    assert inv.mee == () and inv.niet_mee == (NietMee(laag.id(), "Selectie", REDEN_GEEN_TABEL),)
 
 
 def test_een_ongeldige_laag_kan_niet_mee_en_zijn_paar_alleen_via_een_geldige(gevuld):

@@ -25,7 +25,7 @@ from qgis.PyQt.QtCore import pyqtSignal
 
 from ..api.catalog import DbLogin
 from ..core import stijlen, stijlopslag
-from ..core.offline_inventaris import REDEN_GEEN_LEESRECHT, REDEN_GEEN_TABEL, Brontabel
+from ..core.offline_inventaris import REDEN_BESTAAT_NIET, REDEN_GEEN_LEESRECHT, Brontabel
 from ..core.offline_kopie import Paden, vroegste, wordt_tekst
 
 TITEL = "motomo: offline map maken"
@@ -37,16 +37,18 @@ MAP_NIET_GEMAAKT = "De map voor de offline kopie kon niet worden gemaakt. Mag je
 MOTOMO_KOPIE = "motomo_kopie"  # de tabel in het GeoPackage met één rij per kopie
 
 # Vast en zonder parameters: `executeSql` kent die niet. De tabellen worden in Python opgezocht.
-KOLOMMEN_SQL = (
-    "SELECT c.relname, a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), "
-    "t.typname IN ('geometry', 'geography'), "
-    "has_schema_privilege(n.oid, 'USAGE') AND has_table_privilege(c.oid, 'SELECT') "
-    "FROM pg_catalog.pg_attribute a "
-    "JOIN pg_catalog.pg_class c ON c.oid = a.attrelid "
-    "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
-    "JOIN pg_catalog.pg_type t ON t.oid = a.atttypid "
-    "WHERE n.nspname = 'motomo_data' AND c.relkind IN ('r', 'v', 'm', 'p', 'f') "
-    "AND a.attnum > 0 AND NOT a.attisdropped ORDER BY c.relname, a.attnum"
+KOLOMMEN_SQL = " ".join(
+    (
+        "SELECT c.relname, a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod),",
+        "t.typname IN ('geometry', 'geography'),",
+        "has_schema_privilege(n.oid, 'USAGE') AND has_table_privilege(c.oid, 'SELECT')",
+        "FROM pg_catalog.pg_attribute a",
+        "JOIN pg_catalog.pg_class c ON c.oid = a.attrelid",
+        "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace",
+        "JOIN pg_catalog.pg_type t ON t.oid = a.atttypid",
+        f"WHERE n.nspname = '{stijlen.SCHEMA}' AND c.relkind IN ('r', 'v', 'm', 'p', 'f')",
+        "AND a.attnum > 0 AND NOT a.attisdropped ORDER BY c.relname, a.attnum",
+    )
 )
 
 
@@ -103,11 +105,11 @@ def leesbaar(tabellen: Sequence[Brontabel], authcfg: str, service: str, login: D
     for bron in tabellen:
         tabel = bekend.get(bron.tabel)
         if tabel is None:
-            reden = REDEN_GEEN_TABEL
+            reden = REDEN_BESTAAT_NIET
         elif not tabel.leesbaar:
             reden = REDEN_GEEN_LEESRECHT
         elif bron.geometriekolom and not _heeft_geometrie(tabel, bron.geometriekolom):
-            reden = REDEN_GEEN_TABEL
+            reden = REDEN_BESTAAT_NIET
         else:
             continue
         redenen[(bron.tabel, bron.geometriekolom)] = reden
@@ -117,10 +119,10 @@ def leesbaar(tabellen: Sequence[Brontabel], authcfg: str, service: str, login: D
 class OfflineKopieTask(QgsTask):
     """Maakt `paden.map`, kopieert elke brontabel naar `paden.part` en hernoemt dat aan het eind naar `paden.gpkg`.
 
-    `bijgewerkt()` geeft per tabel het tijdstip waarop de bron is bijgewerkt en loopt in de werkthread, voor en na elke
-    tabel: het vroegste van de twee komt in `motomo_kopie`. `tabel_begonnen(nummer, totaal, tabel)` komt voor elke
-    tabel, met `nummer` vanaf 1. `klaar(fout, resultaat)` komt één keer, op de hoofdthread; een geannuleerde taak geeft
-    (None, None)."""
+    `bijgewerkt()` geeft per tabel het tijdstip waarop de bron is bijgewerkt en loopt in de werkthread, voor de eerste
+    en na elke tabel. Het antwoord na een tabel is ook dat van voor de volgende; per tabel komt het vroegste van de twee
+    in `motomo_kopie`. `tabel_begonnen(nummer, totaal, tabel)` komt voor elke tabel, met `nummer` vanaf 1.
+    `klaar(fout, resultaat)` komt één keer, op de hoofdthread; een geannuleerde taak geeft (None, None)."""
 
     tabel_begonnen = pyqtSignal(int, int, str)
 
@@ -201,25 +203,27 @@ class OfflineKopieTask(QgsTask):
         )
         bekend = _lees_tabellen(uri, login.username)
         gekopieerd, regels = [], []
+        self._stop_bij_annuleren()
+        voor = self._bijgewerkt()
         for index, tabel in enumerate(self._tabellen):
             self.tabel_begonnen.emit(index + 1, len(self._tabellen), tabel.tabel)
             self._stop_bij_annuleren()
-            voor = self._bijgewerkt().get(tabel.tabel)
             begin = datetime.now(timezone.utc)
             kolommen = [k for k in bekend[tabel.tabel].kolommen if not k.geometrie]
             rijen = self._kopieer_tabel(bron, tabel, [k.naam for k in kolommen], index)
             self._stop_bij_annuleren()
-            na = self._bijgewerkt().get(tabel.tabel)
+            na = self._bijgewerkt()
             kopie = Gekopieerd(
                 tabel.tabel,
                 tabel.geometriekolom,
                 tabel.gpkg_tabel,
                 rijen,
-                _vroegste(voor, na),
+                _vroegste(voor.get(tabel.tabel), na.get(tabel.tabel)),
                 tuple(k.naam for k in kolommen if wordt_tekst(k.soort)),
             )
             gekopieerd.append(kopie)
             regels.append((kopie, begin.strftime("%Y-%m-%dT%H:%M:%SZ")))
+            voor = na
         _schrijf_motomo_kopie(self._paden.part, regels)
         self._stop_bij_annuleren()
         os.rename(self._paden.part, self._paden.gpkg)
