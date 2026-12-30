@@ -491,6 +491,7 @@ class StijlenTab(QWidget):
         if stijl is None:
             self._melding(STIJL_NIET_LEESBAAR.format(laag=laag.titel))
             return
+        geometrietype = doel.wkbType()
         naam = self._gevraagde_naam(laag)
         if naam is None:
             return
@@ -500,7 +501,7 @@ class StijlenTab(QWidget):
 
         def bewaar() -> bool:
             return stijlopslag.bewaar(
-                verbinding, gebruiker, laag.tabel, laag.geometriekolom, naam, qml, sld, was_standaard
+                verbinding, gebruiker, laag.tabel, laag.geometriekolom, geometrietype, naam, qml, sld, was_standaard
             )
 
         def bewaarde(gelezen: stijlopslag.Gelezen) -> stijlen.Stijl | None:

@@ -7,6 +7,7 @@ omgeving overgeslagen."""
 
 import pytest
 from qgis.core import (
+    Qgis,
     QgsApplication,
     QgsDataSourceUri,
     QgsFillSymbol,
@@ -227,7 +228,9 @@ def test_stijl_van_is_niets_bij_een_fout_in_de_qml_of_een_leeg_document():
 @pytest.mark.parametrize(
     "actie",
     [
-        lambda: stijlopslag.bewaar("dbname='x'", "mila", "perceel", "geometry", "mijn", "<qgis/>", "<sld/>"),
+        lambda: stijlopslag.bewaar(
+            "dbname='x'", "mila", "perceel", "geometry", Qgis.WkbType.Polygon, "mijn", "<qgis/>", "<sld/>"
+        ),
         lambda: stijlopslag.maak_standaard("dbname='x'", "mila", 1),
         lambda: stijlopslag.geen_standaard("dbname='x'", "mila", 1),
         lambda: stijlopslag.verwijder("dbname='x'", "mila", 1),

@@ -445,11 +445,15 @@ De tests die dit vasthouden staan in `tests/qgis/test_stijlopslag.py`, in de CI-
 
 Gemeten in `qgis/qgis:3.44.16` en `qgis/qgis:4.4.0`, tegen dezelfde PostGIS als hierboven, met
 `md = QgsProviderRegistry.instance().providerMetadata("postgres")` en `bron` = de verbindingstekst met
-`setDataSource("motomo_data", tabel, geometriekolom)`, zonder sleutelkolom, srid of type; in beide versies hetzelfde:
+`setDataSource("motomo_data", tabel, geometriekolom)`, zonder sleutelkolom of srid; in beide versies hetzelfde:
 
 1. **Bewaren.** `md.saveStyle(bron, qml, sld, naam, "", "", useAsDefault, "")` werkt in een werkthread en geeft
-   True of False; het laatste argument is in Python verplicht. Een nieuwe naam geeft een rij met `owner` = de login en
-   `type` = het soort geometrie. Een lege SLD geeft False (de kolom is xml); `<sld/>` werkt.
+   True of False; het laatste argument is in Python verplicht. Een nieuwe naam geeft een rij met `owner` = de login. Een
+   lege SLD geeft False (de kolom is xml); `<sld/>` werkt. `type` komt uit de bron: zonder type wordt het
+   `Unknown geometry`, met `setWkbType(laag.wkbType())` het soort geometrie (`Polygon`), net als bij
+   `saveStyleToDatabase` van de laag zelf. QGIS zoekt een bestaande stijl op dat type of een lege `type`. Met
+   `Unknown geometry` vindt `md.loadStyle(laag.source(), "")` de stijl dus niet, en geeft overschrijven van een stijl
+   die QGIS zelf bewaarde een tweede rij met dezelfde naam. `bewaar` vraagt daarom het type van de laag.
 2. **Een naam die al bestaat.** Dan doet `saveStyle` op die laag een UPDATE, van wie de rij ook is. Is ze van een
    ander, dan raakt die UPDATE door de rijbeveiliging nul rijen en geeft `saveStyle` toch True: er is niets bewaard.
    Hetzelfde geldt voor `md.deleteStyleById(bron, id, "")`. De naam wordt daarom vooraf beoordeeld, en verwijderen
@@ -467,7 +471,8 @@ Gemeten in `qgis/qgis:3.44.16` en `qgis/qgis:4.4.0`, tegen dezelfde PostGIS als 
    `current_setting('motomo.stijl')::int`.
 
 De SLD komt uit `exportSldStyleV3` (vanaf 3.44): `exportSldStyle` is verouderd en geeft zijn foutmelding in Python niet
-terug. De tekst is dezelfde.
+terug. De tekst is dezelfde. `exportSldStyleV3` meldt een fout bij symbologie die SLD niet kent (een verloop, een
+warmtekaart), maar geeft dan toch een bruikbaar document.
 
 **Na een wissel van lid** (2026-12-30; eerst `schrijver`, daarna `vuller` in dezelfde auth-configuratie) gaf
 `select current_user` nog `schrijver`, maar `saveStyle` schreef meteen als `vuller`: het gebruikt niet de gedeelde

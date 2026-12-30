@@ -49,7 +49,7 @@ def lagen_zonder_database(request):
     bewaar, verwijder = stijlopslag.bewaar, stijlopslag.verwijder
     maak_standaard, geen_standaard = stijlopslag.maak_standaard, stijlopslag.geen_standaard
 
-    def bewaar_niet(verbinding, gebruiker, tabel, geometriekolom, naam, qml, sld, was_standaard=None):
+    def bewaar_niet(verbinding, gebruiker, tabel, geometriekolom, geometrietype, naam, qml, sld, was_standaard=None):
         raise AssertionError("schrijft naar de database")
 
     def wijzig_niet(verbinding, gebruiker, stijl_id):

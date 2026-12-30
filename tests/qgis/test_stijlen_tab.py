@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 from fakes import FakeTokens, json_response
-from qgis.core import QgsApplication, QgsProject
+from qgis.core import Qgis, QgsApplication, QgsProject
 from qgis.PyQt.QtCore import QCoreApplication, Qt
 from test_layers import (
     ANDER,
@@ -704,13 +704,14 @@ def bewaard(monkeypatch, gelukt=True, daarna=None):
     `daarna` geeft `stijlopslag.lees` na het bewaren die rijen."""
     aanroepen = []
 
-    def bewaar(verbinding, gebruiker, tabel, geometriekolom, naam, qml, sld, was_standaard=None):
+    def bewaar(verbinding, gebruiker, tabel, geometriekolom, geometrietype, naam, qml, sld, was_standaard=None):
         aanroepen.append(
             SimpleNamespace(
                 verbinding=verbinding,
                 gebruiker=gebruiker,
                 tabel=tabel,
                 geometriekolom=geometriekolom,
+                geometrietype=geometrietype,
                 naam=naam,
                 qml=qml,
                 sld=sld,
@@ -732,7 +733,7 @@ def trage_bewaar(monkeypatch):
     """Een `stijlopslag.bewaar` die wacht op `poort`; `begonnen` zegt dat de taak loopt."""
     stand = SimpleNamespace(begonnen=threading.Event(), poort=threading.Event(), qml=[])
 
-    def bewaar(verbinding, gebruiker, tabel, geometriekolom, naam, qml, sld, was_standaard=None):
+    def bewaar(verbinding, gebruiker, tabel, geometriekolom, geometrietype, naam, qml, sld, was_standaard=None):
         stand.qml.append(qml)
         stand.begonnen.set()
         stand.poort.wait(5)
@@ -758,6 +759,7 @@ def test_opslaan_bewaart_de_stijl_van_de_laag_onder_de_gegeven_naam(monkeypatch)
     klik(o, o.tab.opslaan)
     (a,) = aanroepen
     assert (a.tabel, a.geometriekolom, a.naam, a.was_standaard) == ("pand_actueel", "geometrie", "mijn", None)
+    assert a.geometrietype == laag(PAND).wkbType() == Qgis.WkbType.MultiPolygon
     assert (a.verbinding, a.gebruiker) == (o.tab._verbinding, LOGIN["username"])
     assert a.qml.startswith("<!DOCTYPE qgis") and a.sld and a.thread is not threading.main_thread()
     assert o.gevraagd == ["pand_actueel"] and o.bevestigingen == []
@@ -948,9 +950,12 @@ def test_bij_twee_lagen_van_dezelfde_tabel_gaat_de_stijl_van_de_geselecteerde_na
     met_lagen(ANDER)
     _eerste, tweede = stijlopslag.lagen_voor(QgsProject.instance(), "pand_actueel", "geometrie")
     assert stijlopslag.pas_toe(tweede, "rood", qml_met_kleur("#ff0000"))
+    # De lagen van de tabel hebben hier hetzelfde type; een ander type laat zien van welke laag het komt.
+    monkeypatch.setattr(tweede, "wkbType", lambda: Qgis.WkbType.CurvePolygon, raising=False)
     o.geselecteerd = [tweede]
     klik(o, o.tab.opslaan)
     assert aanroepen[0].qml == stijlopslag.stijl_van(tweede)[0] and o.succes
+    assert aanroepen[0].geometrietype == Qgis.WkbType.CurvePolygon
 
 
 def test_een_wijziging_van_de_laag_tijdens_opslaan_verandert_de_stijl_van_de_klik_niet(monkeypatch):

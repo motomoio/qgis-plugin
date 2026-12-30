@@ -13,6 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 
 from qgis.core import (
+    Qgis,
     QgsDataSourceUri,
     QgsMapLayer,
     QgsProject,
@@ -36,9 +37,21 @@ SCHRIJFRECHT_SQL = "select has_table_privilege(current_user, 'public.layer_style
 # de opdracht zelf is vaste tekst. `owner = current_user` staat er altijd in, naast de rijbeveiliging van de tabel.
 _ID_VOOR = "select set_config('motomo.stijl', '"
 _ID_NA = "', true); "
+# De gekozen rij gaat aan en krijgt de tijd van nu; de andere eigen standaarden van dezelfde laag gaan uit en houden hun
+# tijd. Is de gekozen rij geen eigen rij, dan is `gekozen` leeg en verandert er niets. Alleen de gekozen rij komt terug.
 MAAK_STANDAARD_SQL = (
-    "update public.layer_styles set useasdefault = true, update_time = now() "
-    "where id = current_setting('motomo.stijl')::int and owner = current_user returning id"
+    "with gekozen as ("
+    "select id, f_table_schema, f_table_name, f_geometry_column from public.layer_styles "
+    "where id = current_setting('motomo.stijl')::int and owner = current_user"
+    "), gewijzigd as ("
+    "update public.layer_styles s set useasdefault = (s.id = g.id), "
+    "update_time = case when s.id = g.id then now() else s.update_time end "
+    "from gekozen g where s.owner = current_user and (s.id = g.id or s.useasdefault) "
+    "and s.f_table_schema is not distinct from g.f_table_schema "
+    "and s.f_table_name is not distinct from g.f_table_name "
+    "and s.f_geometry_column is not distinct from g.f_geometry_column "
+    "returning s.id"
+    ") select id from gewijzigd where id = current_setting('motomo.stijl')::int"
 )
 GEEN_STANDAARD_SQL = (
     "update public.layer_styles set useasdefault = false "
@@ -136,7 +149,7 @@ def _eis_id(stijl_id: int) -> None:
 
 
 def _raakt(db, sql: str, stijl_id: int) -> bool:
-    """Voert een van de vaste opdrachten uit op één rij. False als er geen eigen rij met dit id is."""
+    """Voert een van de vaste opdrachten uit voor één rij. False als er geen eigen rij met dit id is."""
     try:
         return bool(db.executeSql(_ID_VOOR + str(stijl_id) + _ID_NA + sql))
     except QgsProviderConnectionException:
@@ -159,6 +172,7 @@ def bewaar(
     gebruiker: str,
     tabel: str,
     geometriekolom: str,
+    geometrietype: Qgis.WkbType,
     naam: str,
     qml: str,
     sld: str,
@@ -166,6 +180,8 @@ def bewaar(
 ) -> bool:
     """Buiten de hoofdthread: bewaart de stijl als eigen rij, niet als standaard. Een eigen stijl met deze naam wordt
     overschreven; had die de standaardvlag, geef dan zijn id als `was_standaard`, want QGIS haalt de vlag eraf.
+    `geometrietype` is het `wkbType()` van de laag: QGIS bewaart het bij de stijl en vindt hem alleen terug voor een
+    laag van dat type.
 
     - True: bewaard, en met `was_standaard` staat de vlag er weer op.
     - False: de naam is op deze laag van een ander of QGIS kon niet bewaren (er is dan niets geschreven), of de stijl
@@ -178,6 +194,7 @@ def bewaar(
     provider, db = _verbind_als(verbinding, gebruiker)
     uri = QgsDataSourceUri(verbinding)
     uri.setDataSource(stijlen.SCHEMA, tabel, geometriekolom)
+    uri.setWkbType(geometrietype)
     try:
         # De SQL van QGIS kijkt niet naar de eigenaar: een stijl van een ander met deze naam zou ze overschrijven.
         aanwezig = stijlen.uit_rijen(db.executeSql(stijlen.STIJLEN_SQL))
@@ -195,8 +212,9 @@ def bewaar(
 
 
 def maak_standaard(verbinding: str, gebruiker: str, stijl_id: int) -> bool:
-    """Buiten de hoofdthread: maakt de eigen stijl de standaard van zijn laag, als nieuwste keuze. False als er geen
-    eigen rij met dit id (meer) is. Fouten als bij `bewaar`; ook zonder schrijfrecht is het `Onbereikbaar`."""
+    """Buiten de hoofdthread: maakt de eigen stijl de standaard van zijn laag, als nieuwste keuze, en haalt de vlag
+    van de andere eigen stijlen van die laag. False als er geen eigen rij met dit id (meer) is; dan verandert er niets.
+    Fouten als bij `bewaar`; ook zonder schrijfrecht is het `Onbereikbaar`."""
     return _wijzig(verbinding, gebruiker, MAAK_STANDAARD_SQL, stijl_id)
 
 

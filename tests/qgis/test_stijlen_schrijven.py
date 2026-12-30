@@ -9,7 +9,7 @@ wat er echt in de tabel staat: QGIS meldt ook succes als de rijbeveiliging het s
 
 import pytest
 from fakes import json_response
-from qgis.core import QgsApplication
+from qgis.core import Qgis, QgsApplication, QgsProviderRegistry
 from test_eigen_stijl import (
     KOLOM,
     PID,
@@ -42,6 +42,7 @@ pytestmark = [
 
 WACHTWOORDEN = {"meting": WACHTWOORD, "vuller": BEHEER, "schrijver": SCHRIJVER, "postgres": BEHEER}
 SLD = "<sld/>"
+TYPE = Qgis.WkbType.Polygon  # het geometrietype van `perceel` in de testdatabase
 
 
 class GetalMetTekst(int):
@@ -83,7 +84,7 @@ def bron(pg_omgeving):  # noqa: F811
 
 
 def rijen():
-    """Wat er echt staat, op id: (id, naam, eigenaar, standaard, md5 van de QML, bijgewerkt)."""
+    """Wat er echt staat, op id: (id, naam, eigenaar, standaard, md5 van de QML, bijgewerkt, soort geometrie)."""
     import psycopg2
 
     # De beheerlogin van de test zelf; de plugin verbindt nooit zo.
@@ -91,7 +92,7 @@ def rijen():
     try:
         cursor = c.cursor()
         cursor.execute(
-            "SELECT id, stylename, owner, useasdefault, md5(styleqml::text), update_time "
+            "SELECT id, stylename, owner, useasdefault, md5(styleqml::text), update_time, type "
             "FROM motomo_stijlen.layer_styles ORDER BY id"
         )
         return cursor.fetchall()
@@ -108,6 +109,92 @@ def standaard(verbinding, gebruiker):
     return stijlen.standaard_per_laag(stijlopslag.lees(verbinding, gebruiker).stijlen)[(TABEL, KOLOM)].naam
 
 
+def perceel_van_schrijver(bron, project):  # noqa: F811
+    """De verbinding van `schrijver` en de echte laag `perceel` in het project, met diezelfde login."""
+    verbinding = bron("schrijver")
+    login = DbLogin("schrijver", SCHRIJVER, HOST, 5432, "klant", "verify-full")
+    authcfg = layers.ensure_db_authcfg(login, "db-schrijven-schrijver")
+    qgz = qgz_voor(HOST)
+    layers.import_layers(qgz, project, PID, "Proef", authcfg, database=layers.check_database(qgz, authcfg))
+    (perceel,) = stijlopslag.lagen_voor(project, TABEL, KOLOM)
+    assert perceel.isValid()
+    return verbinding, perceel
+
+
+def bewaar_van(verbinding, laag, naam, was_standaard=None):
+    qml, sld = stijlopslag.stijl_van(laag)
+    return stijlopslag.bewaar(
+        verbinding, "schrijver", TABEL, KOLOM, laag.wkbType(), naam, qml, sld, was_standaard=was_standaard
+    )
+
+
+# `saveStyleToDatabase` is verouderd; het is de aanroep uit docs/METING.md, "Stijlen schrijven".
+QGIS_BEWAART = pytest.mark.filterwarnings("ignore:.*saveStyleToDatabase:DeprecationWarning")
+
+
+@QGIS_BEWAART
+def test_een_bewaarde_rij_heeft_het_geometrietype_dat_qgis_zelf_opschrijft(bron, rij_van, project):  # noqa: F811
+    verbinding, perceel = perceel_van_schrijver(bron, project)
+    perceel.saveStyleToDatabase("van qgis", "", False, "")
+    assert bewaar_van(verbinding, perceel, "van de plugin") is True
+    assert [(r[1], r[6]) for r in rijen()] == [("van qgis", "Polygon"), ("van de plugin", "Polygon")]
+
+
+@QGIS_BEWAART
+def test_een_eigen_standaard_uit_qgis_overschrijven_laat_een_rij_over(bron, rij_van, project, rood):  # noqa: F811
+    """De eerste stijl komt uit QGIS zelf en niet uit `rij_van`: die laat `type` leeg, en een lege `type` past in QGIS
+    bij elk geometrietype. Daarmee valt een verkeerd type bij het overschrijven niet op."""
+    verbinding, perceel = perceel_van_schrijver(bron, project)
+    perceel.saveStyleToDatabase("mijn", "", True, "")
+    (voor,) = rijen()
+    assert voor[3] is True
+    assert stijlopslag.pas_toe(perceel, "rood", rood)
+    assert bewaar_van(verbinding, perceel, "mijn", was_standaard=voor[0]) is True
+    (na,) = rijen()
+    assert na[:4] == voor[:4] and na[4] != voor[4]
+    assert stijlopslag.lees_qml(verbinding, na[0]).strip() == stijlopslag.stijl_van(perceel)[0].strip()
+
+
+def test_qgis_vindt_de_bewaarde_standaard_voor_de_laag(bron, rij_van, project, rood):  # noqa: F811
+    verbinding, perceel = perceel_van_schrijver(bron, project)
+    assert stijlopslag.pas_toe(perceel, "rood", rood)
+    assert bewaar_van(verbinding, perceel, "mijn") is True
+    mijn = id_van("mijn")
+    assert stijlopslag.maak_standaard(verbinding, "schrijver", mijn) is True
+    gevonden = QgsProviderRegistry.instance().providerMetadata("postgres").loadStyle(perceel.source(), "")
+    assert gevonden and gevonden == stijlopslag.lees_qml(verbinding, mijn)
+
+
+def test_maak_standaard_zet_je_andere_standaarden_op_die_laag_uit(bron, rij_van, rood):  # noqa: F811
+    toen = "2026-12-01 10:00:00"
+    rij_van("schrijver", tabel=TABEL, naam="A", standaard=True, qml=rood, bijgewerkt=toen)
+    rij_van("schrijver", tabel=TABEL, naam="B", standaard=True, qml=rood, bijgewerkt=toen)
+    rij_van("schrijver", tabel="pand", naam="C", standaard=True, qml=rood, bijgewerkt=toen)
+    rij_van("schrijver", tabel=TABEL, naam="andere kolom", standaard=True, qml=rood, bijgewerkt=toen, kolom="punt")
+    rij_van("vuller", tabel=TABEL, naam="D", standaard=True, qml=rood, bijgewerkt=toen)
+    voor = {r[1]: r for r in rijen()}
+    assert stijlopslag.maak_standaard(bron("schrijver"), "schrijver", voor["A"][0]) is True
+    na = {r[1]: r for r in rijen()}
+    assert na["A"][3] is True and na["A"][5] > voor["A"][5]
+    assert na["B"][3] is False and na["B"][5] == voor["B"][5]
+    assert all(na[naam] == voor[naam] for naam in ("C", "andere kolom", "D"))
+
+
+def test_maak_standaard_werkt_ook_op_een_tabel_zonder_geometriekolom(bron, rij_van, rood):  # noqa: F811
+    for naam in ("A", "B"):
+        rij_van("schrijver", tabel="perceel__eigendom", naam=naam, standaard=True, qml=rood, kolom=None)
+    assert stijlopslag.maak_standaard(bron("schrijver"), "schrijver", id_van("A")) is True
+    assert {r[1]: r[3] for r in rijen()} == {"A": True, "B": False}
+
+
+def test_maak_standaard_op_de_rij_van_een_collega_laat_ook_je_eigen_rijen_staan(bron, rij_van, rood):  # noqa: F811
+    rij_van("schrijver", tabel=TABEL, naam="mijn", standaard=True, qml=rood)
+    rij_van("vuller", tabel=TABEL, naam="van collega", standaard=False, qml=rood)
+    voor = rijen()
+    assert stijlopslag.maak_standaard(bron("schrijver"), "schrijver", id_van("van collega")) is False
+    assert rijen() == voor
+
+
 def test_het_schrijfrecht_komt_uit_de_database(bron):
     assert stijlopslag.lees(bron("schrijver"), "schrijver").schrijven is True
     assert stijlopslag.lees(bron("meting"), "meting").schrijven is False
@@ -117,7 +204,7 @@ def test_bewaren_maakt_een_eigen_rij_die_geen_standaard_is(bron, rij_van, rood):
     rij_van("vuller", tabel=TABEL, naam="motomo: standaard", standaard=True, qml=rood)
     verbinding = bron("schrijver")
     gelukt, werkthread = in_werkthread(
-        lambda: stijlopslag.bewaar(verbinding, "schrijver", TABEL, KOLOM, "mijn", rood, SLD)
+        lambda: stijlopslag.bewaar(verbinding, "schrijver", TABEL, KOLOM, TYPE, "mijn", rood, SLD)
     )
     assert gelukt is True and werkthread
     (mijn,) = [r for r in rijen() if r[1] == "mijn"]
@@ -135,7 +222,7 @@ def test_bewaren_met_de_stijl_van_een_echte_laag(bron, rij_van, project, rood): 
     (perceel,) = stijlopslag.lagen_voor(project, TABEL, KOLOM)
     assert perceel.isValid() and stijlopslag.pas_toe(perceel, "rood", rood)
     qml, sld = stijlopslag.stijl_van(perceel)
-    assert stijlopslag.bewaar(verbinding, "schrijver", TABEL, KOLOM, "van de laag", qml, sld) is True
+    assert stijlopslag.bewaar(verbinding, "schrijver", TABEL, KOLOM, TYPE, "van de laag", qml, sld) is True
     (rij,) = stijlopslag.lees(verbinding, "schrijver").stijlen
     assert rij.van_mij
     perceel.styleManager().setCurrentStyle("standaard")
@@ -154,7 +241,7 @@ def test_overschrijven_van_een_eigen_standaard_houdt_de_standaard_en_de_andere_v
     rij_van("schrijver", tabel=TABEL, naam="ander", standaard=True, qml=rood)
     voor = {r[1]: r for r in rijen()}
     assert stijlopslag.bewaar(
-        bron("schrijver"), "schrijver", TABEL, KOLOM, "mijn", donkerrood, SLD, was_standaard=voor["mijn"][0]
+        bron("schrijver"), "schrijver", TABEL, KOLOM, TYPE, "mijn", donkerrood, SLD, was_standaard=voor["mijn"][0]
     )
     na = {r[1]: r for r in rijen()}
     assert len(rijen()) == 2 and na["ander"] == voor["ander"]
@@ -165,7 +252,7 @@ def test_overschrijven_van_een_eigen_standaard_houdt_de_standaard_en_de_andere_v
 @pytest.mark.parametrize("soort", BUITEN_SLD)
 def test_bewaren_van_een_stijl_die_sld_niet_kent(bron, rij_van, soort):  # noqa: F811
     qml, sld = stijlopslag.stijl_van(BUITEN_SLD[soort]())
-    assert stijlopslag.bewaar(bron("schrijver"), "schrijver", TABEL, KOLOM, soort, qml, sld) is True
+    assert stijlopslag.bewaar(bron("schrijver"), "schrijver", TABEL, KOLOM, TYPE, soort, qml, sld) is True
     assert [(r[1], r[2]) for r in rijen()] == [(soort, "schrijver")]
 
 
@@ -194,7 +281,7 @@ def test_bewaren_op_de_naam_van_een_collega_schrijft_niets(
 ):
     rij_van("vuller", tabel=TABEL, naam="van collega", standaard=False, qml=rood)
     voor = rijen()
-    assert stijlopslag.bewaar(bron(login), login, TABEL, KOLOM, "van collega", donkerrood, SLD) is False
+    assert stijlopslag.bewaar(bron(login), login, TABEL, KOLOM, TYPE, "van collega", donkerrood, SLD) is False
     assert rijen() == voor
     assert opgeslagen == []
 
@@ -202,7 +289,7 @@ def test_bewaren_op_de_naam_van_een_collega_schrijft_niets(
 def test_de_naam_van_een_collega_op_een_andere_laag_is_vrij(bron, rij_van, opgeslagen, rood):  # noqa: F811
     rij_van("vuller", tabel="pand", naam="zelfde", standaard=False, qml=rood)
     rij_van("vuller", tabel=TABEL, naam="zelfde", standaard=False, qml=rood, kolom="andere_kolom")
-    assert stijlopslag.bewaar(bron("schrijver"), "schrijver", TABEL, KOLOM, "zelfde", rood, SLD) is True
+    assert stijlopslag.bewaar(bron("schrijver"), "schrijver", TABEL, KOLOM, TYPE, "zelfde", rood, SLD) is True
     assert opgeslagen == ["zelfde"] and [r[2] for r in rijen()] == ["vuller", "vuller", "schrijver"]
 
 
@@ -213,7 +300,7 @@ def test_bewaren_is_niet_gelukt_als_de_standaard_niet_terugkomt(bron, rij_van, r
     van_een_ander = voor["van collega"][0]
     assert (
         stijlopslag.bewaar(
-            bron("schrijver"), "schrijver", TABEL, KOLOM, "mijn", donkerrood, SLD, was_standaard=van_een_ander
+            bron("schrijver"), "schrijver", TABEL, KOLOM, TYPE, "mijn", donkerrood, SLD, was_standaard=van_een_ander
         )
         is False
     )
@@ -223,7 +310,7 @@ def test_bewaren_is_niet_gelukt_als_de_standaard_niet_terugkomt(bron, rij_van, r
 
 
 def test_een_lezend_lid_bewaart_niets(bron, rij_van, rood):  # noqa: F811
-    assert stijlopslag.bewaar(bron("meting"), "meting", TABEL, KOLOM, "mijn", rood, SLD) is False
+    assert stijlopslag.bewaar(bron("meting"), "meting", TABEL, KOLOM, TYPE, "mijn", rood, SLD) is False
     assert rijen() == []
 
 
@@ -297,13 +384,15 @@ def test_een_id_dat_geen_geheel_getal_is_gaat_niet_naar_de_database(
 @pytest.mark.parametrize("was_standaard", GEEN_ID, ids=repr)
 def test_bewaren_met_een_id_dat_geen_geheel_getal_is_bewaart_niets(bron, rij_van, rood, was_standaard):  # noqa: F811
     with pytest.raises(TypeError):
-        stijlopslag.bewaar(bron("schrijver"), "schrijver", TABEL, KOLOM, "mijn", rood, SLD, was_standaard=was_standaard)
+        stijlopslag.bewaar(
+            bron("schrijver"), "schrijver", TABEL, KOLOM, TYPE, "mijn", rood, SLD, was_standaard=was_standaard
+        )
     assert rijen() == []
 
 
 def _bewaar_over_mijn(verbinding, gebruiker, stijl_id):
     return stijlopslag.bewaar(
-        verbinding, gebruiker, TABEL, KOLOM, "van vuller", qml_met_kleur("#aa0000"), SLD, was_standaard=stijl_id
+        verbinding, gebruiker, TABEL, KOLOM, TYPE, "van vuller", qml_met_kleur("#aa0000"), SLD, was_standaard=stijl_id
     )
 
 
