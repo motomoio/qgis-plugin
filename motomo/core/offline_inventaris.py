@@ -12,7 +12,7 @@ from qgis.core import QgsDataSourceUri, QgsMapLayer, QgsProject, QgsProviderRegi
 
 from ..api.catalog import Entity
 from . import layers, stijlen
-from .offline_kopie import gpkg_tabel
+from .offline_kopie import HOOFDGEOMETRIE, gpkg_tabel
 
 REDEN_ONGELDIG = "De laag is niet geladen."
 REDEN_GEEN_TABEL = "De laag komt niet rechtstreeks uit een tabel."
@@ -58,7 +58,8 @@ def inventaris(
 ) -> Inventaris:
     """Zonder `geldig` telt `layers.is_valid`, opgezocht bij de aanroep zodat de tests hem kunnen vervangen."""
     geldig = geldig or layers.is_valid
-    paren: dict[tuple[str, str], list[QgsMapLayer]] = {}
+    gevonden: list[tuple[QgsMapLayer, tuple[str, str]]] = []
+    bekend = set()  # ook de paren van lagen die niet mee kunnen
     niet_mee = []
     verbinding_nodig = []
     for laag in _lagen(project):
@@ -68,10 +69,19 @@ def inventaris(
                 verbinding_nodig.append(laag.name())
         elif uri.table().startswith("("):  # een subquery
             niet_mee.append(NietMee(laag.id(), laag.name(), REDEN_GEEN_TABEL))
-        elif not geldig(laag):
-            niet_mee.append(NietMee(laag.id(), laag.name(), REDEN_ONGELDIG))
         else:
-            paren.setdefault((uri.table(), uri.geometryColumn()), []).append(laag)
+            paar = (uri.table(), uri.geometryColumn())
+            bekend.add(paar)
+            if geldig(laag):
+                gevonden.append((laag, paar))
+            else:
+                niet_mee.append(NietMee(laag.id(), laag.name(), REDEN_ONGELDIG))
+    paren: dict[tuple[str, str], list[QgsMapLayer]] = {}
+    for laag, (tabel, kolom) in gevonden:
+        # Zonder geometrie en met de hoofdgeometrie heet de tabel in het GeoPackage hetzelfde: samen één paar.
+        if not kolom and (tabel, HOOFDGEOMETRIE) in bekend:
+            kolom = HOOFDGEOMETRIE
+        paren.setdefault((tabel, kolom), []).append(laag)
     rijen = _rijen_per_tabel(entiteiten)
     mee = tuple(
         Brontabel(
@@ -94,6 +104,8 @@ def zonder(inv: Inventaris, onleesbaar: Mapping[tuple[str, str], str]) -> Invent
     niet_mee = list(inv.niet_mee)
     for bron in inv.mee:
         reden = onleesbaar.get((bron.tabel, bron.geometriekolom))
+        if reden is None and bron.geometriekolom == HOOFDGEOMETRIE:
+            reden = onleesbaar.get((bron.tabel, ""))  # de lagen zonder geometrie zitten in dit paar
         if reden is None:
             mee.append(bron)
         else:

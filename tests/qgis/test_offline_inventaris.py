@@ -185,3 +185,30 @@ def test_zonder_noemt_een_project_zonder_overgebleven_lagen_niet_meer(project):
     postgis(project, "Eigendom", "perceel__eigendom", "", motomo=PID2)
     inv = zonder(inventaris(project, ENTITEITEN, NAMEN, alles_geldig), {EIGENDOM: REDEN_GEEN_LEESRECHT})
     assert inv.projecten == ((PID, "Centrum"),)
+
+
+def test_een_tabel_met_en_zonder_geometrie_is_een_paar(project):
+    postgis(project, "Gegevens", "bgt_wegdeel", "", motomo=PID2)
+    postgis(project, "Wegen", "bgt_wegdeel")
+    postgis(project, "Kruinlijnen", "bgt_wegdeel", "kruinlijn")
+    inv = inventaris(project, ENTITEITEN, NAMEN, alles_geldig)
+    assert list(per_paar(inv)) == [WEGDEEL, KRUINLIJN]
+    assert len({b.gpkg_tabel for b in inv.mee}) == len(inv.mee)
+    paar = per_paar(inv)[WEGDEEL]
+    assert paar.laag_ids == (id_van(project, "Gegevens"), id_van(project, "Wegen"))
+    assert paar.laag_namen == ("Gegevens", "Wegen")
+    assert paar.laag_projecten == (PID2, PID)
+    for sleutel in (WEGDEEL, ("bgt_wegdeel", "")):
+        over = zonder(inv, {sleutel: REDEN_GEEN_LEESRECHT})
+        assert list(per_paar(over)) == [KRUINLIJN]
+        assert [n.naam for n in over.niet_mee] == ["Gegevens", "Wegen"]
+
+
+@pytest.mark.parametrize("geldige", ["Gegevens", "Wegen"])
+def test_het_samengevoegde_paar_gaat_mee_met_een_geldige_laag(project, geldige):
+    postgis(project, "Gegevens", "bgt_wegdeel", "")
+    postgis(project, "Wegen", "bgt_wegdeel")
+    inv = inventaris(project, ENTITEITEN, NAMEN, lambda laag: laag.name() == geldige)
+    assert list(per_paar(inv)) == [WEGDEEL]
+    assert per_paar(inv)[WEGDEEL].laag_ids == (id_van(project, geldige),)
+    assert [n.reden for n in inv.niet_mee] == [REDEN_ONGELDIG]
