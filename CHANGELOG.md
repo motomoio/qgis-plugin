@@ -2,7 +2,7 @@
 
 Het formaat volgt [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/); versies volgen [SemVer](https://semver.org/lang/nl/).
 
-## 0.2.0 (nog niet uitgebracht)
+## 0.2.0
 
 - Zet op geeft een laag de eigen standaardstijl uit de database als die er is; de stijl van motomo blijft als tweede
   stijl op de laag staan.
