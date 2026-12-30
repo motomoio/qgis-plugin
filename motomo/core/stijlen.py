@@ -22,6 +22,7 @@ _MOTOMO_VOORVOEGSEL = "motomo: "
 
 Herkomst = Literal["motomo", "eigen", "collega"]
 _VOLGORDE: dict[Herkomst, int] = {"motomo": 0, "eigen": 1, "collega": 2}
+Naamoordeel = Literal["leeg", "motomo", "collega", "overschrijven", "nieuw"]
 T = TypeVar("T")
 
 
@@ -109,15 +110,18 @@ class Laag:
     standaard: Stijl | None
 
 
-def per_laag(stijlen: Iterable[Stijl]) -> tuple[Laag, ...]:
+def per_laag(stijlen: Iterable[Stijl], ook: Iterable[tuple[str, str]] = ()) -> tuple[Laag, ...]:
     """De stijlen per laag (tabel, geometriekolom), op die sleutel gesorteerd. Binnen een laag:
     eerst motomo, dan eigen, dan collega, en daarbinnen op naam en id. De titel noemt de
-    geometriekolom alleen als de tabel er met meer dan één in staat."""
+    geometriekolom alleen als de tabel er met meer dan één in staat. De lagen in `ook` (tabel,
+    geometriekolom) staan er ook in als ze geen stijl hebben."""
     alle = tuple(stijlen)
     standaarden = standaard_per_laag(alle)
     groepen: dict[tuple[str, str], list[Stijl]] = {}
     for stijl in alle:
         groepen.setdefault((stijl.tabel, stijl.geometriekolom), []).append(stijl)
+    for sleutel in ook:
+        groepen.setdefault(sleutel, [])
     tabellen = [tabel for tabel, _ in groepen]
     return tuple(
         Laag(
@@ -129,6 +133,27 @@ def per_laag(stijlen: Iterable[Stijl]) -> tuple[Laag, ...]:
         )
         for (tabel, kolom), groep in sorted(groepen.items())
     )
+
+
+def naam_oordeel(naam: str, laag: Laag) -> Naamoordeel:
+    """Wat opslaan onder deze naam (zonder witruimte aan de randen) op de laag zou betekenen. Het
+    voorvoegsel van motomo telt ook met andere hoofdletters of spaties; verder vergelijkt dit
+    namen exact, net als de database."""
+    if not naam:
+        return "leeg"
+    if naam.replace(" ", "").lower().startswith(_MOTOMO_VOORVOEGSEL.strip()):
+        return "motomo"
+    if any(s.naam == naam and herkomst(s) != "eigen" for s in laag.stijlen):
+        return "collega"
+    if eigen_met_naam(laag, naam) is not None:
+        return "overschrijven"
+    return "nieuw"
+
+
+def eigen_met_naam(laag: Laag, naam: str) -> Stijl | None:
+    """De eigen stijl van de laag met deze naam; bij meer dan één die met het grootste id."""
+    eigen = (s for s in laag.stijlen if s.naam == naam and herkomst(s) == "eigen")
+    return max(eigen, key=lambda s: s.id, default=None)
 
 
 def kies_laag(kandidaten: Sequence[T], geselecteerd: Collection[T]) -> T | None:

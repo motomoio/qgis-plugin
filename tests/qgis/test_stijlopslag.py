@@ -6,7 +6,19 @@ met `met_database` draaien tegen de PostGIS van test_eigen_stijl.py (CI-job `her
 omgeving overgeslagen."""
 
 import pytest
-from qgis.core import QgsApplication, QgsDataSourceUri
+from qgis.core import (
+    Qgis,
+    QgsApplication,
+    QgsDataSourceUri,
+    QgsFillSymbol,
+    QgsGradientFillSymbolLayer,
+    QgsHeatmapRenderer,
+    QgsNullSymbolRenderer,
+    QgsSingleSymbolRenderer,
+    QgsSldExportContext,
+    QgsVectorLayer,
+)
+from qgis.PyQt.QtXml import QDomDocument
 from test_eigen_stijl import (
     KOLOM,
     SCHRIJVER,
@@ -139,6 +151,97 @@ def test_een_qml_die_niet_past_laat_een_eerdere_stijl_met_die_naam_staan(project
     assert pand.styleManager().currentStyle() == "rood" and vulkleur(pand) == "#ff0000"
 
 
+def test_lagen_in_geeft_de_tabel_en_geometriekolom_van_elke_laag_van_motomo(project):  # noqa: F811
+    zet_op(project)
+    lagen = stijlopslag.lagen_in(project)
+    assert ("perceel", "begrenzing") in lagen and ("pand_actueel", "geometrie") in lagen
+    assert all(stijlopslag.lagen_voor(project, *laag) for laag in lagen)
+    per_sleutel(project)[PAND].removeCustomProperty(layers.PROJECT_PROPERTY)
+    assert stijlopslag.lagen_in(project) == lagen - {("pand_actueel", "geometrie")}
+
+
+def test_lagen_in_let_op_het_schema(project):  # noqa: F811
+    zet_op(project, qgz_van(qgs_van(ZONDER_WHEN).replace('"motomo_data"."pand_actueel" (', '"werk"."pand_actueel" (')))
+    assert ("pand_actueel", "geometrie") not in stijlopslag.lagen_in(project)
+
+
+def test_stijl_van_geeft_de_stijl_die_nu_op_de_laag_staat(project):  # noqa: F811
+    zet_op(project)
+    pand = per_sleutel(project)[PAND]
+    stijlopslag.pas_toe(pand, "rood", qml_met_kleur("#ff0000"))
+    qml, sld = stijlopslag.stijl_van(pand)
+    assert "StyledLayerDescriptor" in sld and "#ff0000" in sld
+    pand.styleManager().setCurrentStyle("Pand standaard")
+    assert stijlopslag.pas_toe(pand, "terug", qml) and vulkleur(pand) == "#ff0000"
+
+
+def _laag_met(vorm, renderer):
+    laag = QgsVectorLayer(f"{vorm}?crs=EPSG:4326", "voorbeeld", "memory")
+    laag.setRenderer(renderer)
+    return laag
+
+
+# Stijlen die SLD niet kent: QGIS meldt een fout, maar geeft wel een document en bewaart ze zelf ook.
+BUITEN_SLD = {
+    "verloop": lambda: _laag_met("Polygon", QgsSingleSymbolRenderer(QgsFillSymbol([QgsGradientFillSymbolLayer()]))),
+    "warmtekaart": lambda: _laag_met("Point", QgsHeatmapRenderer()),
+    "geen symbolen": lambda: _laag_met("Polygon", QgsNullSymbolRenderer()),
+}
+
+
+@pytest.mark.parametrize("soort", BUITEN_SLD)
+def test_stijl_van_geeft_ook_een_stijl_die_sld_niet_kent(soort):
+    laag = BUITEN_SLD[soort]()
+    context = QgsSldExportContext()
+    laag.exportSldStyleV3(context)
+    assert context.errors()  # anders bewijst deze test niets
+    qml, sld = stijlopslag.stijl_van(laag)
+    assert laag.renderer().type() in qml and "StyledLayerDescriptor" in sld
+
+
+class _LaagZonderExport:
+    """Een laag waarvan de QML een fout geeft of een van de twee documenten leeg is; met een echte laag is dat niet
+    gezien."""
+
+    def __init__(self, fout="", qml="<qgis/>", sld="<sld/>"):
+        self.fout, self.qml, self.sld = fout, qml, sld
+
+    def exportNamedStyle(self, doc):
+        if self.qml:
+            doc.setContent(self.qml)
+        return self.fout
+
+    def exportSldStyleV3(self, context):
+        doc = QDomDocument()
+        if self.sld:
+            doc.setContent(self.sld)
+        return doc
+
+
+def test_stijl_van_is_niets_bij_een_fout_in_de_qml_of_een_leeg_document():
+    assert stijlopslag.stijl_van(_LaagZonderExport()) is not None
+    assert stijlopslag.stijl_van(_LaagZonderExport(fout="fout")) is None
+    assert stijlopslag.stijl_van(_LaagZonderExport(qml="")) is None
+    assert stijlopslag.stijl_van(_LaagZonderExport(sld="")) is None
+
+
+@pytest.mark.parametrize(
+    "actie",
+    [
+        lambda: stijlopslag.bewaar(
+            "dbname='x'", "mila", "perceel", "geometry", Qgis.WkbType.Polygon, "mijn", "<qgis/>", "<sld/>"
+        ),
+        lambda: stijlopslag.maak_standaard("dbname='x'", "mila", 1),
+        lambda: stijlopslag.geen_standaard("dbname='x'", "mila", 1),
+        lambda: stijlopslag.verwijder("dbname='x'", "mila", 1),
+    ],
+    ids=["bewaar", "maak_standaard", "geen_standaard", "verwijder"],
+)
+def test_zonder_database_schrijft_een_test_niets(actie):
+    with pytest.raises(AssertionError, match="schrijft naar de database"):
+        actie()
+
+
 def test_zonder_database_leest_een_test_niets():
     assert stijlopslag.lees("dbname='x' host=db.invalid", "mila") == stijlopslag.Gelezen((), False)
     assert stijlopslag.lees_qml("dbname='x' host=db.invalid", 1) == ""
@@ -154,13 +257,18 @@ def met_database(test):
 
 
 @pytest.fixture
-def login_meting(tmp_path, monkeypatch, spion):
-    """De login die alleen leest, met de wortels, de service en de auth-configuratie van de plugin."""
+def pg_omgeving(tmp_path, monkeypatch, spion):
+    """De wortels, de servicemap en de auth-opslag van de plugin, voor een login met `ensure_db_authcfg`."""
     monkeypatch.setattr(tls, "pg_map", lambda: str(tmp_path / "motomo" / "pg"))
     monkeypatch.setenv("PGSYSCONFDIR", "")  # zo zet monkeypatch hem na de test terug zoals hij was
     monkeypatch.delenv("PGSYSCONFDIR")
     tls.ensure_tls_roots()
     QgsApplication.authManager().setMasterPassword("testwachtwoord", True)
+
+
+@pytest.fixture
+def login_meting(pg_omgeving):
+    """De login die alleen leest, met de auth-configuratie van de plugin."""
     login = DbLogin("meting", WACHTWOORD, HOST, 5432, "klant", "verify-full")
     authcfg = layers.ensure_db_authcfg(login, "db-stijlopslag")
     yield login, authcfg

@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 from fakes import FakeTokens, json_response
-from qgis.core import QgsApplication, QgsProject
+from qgis.core import Qgis, QgsApplication, QgsProject
 from qgis.PyQt.QtCore import QCoreApplication, Qt
 from test_layers import (
     ANDER,
@@ -49,26 +49,30 @@ RIJEN = [
 ]
 
 
-def gelezen(monkeypatch, *rijen, beschikbaar=True):
+def gelezen(monkeypatch, *rijen, beschikbaar=True, schrijven=True):
     """Laat `stijlopslag.lees` deze rijen geven; de lijst die terugkomt onthoudt op welke threads dat gebeurde."""
     threads = []
 
     def lees(verbinding, gebruiker):
         threads.append(threading.current_thread())
-        return stijlopslag.Gelezen(stijlen.uit_rijen(rijen), beschikbaar)
+        return stijlopslag.Gelezen(stijlen.uit_rijen(rijen), beschikbaar, schrijven)
 
     monkeypatch.setattr(stijlopslag, "lees", lees)
     return threads
 
 
 class StijlOpzet:
-    def __init__(self, routes=None, ingelogd=True):
+    def __init__(self, routes=None, ingelogd=True, namen=()):
         self.routes = routes or ZetOpRoutes()
         self.ingelogd = ingelogd
         self.meldingen = []
         self.succes = []
         self.geselecteerd = []
         self.inlogklikken = 0
+        self.namen = list(namen)  # wat het naamvenster achtereenvolgens geeft; None is annuleren
+        self.gevraagd = []
+        self.bevestigingen = []
+        self.ja = True
         self.tab = StijlenTab(
             ApiClient(self.routes, FakeTokens("t")),
             melding=self.meldingen.append,
@@ -76,11 +80,21 @@ class StijlOpzet:
             inloggen=self._inloggen,
             succes=self.succes.append,
             geselecteerde_lagen=lambda: self.geselecteerd,
+            vraag_naam=self._vraag_naam,
+            bevestig=self._bevestig,
         )
         OPEN_TABS.append(self.tab)
 
     def _inloggen(self):
         self.inlogklikken += 1
+
+    def _vraag_naam(self, titel):
+        self.gevraagd.append(titel)
+        return self.namen.pop(0)
+
+    def _bevestig(self, vraag, knop):
+        self.bevestigingen.append((vraag, knop))
+        return self.ja
 
     def laad(self):
         self.tab.sessie_bijgewerkt()
@@ -126,12 +140,12 @@ def test_de_lijst_toont_per_laag_de_stijlen_met_herkomst_en_standaard(monkeypatc
     assert o.tab.vernieuw.isEnabled() and not o.tab.toepassen.isEnabled()
 
 
-def test_een_laag_staat_uitgeklapt_en_is_niet_te_kiezen_en_het_teken_heeft_uitleg(monkeypatch):
+def test_een_laag_staat_uitgeklapt_en_is_te_kiezen_en_het_teken_heeft_uitleg(monkeypatch):
     gelezen(monkeypatch, *RIJEN)
     o = StijlOpzet()
     o.laad()
     laag = o.tab.boom.topLevelItem(0)
-    assert laag.isExpanded() and not laag.flags() & Qt.ItemFlag.ItemIsSelectable
+    assert laag.isExpanded() and laag.flags() & Qt.ItemFlag.ItemIsSelectable
     assert laag.data(0, stijlen_tab.STIJL_ID) is None
     assert [r.data(0, stijlen_tab.STIJL_ID) for r in o.stijlregels()] == [1, 2, 3]
     assert [r.toolTip(2) for r in o.stijlregels()] == ["", stijlen_tab.STANDAARD_TIP, ""]
@@ -310,7 +324,7 @@ def test_uitloggen_of_sluiten_tijdens_het_bewaren_van_de_login_geeft_niets_meer(
 def test_een_fout_bij_het_vullen_van_de_lijst_laat_het_tabblad_niet_bezig(monkeypatch):
     gelezen(monkeypatch, *RIJEN)
 
-    def kapot(rijen):
+    def kapot(rijen, ook=()):
         raise RuntimeError("geheim")
 
     monkeypatch.setattr(stijlen, "per_laag", kapot)
@@ -470,9 +484,10 @@ def trage_qml(monkeypatch, tekst):
     return stand
 
 
-def klik(o):
-    assert o.tab.toepassen.isEnabled()
-    o.tab.toepassen.click()
+def klik(o, knop=None):
+    knop = knop or o.tab.toepassen
+    assert knop.isEnabled()
+    knop.click()
     pomp(lambda: not o.tab.bezig)
 
 
@@ -631,9 +646,10 @@ def test_een_onbereikbare_database_bij_toepassen_is_een_melding(monkeypatch):
 
     monkeypatch.setattr(stijlopslag, "lees_qml", kapot)
     o = met_gekozen_stijl(monkeypatch)
+    voor = regels(o)
     klik(o)
     assert o.meldingen == [stijlen_tab.ONBEREIKBAAR] and o.succes == []
-    assert len(regels(o)) == 2 and o.tab.toepassen.isEnabled()
+    assert regels(o) == voor and len(o.stijlregels()) == 3 and o.tab.toepassen.isEnabled()
     assert laag(PAND).styleManager().currentStyle() == "Pand standaard"
 
 
@@ -675,3 +691,651 @@ def test_na_sluiten_volgt_het_tabblad_het_project_niet_meer(monkeypatch):
     for _ in range(50):
         QCoreApplication.processEvents()
     assert not o.tab._lagen_timer.isActive() and not o.tab.toepassen.isEnabled()
+
+
+# -- opslaan als eigen stijl -----------------------------------------------------------------------------
+
+
+MIJN = rij(7, "pand_actueel", "geometrie", "mijn", False, "ik", "2026-12-09 10:00:00", True)
+
+
+def bewaard(monkeypatch, gelukt=True, daarna=None):
+    """Laat `stijlopslag.bewaar` `gelukt` geven (of die fout gooien) en onthoudt elke aanroep met zijn thread. Met
+    `daarna` geeft `stijlopslag.lees` na het bewaren die rijen."""
+    aanroepen = []
+
+    def bewaar(verbinding, gebruiker, tabel, geometriekolom, geometrietype, naam, qml, sld, was_standaard=None):
+        aanroepen.append(
+            SimpleNamespace(
+                verbinding=verbinding,
+                gebruiker=gebruiker,
+                tabel=tabel,
+                geometriekolom=geometriekolom,
+                geometrietype=geometrietype,
+                naam=naam,
+                qml=qml,
+                sld=sld,
+                was_standaard=was_standaard,
+                thread=threading.current_thread(),
+            )
+        )
+        if isinstance(gelukt, Exception):
+            raise gelukt
+        if daarna is not None:
+            gelezen(monkeypatch, *daarna)
+        return gelukt
+
+    monkeypatch.setattr(stijlopslag, "bewaar", bewaar)
+    return aanroepen
+
+
+def trage_bewaar(monkeypatch):
+    """Een `stijlopslag.bewaar` die wacht op `poort`; `begonnen` zegt dat de taak loopt."""
+    stand = SimpleNamespace(begonnen=threading.Event(), poort=threading.Event(), qml=[])
+
+    def bewaar(verbinding, gebruiker, tabel, geometriekolom, geometrietype, naam, qml, sld, was_standaard=None):
+        stand.qml.append(qml)
+        stand.begonnen.set()
+        stand.poort.wait(5)
+        gelezen(monkeypatch, *RIJEN, MIJN)
+        return True
+
+    monkeypatch.setattr(stijlopslag, "bewaar", bewaar)
+    return stand
+
+
+def klaar_om_op_te_slaan(monkeypatch, *namen, stijl_id=1):
+    gelezen(monkeypatch, *RIJEN)
+    met_lagen()
+    o = StijlOpzet(namen=namen)
+    o.laad()
+    o.kies(stijl_id)
+    return o
+
+
+def test_opslaan_bewaart_de_stijl_van_de_laag_onder_de_gegeven_naam(monkeypatch):
+    aanroepen = bewaard(monkeypatch, daarna=[*RIJEN, MIJN])
+    o = klaar_om_op_te_slaan(monkeypatch, "  mijn ")
+    klik(o, o.tab.opslaan)
+    (a,) = aanroepen
+    assert (a.tabel, a.geometriekolom, a.naam, a.was_standaard) == ("pand_actueel", "geometrie", "mijn", None)
+    assert a.geometrietype == laag(PAND).wkbType() == Qgis.WkbType.MultiPolygon
+    assert (a.verbinding, a.gebruiker) == (o.tab._verbinding, LOGIN["username"])
+    assert a.qml.startswith("<!DOCTYPE qgis") and a.sld and a.thread is not threading.main_thread()
+    assert o.gevraagd == ["pand_actueel"] and o.bevestigingen == []
+    assert o.succes == ["mijn is opgeslagen als eigen stijl van pand_actueel."] and o.meldingen == []
+    assert o.tab.boom.currentItem().data(0, stijlen_tab.STIJL_ID) == 7
+    assert o.tab.opslaan.isEnabled() and o.tab.vernieuw.isEnabled()
+
+
+@pytest.mark.parametrize(
+    "naam, melding",
+    [
+        ("motomo: mooi", stijlen_tab.NAAM_VAN_MOTOMO),
+        ("Motomo :x", stijlen_tab.NAAM_VAN_MOTOMO),
+        ("   ", stijlen_tab.NAAM_LEEG),
+        ("motomo: standaard", stijlen_tab.NAAM_VAN_MOTOMO),
+    ],
+)
+def test_een_naam_die_niet_mag_wordt_geweigerd_voor_het_schrijven(monkeypatch, naam, melding):
+    aanroepen = bewaard(monkeypatch)
+    o = klaar_om_op_te_slaan(monkeypatch, naam)
+    o.tab.opslaan.click()
+    assert o.meldingen == [melding] and aanroepen == [] and not o.tab.bezig
+
+
+def test_de_naam_van_een_collega_op_dezelfde_laag_wordt_geweigerd(monkeypatch):
+    aanroepen = bewaard(monkeypatch)
+    gelezen(monkeypatch, *RIJEN, rij(8, "pand_actueel", "geometrie", "van collega", False, "zij", "t", False))
+    met_lagen()
+    o = StijlOpzet(namen=["van collega"])
+    o.laad()
+    o.kies(1)
+    o.tab.opslaan.click()
+    assert o.meldingen == [stijlen_tab.NAAM_VAN_COLLEGA] and aanroepen == [] and not o.tab.bezig
+
+
+def test_een_eigen_naam_overschrijven_vraagt_eerst_en_houdt_de_standaard(monkeypatch):
+    aanroepen = bewaard(monkeypatch, daarna=RIJEN)  # "bouwjaar" (id 2) is eigen en standaard
+    o = klaar_om_op_te_slaan(monkeypatch, "bouwjaar", "bouwjaar", stijl_id=2)
+    o.ja = False
+    o.tab.opslaan.click()
+    assert aanroepen == [] and o.meldingen == [] and not o.tab.bezig
+    assert o.bevestigingen == [
+        ("Je hebt al een stijl bouwjaar op de laag pand_actueel. Overschrijven?", "Overschrijven")
+    ]
+    o.ja = True
+    klik(o, o.tab.opslaan)
+    assert aanroepen[0].was_standaard == 2
+    assert o.succes == ["bouwjaar is opgeslagen als eigen stijl van pand_actueel."]
+
+
+def test_een_eigen_stijl_die_geen_standaard_is_wordt_dat_niet_door_overschrijven(monkeypatch):
+    aanroepen = bewaard(monkeypatch, daarna=[*RIJEN, MIJN])
+    gelezen(monkeypatch, *RIJEN, MIJN)
+    met_lagen()
+    o = StijlOpzet(namen=["mijn"])
+    o.laad()
+    o.kies(1)
+    klik(o, o.tab.opslaan)
+    assert len(o.bevestigingen) == 1 and aanroepen[0].was_standaard is None
+    assert o.succes == ["mijn is opgeslagen als eigen stijl van pand_actueel."]
+
+
+def test_annuleren_van_de_naam_doet_niets(monkeypatch):
+    aanroepen = bewaard(monkeypatch)
+    o = klaar_om_op_te_slaan(monkeypatch, None)
+    o.tab.opslaan.click()
+    assert o.gevraagd == ["pand_actueel"] and not o.tab.bezig
+    assert aanroepen == [] and o.meldingen == [] and o.succes == []
+
+
+ZONDER_VLAG = [RIJEN[0], rij(2, "pand_actueel", "geometrie", "bouwjaar", False, "ik", "t", True), RIJEN[2]]
+
+
+@pytest.mark.parametrize(
+    "naam, gelukt, daarna",
+    [
+        ("mijn", True, RIJEN),
+        ("mijn", False, RIJEN),
+        ("mijn", False, [*RIJEN, MIJN]),
+        ("bouwjaar", True, ZONDER_VLAG),
+        ("bouwjaar", False, ZONDER_VLAG),
+        ("mijn", True, [*RIJEN, rij(8, "pand_actueel", "geometrie", "mijn", False, "zij", "t", False)]),
+        ("mijn", False, [*RIJEN, rij(8, "pand_actueel", "geometrie", "mijn", False, "zij", "t", False)]),
+    ],
+    ids=[
+        "QGIS zegt gelukt maar de rij is er niet",
+        "QGIS zegt mislukt",
+        "mislukt maar de naam bestond al",
+        "overschreven maar de standaardvlag is weg",
+        "overschreven en bewaar meldt dat de standaardvlag weg is",
+        "QGIS zegt gelukt maar de naam is van een collega",
+        "mislukt en de naam is van een collega",
+    ],
+)
+def test_staat_het_resultaat_er_niet_dan_is_het_niet_opgeslagen(monkeypatch, naam, gelukt, daarna):
+    aanroepen = bewaard(monkeypatch, gelukt=gelukt, daarna=daarna)
+    o = klaar_om_op_te_slaan(monkeypatch, naam)
+    klik(o, o.tab.opslaan)
+    assert len(aanroepen) == 1 and o.meldingen == [stijlen_tab.NIET_OPGESLAGEN] and o.succes == []
+    [pand] = [la for la in o.tab._lagen if la.tabel == "pand_actueel"]
+    assert len(o.stijlregels()) == len(daarna)  # de lijst is wel bijgewerkt
+    assert pand.standaard.id == (1 if daarna is ZONDER_VLAG else 2)
+    assert o.tab.boom.currentItem().data(0, stijlen_tab.STIJL_ID) == 1  # de keuze van voor de klik
+
+
+def test_zonder_schrijfrecht_staat_opslaan_uit_met_de_reden(monkeypatch):
+    gelezen(monkeypatch, *RIJEN, schrijven=False)
+    met_lagen()
+    o = StijlOpzet()
+    o.laad()
+    o.kies(1)
+    assert not o.tab.opslaan.isEnabled() and o.tab.opslaan.toolTip() == stijlen_tab.GEEN_SCHRIJFRECHT_TIP
+    assert o.tab.toepassen.isEnabled()  # lezen en toepassen blijven werken
+
+
+def test_een_laag_zonder_stijl_in_de_database_staat_in_de_lijst_en_is_op_te_slaan(monkeypatch):
+    alleen_perceel = [RIJEN[2]]
+    aanroepen = bewaard(monkeypatch, daarna=[*alleen_perceel, MIJN])
+    gelezen(monkeypatch, *alleen_perceel)
+    met_lagen()
+    o = StijlOpzet(namen=["mijn"])
+    o.laad()
+    assert ("pand_actueel", []) in regels(o)
+    o.kies_laag("pand_actueel")
+    assert not o.tab.toepassen.isEnabled() and o.tab.toepassen.toolTip() == stijlen_tab.KIES_STIJL_TIP
+    klik(o, o.tab.opslaan)
+    assert aanroepen[0].tabel == "pand_actueel" and o.succes
+
+
+def test_de_lijst_volgt_de_lagen_in_het_project_en_houdt_de_gekozen_laag(monkeypatch):
+    gelezen(monkeypatch)
+    o = StijlOpzet()
+    o.laad()
+    assert regels(o) == [] and o.tab.status.text() == stijlen_tab.GEEN_STIJLEN
+    met_lagen()
+    pomp(lambda: ("pand_actueel", []) in regels(o))
+    assert o.tab.status.text() == ""
+    o.kies_laag("pand_actueel")
+    andere = next(la for sleutel, la in per_sleutel(QgsProject.instance()).items() if sleutel != PAND)
+    aantal = len(regels(o))
+    QgsProject.instance().removeMapLayer(andere.id())
+    pomp(lambda: len(regels(o)) == aantal - 1)
+    assert [r.text(0) for r in o.tab.boom.selectedItems()] == ["pand_actueel"] and o.tab.opslaan.isEnabled()
+    QgsProject.instance().clear()
+    pomp(lambda: regels(o) == [])
+    assert o.tab.status.text() == stijlen_tab.GEEN_STIJLEN
+
+
+def test_na_uitloggen_vult_het_project_de_lijst_niet(monkeypatch):
+    gelezen(monkeypatch, *RIJEN)
+    o = StijlOpzet()
+    o.laad()
+    met_lagen()  # de lijst staat klaar om bijgewerkt te worden
+    o.ingelogd = False
+    o.tab.sessie_bijgewerkt()
+    for _ in range(50):
+        QCoreApplication.processEvents()
+    assert regels(o) == [] and o.tab._lagen == () and not o.tab.opslaan.isEnabled()
+
+
+def test_zonder_gekozen_regel_staat_opslaan_uit(monkeypatch):
+    gelezen(monkeypatch, *RIJEN, schrijven=False)
+    o = StijlOpzet()
+    o.laad()
+    assert not o.tab.opslaan.isEnabled() and o.tab.opslaan.toolTip() == stijlen_tab.KIES_LAAG_TIP
+
+
+def test_zonder_laag_in_het_project_staat_opslaan_uit(monkeypatch):
+    gelezen(monkeypatch, *RIJEN)
+    o = StijlOpzet()
+    o.laad()
+    o.kies(1)
+    assert not o.tab.opslaan.isEnabled() and o.tab.opslaan.toolTip() == stijlen_tab.NIET_IN_PROJECT_TIP
+
+
+def test_een_stijl_die_niet_te_lezen_is_gaat_niet_naar_de_database(monkeypatch):
+    aanroepen = bewaard(monkeypatch)
+    o = klaar_om_op_te_slaan(monkeypatch, "mijn")
+    monkeypatch.setattr(stijlopslag, "stijl_van", lambda laag: None)
+    o.tab.opslaan.click()
+    assert o.meldingen == ["De stijl van de laag pand_actueel kon niet worden gelezen."]
+    assert aanroepen == [] and o.succes == [] and not o.tab.bezig
+
+
+def test_bij_twee_lagen_van_dezelfde_tabel_gaat_de_stijl_van_de_geselecteerde_naar_de_database(monkeypatch):
+    aanroepen = bewaard(monkeypatch, daarna=[*RIJEN, MIJN])
+    o = klaar_om_op_te_slaan(monkeypatch, "mijn")
+    met_lagen(ANDER)
+    _eerste, tweede = stijlopslag.lagen_voor(QgsProject.instance(), "pand_actueel", "geometrie")
+    assert stijlopslag.pas_toe(tweede, "rood", qml_met_kleur("#ff0000"))
+    # De lagen van de tabel hebben hier hetzelfde type; een ander type laat zien van welke laag het komt.
+    monkeypatch.setattr(tweede, "wkbType", lambda: Qgis.WkbType.CurvePolygon, raising=False)
+    o.geselecteerd = [tweede]
+    klik(o, o.tab.opslaan)
+    assert aanroepen[0].qml == stijlopslag.stijl_van(tweede)[0] and o.succes
+    assert aanroepen[0].geometrietype == Qgis.WkbType.CurvePolygon
+
+
+def test_een_wijziging_van_de_laag_tijdens_opslaan_verandert_de_stijl_van_de_klik_niet(monkeypatch):
+    stand = trage_bewaar(monkeypatch)
+    o = klaar_om_op_te_slaan(monkeypatch, "mijn")
+    bij_de_klik = stijlopslag.stijl_van(laag(PAND))[0]
+    o.tab.opslaan.click()
+    pomp(stand.begonnen.is_set)
+    assert o.tab.bezig
+    assert not any(k.isEnabled() for k in (o.tab.opslaan, o.tab.toepassen, o.tab.vernieuw))
+    QgsProject.instance().removeMapLayer(laag(PAND).id())
+    stand.poort.set()
+    pomp(lambda: not o.tab.bezig)
+    assert stand.qml == [bij_de_klik]
+    assert o.succes == ["mijn is opgeslagen als eigen stijl van pand_actueel."] and o.meldingen == []
+
+
+@pytest.mark.parametrize("venster", ["naam", "bevestiging"])
+@pytest.mark.parametrize("einde", ["uitloggen", "sluiten"])
+def test_uitloggen_of_sluiten_terwijl_een_venster_open_staat_schrijft_niets(monkeypatch, einde, venster):
+    aanroepen = bewaard(monkeypatch)
+    o = klaar_om_op_te_slaan(monkeypatch)
+
+    def weg():
+        if einde == "uitloggen":
+            o.ingelogd = False
+            o.tab.sessie_bijgewerkt()
+        else:
+            o.tab.sluit()
+
+    def vraag_naam(titel):
+        if venster == "naam":
+            weg()
+        return "bouwjaar"
+
+    def bevestig(vraag, knop):
+        assert venster == "bevestiging"  # na het naamvenster komt er geen tweede vraag meer
+        weg()
+        return True
+
+    monkeypatch.setattr(o.tab, "_vraag_naam", vraag_naam)
+    monkeypatch.setattr(o.tab, "_bevestig", bevestig)
+    o.tab.opslaan.click()
+    assert aanroepen == [] and o.meldingen == [] and o.succes == [] and not o.tab.bezig
+
+
+def test_uitloggen_tijdens_opslaan_geeft_niets_meer(monkeypatch):
+    stand = trage_bewaar(monkeypatch)
+    o = klaar_om_op_te_slaan(monkeypatch, "mijn")
+    o.tab.opslaan.click()
+    pomp(stand.begonnen.is_set)
+    o.ingelogd = False
+    o.tab.sessie_bijgewerkt()
+    stand.poort.set()
+    pomp(lambda: not o.tab._beheer.taken)
+    assert o.meldingen == [] and o.succes == [] and regels(o) == [] and not o.tab.bezig
+
+
+@pytest.mark.parametrize(
+    "fout, melding",
+    [
+        (stijlopslag.Onbereikbaar(), stijlen_tab.ONBEREIKBAAR),
+        (stijlopslag.AndereLogin(), stijlen_tab.ANDERE_LOGIN),
+    ],
+    ids=["onbereikbaar", "andere login"],
+)
+def test_een_bekende_fout_bij_het_opslaan_is_een_melding_en_leest_niet_opnieuw(monkeypatch, fout, melding):
+    bewaard(monkeypatch, gelukt=fout)
+    o = klaar_om_op_te_slaan(monkeypatch, "mijn")
+    voor, gelezen_na = regels(o), gelezen(monkeypatch, *RIJEN)
+    klik(o, o.tab.opslaan)
+    assert o.meldingen == [melding] and o.succes == [] and gelezen_na == []
+    assert regels(o) == voor and o.tab.opslaan.isEnabled() and o.tab.vernieuw.isEnabled()
+
+
+def test_een_onbereikbare_database_bij_het_opnieuw_lezen_is_geen_succes(monkeypatch):
+    o = klaar_om_op_te_slaan(monkeypatch, "mijn")
+
+    def kapot(verbinding, gebruiker):
+        raise stijlopslag.Onbereikbaar()
+
+    bewaard(monkeypatch)
+    monkeypatch.setattr(stijlopslag, "lees", kapot)
+    klik(o, o.tab.opslaan)
+    assert o.meldingen == [stijlen_tab.ONBEREIKBAAR] and o.succes == [] and o.tab.opslaan.isEnabled()
+
+
+@pytest.mark.parametrize("stap", ["taak", "terugroep"])
+def test_een_onverwachte_fout_bij_opslaan_noemt_alleen_het_type_in_het_logboek(monkeypatch, stap):
+    bewaard(monkeypatch, gelukt=RuntimeError("geheim") if stap == "taak" else True)
+    o = klaar_om_op_te_slaan(monkeypatch, "mijn")
+    if stap == "terugroep":
+
+        def kapot(rijen, ook=()):
+            raise RuntimeError("geheim")
+
+        monkeypatch.setattr(stijlen, "per_laag", kapot)
+    logboek = logboek_volgen()
+    klik(o, o.tab.opslaan)
+    assert o.meldingen == [stijlen_tab.SCHRIJVEN_MISLUKT] and o.succes == []
+    assert "Stijl opslaan: RuntimeError" in logboek and not any("geheim" in t for t in logboek)
+    assert o.tab.opslaan.isEnabled() and o.tab.vernieuw.isEnabled()
+
+
+@pytest.mark.parametrize("antwoord, naam", [(("mijn", True), "mijn"), (("mijn", False), None)])
+def test_het_naamvenster_noemt_de_laag_en_geeft_bij_annuleren_niets(monkeypatch, antwoord, naam):
+    vragen = []
+
+    def get_text(parent, titel, label):
+        vragen.append((titel, label))
+        return antwoord
+
+    monkeypatch.setattr(stijlen_tab.QInputDialog, "getText", get_text)
+    assert stijlen_tab.vraag_naam(None, "pand_actueel") == naam
+    assert vragen == [("Opslaan als eigen stijl", "Naam van de stijl voor pand_actueel:")]
+
+
+def test_het_bevestigvenster_heeft_annuleren_als_standaard():
+    box, doen = stijlen_tab.bevestig_venster(None, "Overschrijven?", "Overschrijven")
+    assert box.text() == "Overschrijven?" and doen.text() == "Overschrijven"
+    assert box.defaultButton().text() == "Annuleren" and box.escapeButton() is box.defaultButton()
+
+
+@pytest.mark.parametrize("knop, ja", [("Overschrijven", True), ("Annuleren", False)])
+def test_bevestigen_is_alleen_ja_met_de_knop_van_de_actie(monkeypatch, knop, ja):
+    assert callable(stijlen_tab.Bevestigvraag.exec)  # bestaat in PyQt5 en PyQt6
+
+    def kies_knop(box):  # in plaats van het modale venster te tonen
+        next(b for b in box.buttons() if b.text() == knop).click()
+
+    monkeypatch.setattr(stijlen_tab.Bevestigvraag, "exec", kies_knop)
+    assert stijlen_tab.bevestig(None, "Overschrijven?", "Overschrijven") is ja
+
+
+# -- de standaard kiezen en verwijderen ------------------------------------------------------------------
+
+
+EIGEN = rij(4, "perceel", "begrenzing", "groen", False, "ik", "2026-12-04 10:00:00", True)
+KNOP_EN_ACTIE = [
+    ("maak_standaard", "maak_standaard"),
+    ("geen_standaard", "geen_standaard"),
+    ("verwijderen", "verwijder"),
+]
+
+
+def rijknoppen(o):
+    return o.tab.maak_standaard, o.tab.geen_standaard, o.tab.verwijderen
+
+
+def actie(monkeypatch, naam, gelukt=True, daarna=None):
+    """Als `bewaard`, voor `stijlopslag.<naam>` op één rij: `maak_standaard`, `geen_standaard` of `verwijder`."""
+    aanroepen = []
+
+    def wijzig(verbinding, gebruiker, stijl_id):
+        aanroepen.append(
+            SimpleNamespace(
+                verbinding=verbinding, gebruiker=gebruiker, stijl_id=stijl_id, thread=threading.current_thread()
+            )
+        )
+        if isinstance(gelukt, Exception):
+            raise gelukt
+        if daarna is not None:
+            gelezen(monkeypatch, *daarna)
+        return gelukt
+
+    monkeypatch.setattr(stijlopslag, naam, wijzig)
+    return aanroepen
+
+
+def met_eigen_stijl(monkeypatch, knop):
+    """Een geladen tabblad met de eigen stijl "groen" (id 4) gekozen, in een stand waarin `knop` aan staat."""
+    vlag = knop == "geen_standaard"
+    gelezen(monkeypatch, *RIJEN, rij(4, "perceel", "begrenzing", "groen", vlag, "ik", "2026-12-04 10:00:00", True))
+    o = StijlOpzet()
+    o.laad()
+    o.kies(4)
+    return o
+
+
+def test_maak_standaard_zet_de_eigen_stijl_als_standaard(monkeypatch):
+    nu = rij(4, "perceel", "begrenzing", "groen", True, "ik", "2026-12-29 10:00:00", True)
+    aanroepen = actie(monkeypatch, "maak_standaard", daarna=[*RIJEN, nu])
+    o = met_eigen_stijl(monkeypatch, "maak_standaard")
+    klik(o, o.tab.maak_standaard)
+    (a,) = aanroepen
+    assert (a.verbinding, a.gebruiker, a.stijl_id) == (o.tab._verbinding, LOGIN["username"], 4)
+    assert a.thread is not threading.main_thread()
+    assert o.succes == ["groen is nu de standaard van perceel."] and o.meldingen == []
+    assert ("perceel", [("groen", "eigen", "●"), ("rood", "collega", "")]) in regels(o)
+    assert o.tab.boom.currentItem().data(0, stijlen_tab.STIJL_ID) == 4
+    assert not o.tab.maak_standaard.isEnabled() and o.tab.geen_standaard.isEnabled()
+
+
+def test_maak_standaard_is_pas_gelukt_als_een_nieuwe_laag_de_stijl_krijgt(monkeypatch):
+    # De vlag staat aan, maar een collega koos intussen later: een nieuwe laag krijgt die stijl.
+    mijn = rij(4, "perceel", "begrenzing", "groen", True, "ik", "2026-12-29 10:00:00", True)
+    later = rij(3, "perceel", "begrenzing", "rood", True, "zij", "2026-12-29 10:00:01", False)
+    actie(monkeypatch, "maak_standaard", daarna=[*RIJEN[:2], later, mijn])
+    o = met_eigen_stijl(monkeypatch, "maak_standaard")
+    klik(o, o.tab.maak_standaard)
+    assert o.meldingen == [stijlen_tab.NIET_OPGESLAGEN] and o.succes == []
+
+
+def test_een_eigen_standaard_die_niet_meer_wint_kan_opnieuw_standaard_worden(monkeypatch):
+    mijn = rij(4, "perceel", "begrenzing", "groen", True, "ik", "2026-12-01 10:00:00", True)
+    later = rij(3, "perceel", "begrenzing", "rood", True, "zij", "2026-12-05 10:00:00", False)
+    gelezen(monkeypatch, *RIJEN[:2], later, mijn)
+    o = StijlOpzet()
+    o.laad()
+    o.kies(4)
+    assert o.tab.maak_standaard.isEnabled() and o.tab.geen_standaard.isEnabled()
+
+
+def test_geen_standaard_meer_zet_de_vlag_uit(monkeypatch):
+    uit = rij(2, "pand_actueel", "geometrie", "bouwjaar", False, "ik", "2026-12-02 10:00:00", True)
+    gelezen(monkeypatch, *RIJEN)
+    aanroepen = actie(monkeypatch, "geen_standaard", daarna=[RIJEN[0], uit, RIJEN[2]])
+    o = StijlOpzet()
+    o.laad()
+    o.kies(2)
+    klik(o, o.tab.geen_standaard)
+    (a,) = aanroepen
+    assert (a.gebruiker, a.stijl_id) == (LOGIN["username"], 2) and a.thread is not threading.main_thread()
+    assert o.succes == ["bouwjaar is geen standaard meer van pand_actueel."] and o.meldingen == []
+    assert ("pand_actueel", [("motomo: standaard", "motomo", "●"), ("bouwjaar", "eigen", "")]) in regels(o)
+
+
+def test_verwijderen_vraagt_eerst_en_haalt_de_stijl_uit_de_lijst(monkeypatch):
+    aanroepen = actie(monkeypatch, "verwijder", daarna=RIJEN)
+    o = met_eigen_stijl(monkeypatch, "verwijderen")
+    o.ja = False
+    o.tab.verwijderen.click()
+    assert aanroepen == [] and not o.tab.bezig and o.meldingen == [] and o.succes == []
+    assert o.bevestigingen == [
+        ("De stijl groen van de laag perceel verwijderen? Dat kan niet ongedaan worden gemaakt.", "Verwijderen")
+    ]
+    o.ja = True
+    klik(o, o.tab.verwijderen)
+    (a,) = aanroepen
+    assert (a.gebruiker, a.stijl_id) == (LOGIN["username"], 4) and a.thread is not threading.main_thread()
+    assert o.succes == ["groen is verwijderd."] and o.meldingen == []
+    assert ("perceel", [("rood", "collega", "")]) in regels(o)
+
+
+@pytest.mark.parametrize("knop, naam", KNOP_EN_ACTIE)
+def test_raakt_de_actie_geen_rij_dan_is_het_niet_opgeslagen_en_is_de_lijst_bij(monkeypatch, knop, naam):
+    actie(monkeypatch, naam, gelukt=False, daarna=RIJEN)  # de rij is intussen weg
+    o = met_eigen_stijl(monkeypatch, knop)
+    klik(o, getattr(o.tab, knop))
+    assert o.meldingen == [stijlen_tab.NIET_OPGESLAGEN] and o.succes == []
+    assert ("perceel", [("rood", "collega", "")]) in regels(o)
+
+
+@pytest.mark.parametrize(
+    "knop, naam, vlag",
+    [("maak_standaard", "maak_standaard", False), ("geen_standaard", "geen_standaard", True)],
+)
+def test_staat_de_vlag_na_de_actie_niet_goed_dan_is_het_niet_opgeslagen(monkeypatch, knop, naam, vlag):
+    ongewijzigd = rij(4, "perceel", "begrenzing", "groen", vlag, "ik", "2026-12-04 10:00:00", True)
+    actie(monkeypatch, naam, daarna=[*RIJEN, ongewijzigd])
+    o = met_eigen_stijl(monkeypatch, knop)
+    klik(o, getattr(o.tab, knop))
+    assert o.meldingen == [stijlen_tab.NIET_OPGESLAGEN] and o.succes == []
+
+
+def test_een_stijl_die_er_na_verwijderen_nog_staat_is_niet_opgeslagen(monkeypatch):
+    actie(monkeypatch, "verwijder", daarna=[*RIJEN, EIGEN])
+    o = met_eigen_stijl(monkeypatch, "verwijderen")
+    klik(o, o.tab.verwijderen)
+    assert o.meldingen == [stijlen_tab.NIET_OPGESLAGEN] and o.succes == []
+
+
+def test_een_stijl_die_na_geen_standaard_meer_weg_is_is_niet_opgeslagen(monkeypatch):
+    actie(monkeypatch, "geen_standaard", daarna=RIJEN)
+    o = met_eigen_stijl(monkeypatch, "geen_standaard")
+    klik(o, o.tab.geen_standaard)
+    assert o.meldingen == [stijlen_tab.NIET_OPGESLAGEN] and o.succes == []
+
+
+@pytest.mark.parametrize("knop, naam", KNOP_EN_ACTIE)
+def test_een_verbinding_van_een_andere_login_is_een_melding_en_leest_niet_opnieuw(monkeypatch, knop, naam):
+    actie(monkeypatch, naam, gelukt=stijlopslag.AndereLogin())
+    o = met_eigen_stijl(monkeypatch, knop)
+    voor, gelezen_na = regels(o), gelezen(monkeypatch, *RIJEN)
+    klik(o, getattr(o.tab, knop))
+    assert o.meldingen == [stijlen_tab.ANDERE_LOGIN] and o.succes == [] and gelezen_na == []
+    assert regels(o) == voor and getattr(o.tab, knop).isEnabled() and o.tab.vernieuw.isEnabled()
+
+
+@pytest.mark.parametrize("einde", ["uitloggen", "ander lid", "sluiten"])
+def test_uitloggen_of_sluiten_tijdens_de_vraag_om_te_verwijderen_schrijft_niets(monkeypatch, einde):
+    aanroepen = actie(monkeypatch, "verwijder", daarna=RIJEN)
+    o = met_eigen_stijl(monkeypatch, "verwijderen")
+
+    def bevestig(vraag, knop):
+        if einde == "sluiten":
+            o.tab.sluit()
+            return True
+        o.ingelogd = False
+        o.tab.sessie_bijgewerkt()
+        if einde == "ander lid":  # logt in en laadt terwijl de vraag nog openstaat
+            o.ingelogd = True
+            o.laad()
+            assert o.tab._verbinding is not None
+        return True
+
+    monkeypatch.setattr(o.tab, "_bevestig", bevestig)
+    o.tab.verwijderen.click()
+    assert not o.tab.bezig and not o.tab._beheer.taken
+    assert aanroepen == [] and o.meldingen == [] and o.succes == []
+
+
+@pytest.mark.parametrize("stijl_id, hint", [(1, stijlen_tab.VAN_MOTOMO_TIP), (3, stijlen_tab.VAN_COLLEGA_TIP)])
+def test_een_stijl_van_een_ander_is_niet_te_wijzigen(monkeypatch, stijl_id, hint):
+    andere_kolom = rij(3, "pand_actueel", "geometrie", "rood", False, "zij", "2026-12-03 10:00:00", False)
+    gelezen(monkeypatch, *RIJEN[:2], andere_kolom)  # beide stijlen op een laag die in het project staat
+    met_lagen()
+    o = StijlOpzet()
+    o.laad()
+    o.kies(stijl_id)
+    for knop in rijknoppen(o):
+        assert not knop.isEnabled() and knop.toolTip() == hint
+    assert o.tab.toepassen.isEnabled() and o.tab.opslaan.isEnabled()
+
+
+@pytest.mark.parametrize("stijl_id", [1, 2, 3])
+def test_zonder_schrijfrecht_staan_de_drie_knoppen_uit_met_de_reden(monkeypatch, stijl_id):
+    gelezen(monkeypatch, *RIJEN, schrijven=False)
+    o = StijlOpzet()
+    o.laad()
+    o.kies(stijl_id)
+    for knop in rijknoppen(o):
+        assert not knop.isEnabled() and knop.toolTip() == stijlen_tab.GEEN_SCHRIJFRECHT_TIP
+
+
+@pytest.mark.parametrize("schrijven", [True, False])
+def test_zonder_gekozen_stijl_staan_de_drie_knoppen_uit(monkeypatch, schrijven):
+    gelezen(monkeypatch, *RIJEN, schrijven=schrijven)
+    o = StijlOpzet()
+    o.laad()
+    for keuze in (lambda: None, lambda: o.kies_laag("perceel")):  # niets, en een laagregel
+        keuze()
+        for knop in rijknoppen(o):
+            assert not knop.isEnabled() and knop.toolTip() == stijlen_tab.KIES_STIJL_TIP
+
+
+def test_de_knoppen_volgen_de_vlag_van_de_eigen_stijl(monkeypatch):
+    gelezen(monkeypatch, *RIJEN, EIGEN)
+    o = StijlOpzet()
+    o.laad()
+    o.kies(2)  # eigen en de standaard
+    assert not o.tab.maak_standaard.isEnabled() and o.tab.maak_standaard.toolTip() == stijlen_tab.AL_STANDAARD_TIP
+    assert o.tab.geen_standaard.isEnabled() and o.tab.verwijderen.isEnabled()
+    assert o.tab.geen_standaard.toolTip() == o.tab.verwijderen.toolTip() == ""
+    o.kies(4)  # eigen, geen standaard
+    assert o.tab.maak_standaard.isEnabled() and o.tab.maak_standaard.toolTip() == ""
+    assert not o.tab.geen_standaard.isEnabled() and o.tab.geen_standaard.toolTip() == stijlen_tab.GEEN_STANDAARD_TIP
+    assert o.tab.verwijderen.isEnabled()
+
+
+def test_tijdens_het_schrijven_staan_de_drie_knoppen_uit(monkeypatch):
+    # Eigen, met de vlag aan maar niet de winnaar: dan staan alle drie de knoppen aan.
+    mijn = rij(4, "perceel", "begrenzing", "groen", True, "ik", "2026-12-01 10:00:00", True)
+    later = rij(3, "perceel", "begrenzing", "rood", True, "zij", "2026-12-05 10:00:00", False)
+    gelezen(monkeypatch, *RIJEN[:2], later, mijn)
+    begonnen, poort = threading.Event(), threading.Event()
+
+    def traag(verbinding, gebruiker, stijl_id):
+        begonnen.set()
+        poort.wait(5)
+        return True
+
+    monkeypatch.setattr(stijlopslag, "geen_standaard", traag)
+    o = StijlOpzet()
+    o.laad()
+    o.kies(4)
+    assert all(knop.isEnabled() for knop in rijknoppen(o))
+    o.tab.geen_standaard.click()
+    pomp(begonnen.is_set)
+    assert not any(knop.isEnabled() for knop in rijknoppen(o))
+    poort.set()
+    pomp(lambda: not o.tab.bezig)
+    assert all(knop.isEnabled() for knop in rijknoppen(o))
