@@ -414,6 +414,33 @@ stonden zijn niet geraakt.
 Niet gemeten: een echte klantdatabase, het tabblad "Mijn projecten" in het venster (de meting riep `import_layers`
 rechtstreeks aan), en wat het stijlmenu van de laag laat zien.
 
+## Stijlen lezen en toepassen (2026-12-29, motomoio/core#4781)
+
+Gemeten in `qgis/qgis:3.44.16` en `qgis/qgis:4.4.0`, tegen dezelfde PostGIS als hierboven, met
+`md = QgsProviderRegistry.instance().providerMetadata("postgres")`; in beide versies hetzelfde:
+
+- **Verbinden zonder laag.** `QgsDataSourceUri.setConnection(host, poort, database, "", "", decodeSslMode("verify-full"),
+  authcfg)` en daarna de service van de plugin (`layers._met_authcfg`) geeft
+  `dbname='klant' service='motomo-<id>' authcfg=<id>`: een bron zonder tabel, host of login.
+  `md.createConnection(QgsDataSourceUri(bron).connectionInfo(False), {})` verbindt daarmee in een werkthread.
+- **Eén QML ophalen.** `md.getStyleById(bron, str(id), "")` geeft de QML als tekst, ook met een bron zonder tabel. Het
+  derde argument is in Python verplicht. Een id dat niet bestaat en een rij zonder QML geven een lege tekst.
+- **Eén QML ophalen zonder verbinding.** Bij een geweigerde login geeft `getStyleById` ook een lege tekst, zonder
+  exception: niet te onderscheiden van een verwijderde stijl. `lees_qml` maakt daarom eerst een verbinding en draait
+  `SELECT 1`, zoals `lees`, en geeft `Onbereikbaar` als dat niet lukt.
+- **Een ander lid op hetzelfde profiel.** De plugin heeft één auth-configuratie per database, dus de verbindingstekst is
+  voor elk lid gelijk, en QGIS deelt een open verbinding op die tekst. Na een wissel van `meting` naar `schrijver` gaf
+  `select current_user` nog `meting`, ook na 40 s; pas na 100 s zonder gebruik `schrijver`. `lees` vergelijkt de
+  eigenaar van een stijl daarom zelf met de naam van de login, en gebruikt `owner = current_user` niet.
+- **Waarden uit `executeSql`.** Een `timestamp` komt als `QDateTime` en NULL als `QVariant` (zie "Eigen standaard bij
+  Zet op"); `stijlen.STIJLEN_SQL` houdt daar al rekening mee.
+- **Eigenschappen van de laag.** `importNamedStyle` zet altijd de eigenschappen uit de QML op de laag, en de
+  stijlbeheerder bewaart de eigenschappen bij een stijl zodra een andere de actieve wordt en zet ze bij terugschakelen
+  terug (zie "Eigen standaard bij Zet op"). `pas_toe` zet `motomo/project`, `motomo/key` en `motomo/entity` daarom na
+  het inlezen terug naar wat ze waren.
+
+De tests die dit vasthouden staan in `tests/qgis/test_stijlopslag.py`, in de CI-job `herverbinden`.
+
 ## Open
 
 - **QGIS op Windows** (installer): niet gemeten. Te proberen zonder `PGSSLROOTCERT` in de omgeving: geeft "Zet op in

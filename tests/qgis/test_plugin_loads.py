@@ -18,15 +18,16 @@ def test_classfactory_geeft_plugin(iface):
     assert hasattr(plugin, "unload")
 
 
-def test_initgui_maakt_dock_met_het_register_en_mijn_projecten(iface):
+def test_initgui_maakt_dock_met_het_register_mijn_projecten_en_stijlen(iface):
     plugin = classFactory(iface)
     plugin.initGui()
     dock = find_dock(iface)
     assert dock is not None
     assert isinstance(dock.tabs, QTabWidget)
-    assert dock.tabs.count() == 2
+    assert dock.tabs.count() == 3
     assert dock.tabs.tabText(0) == "Register"
     assert dock.tabs.tabText(1) == "Mijn projecten"
+    assert dock.tabs.tabText(2) == "Stijlen"
     plugin.unload()
 
 
@@ -60,12 +61,12 @@ def test_unload_sluit_de_taken_en_het_sluiten_van_het_dock_annuleert_ze(iface):
     plugin = classFactory(iface)
     plugin.initGui()
     dock = find_dock(iface)
-    register = dock.register
+    register, stijlen = dock.register, dock.stijlen
     register._volgnummer = 5
     dock.closeEvent(QCloseEvent())
     assert register._volgnummer == 6  # geannuleerd: een lopende aanvraag is ingehaald
     plugin.unload()
-    assert register._beheer.gesloten
+    assert register._beheer.gesloten and stijlen._beheer.gesloten
 
 
 def test_initgui_zet_de_tls_wortels_voor_de_eerste_verbinding(iface, monkeypatch):
@@ -130,5 +131,19 @@ def test_mijn_projecten_krijgt_de_brug_tussen_lagenboom_en_kaart_van_qgis(iface)
     plugin.initGui()
     try:
         assert plugin.dock.projecten._kaartbrug() is iface.brug
+    finally:
+        plugin.unload()
+
+
+def test_het_tabblad_stijlen_krijgt_de_geselecteerde_lagen_van_de_lagenboom_van_qgis(iface):
+    class Lagenboom:
+        def selectedLayers(self):
+            return ["laag"]
+
+    iface.layerTreeView = lambda: Lagenboom()
+    plugin = classFactory(iface)
+    plugin.initGui()
+    try:
+        assert plugin.dock.stijlen._geselecteerde_lagen() == ["laag"]
     finally:
         plugin.unload()
