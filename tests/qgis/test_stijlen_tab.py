@@ -33,7 +33,9 @@ from test_zet_op import (
 )
 
 from motomo.api.client import ApiClient
+from motomo.api.errors import ApiError, NotLoggedIn
 from motomo.core import layers, stijlen, stijlopslag
+from motomo.core.offline_project import EIGENSCHAP
 from motomo.ui import projects_tab, stijlen_tab
 from motomo.ui.stijlen_tab import StijlenTab
 
@@ -1339,3 +1341,121 @@ def test_tijdens_het_schrijven_staan_de_drie_knoppen_uit(monkeypatch):
     poort.set()
     pomp(lambda: not o.tab.bezig)
     assert all(knop.isEnabled() for knop in rijknoppen(o))
+
+
+# -- in een offline kopie (motomoio/core#4839) -------------------------------------------------------------
+
+
+def open_offline(o):
+    """Een offline kopie als het open project, zoals het dock het meldt."""
+    QgsProject.instance().clear()
+    o.tab.project_gesloten()
+    assert QgsProject.instance().writeEntry(*EIGENSCHAP, '{"projecten": []}')
+    o.tab.project_geopend()
+
+
+def sluit_project(o):
+    QgsProject.instance().clear()
+    o.tab.project_gesloten()
+
+
+def offline_regel_te_zien(o):
+    return o.tab.offline.isVisibleTo(o.tab)
+
+
+@pytest.mark.parametrize("ingelogd", [True, False])
+def test_stijlen_zegt_het_in_een_regel(monkeypatch, ingelogd):
+    gelezen(monkeypatch, *RIJEN)
+    o = StijlOpzet(ingelogd=ingelogd)
+    o.tab.sessie_bijgewerkt()
+    o.tab.project_geopend()  # een gewoon project
+    assert not offline_regel_te_zien(o)
+
+    open_offline(o)
+    assert offline_regel_te_zien(o)
+    regel = "Dit is een offline kopie. Stijlen uit de database werken alleen voor databaselagen."
+    assert o.tab.offline.text() == stijlen_tab.OFFLINE_REGEL == regel
+    o.tab.show()
+    if ingelogd:
+        pomp(lambda: not o.tab.bezig)
+        assert [titel for titel, _stijlen in regels(o)] == ["pand_actueel", "perceel"]
+    assert offline_regel_te_zien(o) and o.meldingen == []
+
+    sluit_project(o)
+    assert not offline_regel_te_zien(o)
+
+
+def test_een_tabblad_dat_later_komt_toont_de_regel_meteen():
+    assert QgsProject.instance().writeEntry(*EIGENSCHAP, '{"projecten": []}')
+    assert offline_regel_te_zien(StijlOpzet())
+
+
+@pytest.fixture(params=["geen antwoord", "geen sessie", "database"])
+def geen_verbinding(request, monkeypatch):
+    """(routes, de melding ervan) als er vanaf hier geen verbinding of geen sessie is."""
+    gelezen(monkeypatch, *RIJEN)
+    if request.param == "geen antwoord":
+        return ZetOpRoutes(delivery=ApiError(0, None, "Geen verbinding met motomo.")), "Geen verbinding met motomo."
+    if request.param == "geen sessie":
+        monkeypatch.setattr(FakeTokens, "refresh", lambda self: False)
+        return ZetOpRoutes(delivery=json_response(401, {})), NotLoggedIn().message
+
+    def kapot(verbinding, gebruiker):
+        raise stijlopslag.Onbereikbaar()
+
+    monkeypatch.setattr(stijlopslag, "lees", kapot)
+    return ZetOpRoutes(), stijlen_tab.ONBEREIKBAAR
+
+
+def toon(o):
+    o.tab.sessie_bijgewerkt()
+    o.tab.show()
+    assert o.tab.bezig
+    pomp(lambda: not o.tab.bezig)
+
+
+def test_vanzelf_laden_zonder_verbinding_is_stil_in_een_offline_project(geen_verbinding):
+    routes, melding = geen_verbinding
+    o = StijlOpzet(routes)
+    open_offline(o)
+    toon(o)
+    assert o.meldingen == [] and o.tab.status.text() == "" and offline_regel_te_zien(o)
+
+    o.tab.vernieuw.click()  # wie zelf klikt krijgt wel antwoord
+    pomp(lambda: not o.tab.bezig)
+    assert o.meldingen == [melding]
+
+
+def test_vanzelf_laden_zonder_verbinding_blijft_een_melding_in_een_gewoon_project(geen_verbinding):
+    routes, melding = geen_verbinding
+    o = StijlOpzet(routes)
+    toon(o)
+    assert o.meldingen == [melding]
+
+
+def test_een_andere_fout_bij_vanzelf_laden_blijft_offline_een_melding():
+    o = StijlOpzet(ZetOpRoutes(delivery=json_response(500, {"statusCode": 500, "message": "stuk"})))
+    open_offline(o)
+    toon(o)
+    assert len(o.meldingen) == 1
+
+
+@pytest.mark.parametrize("daarna", ["leeg project", "opnieuw tonen"])
+def test_na_stil_mislukken_laadt_het_tabblad_later_opnieuw(monkeypatch, daarna):
+    """Zonder melding en zonder lijst zou het tabblad anders leeg blijven zonder uitleg."""
+    gelezen(monkeypatch, *RIJEN)
+    routes = ZetOpRoutes()
+    levering = routes.antwoorden["/delivery"]
+    routes.antwoorden["/delivery"] = ApiError(0, None, "Geen verbinding met motomo.")
+    o = StijlOpzet(routes)
+    open_offline(o)
+    toon(o)
+    assert o.meldingen == [] and not o.tab.bezig  # niet steeds opnieuw
+    routes.antwoorden["/delivery"] = levering
+    if daarna == "leeg project":
+        sluit_project(o)
+    else:
+        o.tab.hide()
+        o.tab.show()
+    pomp(lambda: not o.tab.bezig and len(regels(o)) == 2)
+    assert o.meldingen == []

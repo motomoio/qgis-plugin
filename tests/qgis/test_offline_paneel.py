@@ -10,6 +10,7 @@ import pytest
 from fakes import FakeTokens, json_response
 from qgis.core import QgsApplication, QgsProject, QgsVectorLayer
 from qgis.PyQt.QtCore import QCoreApplication
+from qgis.PyQt.QtWidgets import QPushButton
 from test_projects_tab import (
     ENTITEITEN,
     PID,
@@ -35,6 +36,7 @@ from motomo.core.offline_stand import (
     tijd_tekst,
 )
 from motomo.ui import offline_paneel as op
+from motomo.ui import offline_venster as ov
 from motomo.ui import projects_tab
 
 VROEG, LAAT = "2026-12-29T10:00:00.000Z", "2026-12-30T11:30:00.000Z"
@@ -434,6 +436,120 @@ def test_een_lopende_zoektocht_naar_nieuwe_lagen_vervalt_als_een_offline_project
     wacht.set()
     wacht_tot_klaar(o)
     assert geen_nieuwe_lagen(o)
+    project.clear()
+
+
+@pytest.mark.parametrize("offline", [True, False])
+def test_een_vergelijking_die_het_dichte_dock_afbrak_begint_bij_het_tonen_opnieuw(offline_open, wacht, offline):
+    o = vergeleken()
+    if not offline:
+        QgsProject.instance().clear()
+    antwoord = o.routes.antwoorden["/entities"]
+    o.routes.antwoorden["/entities"] = na(wacht, antwoord)
+    o.tab.project_geopend()
+    if not offline:
+        o.tab.vernieuwen()
+    assert o.tab.bezig
+    o.tab.annuleer()
+    wacht.set()
+    pomp(lambda: not o.tab._beheer.taken)
+    o.routes.antwoorden["/entities"] = antwoord
+
+    o.tab.ververs_als_nodig()
+    assert o.tab.bezig is offline  # in een gewoon project staat de lijst er nog
+    wacht_tot_klaar(o)
+    if offline:
+        assert rijen(o.tab.kopie_paneel) == STANDEN
+
+    o.tab.annuleer()  # er liep niets
+    o.tab.ververs_als_nodig()
+    assert not o.tab.bezig
+
+
+# -- lagen toevoegen en herstellen kan niet in een offline kopie -----------------------------------------
+
+
+def entiteitknoppen(o):
+    """De knoppen "Toevoegen" en "Herstellen" in de boom, op hun tekst."""
+    boom = o.tab.boom
+    items = [ouder.child(i) for ouder in o.projecten() for i in range(ouder.childCount())]
+    widgets = [boom.itemWidget(item, projects_tab.STAND_KOLOM) for item in items]
+    return {knop.text(): knop for knop in widgets if isinstance(knop, QPushButton)}
+
+
+def test_knoppen_uit_in_een_offline_project(offline_open, monkeypatch):
+    percelen = QgsProject.instance().mapLayer(offline_open[1].laag_id)
+    percelen.setCustomProperty(layers.KEY_PROPERTY, "perceel|geometrie|")
+    monkeypatch.setattr(layers, "is_valid", lambda laag: laag.id() != percelen.id())
+    o = vergeleken()
+    o.kies(0)
+    tip = "Dit is een offline kopie. Open het online project om lagen toe te voegen of te herstellen."
+    assert projects_tab.OFFLINE_TIP == tip
+    in_boom = entiteitknoppen(o)
+    assert set(in_boom) == {"Toevoegen", "Herstellen"}
+    for knop in (o.tab.zet_op, o.tab.toevoegen, o.tab.terugzetten, o.tab.offline, *in_boom.values()):
+        assert not knop.isEnabled() and knop.toolTip() == tip, knop.text()
+    for knop in (o.tab.vernieuwen_knop, o.tab.toon_gebied, o.tab.ahn):
+        assert knop.isEnabled() and knop.toolTip() != tip, knop.text()
+
+    QgsProject.instance().removeMapLayer(offline_open[0].laag_id)  # de knoppen in de boom volgen de lagen
+    pomp(lambda: not o.tab._lagen_timer.isActive())
+    assert all(not knop.isEnabled() and knop.toolTip() == tip for knop in entiteitknoppen(o).values())
+
+    QgsProject.instance().clear()
+    o.tab.project_gesloten()
+    assert o.tab.zet_op.isEnabled() and o.tab.zet_op.toolTip() == ""
+    assert o.tab.offline.toolTip() == ov.TIP_GEEN_LAGEN
+    knop = entiteitknoppen(o)["Toevoegen"]
+    assert knop.isEnabled() and knop.toolTip() == projects_tab.EEN_LAAG_TIP
+    assert o.tab.toevoegen.isEnabled() and o.tab.terugzetten.isEnabled()
+    assert o.tab.toevoegen.toolTip() == o.tab.terugzetten.toolTip() == ""
+
+
+def test_zonder_gekozen_project_zegt_zet_op_ook_offline_waarom(offline_open):
+    o = vergeleken()
+    o.tab.boom.clearSelection()
+    o.tab.boom.setCurrentItem(None)
+    assert not o.tab.zet_op.isEnabled() and o.tab.zet_op.toolTip() == projects_tab.OFFLINE_TIP
+
+
+def test_zet_op_doet_niets_in_een_offline_project(offline_open):
+    o = vergeleken()
+    o.kies(0)
+    o.routes.calls.clear()
+    o.tab._zet_op()
+    o.tab._entiteit_toevoegen("pand")
+    o.tab._offline_voorbereiden()
+    assert not o.tab.zet_op_bezig and o.tab.offline_stand == "rust" and not o.tab._beheer.taken
+    assert o.routes.calls == [] and o.meldingen == []
+
+
+@pytest.mark.parametrize("entiteit", [None, "pand"])
+def test_offline_geopend_tijdens_zet_op(monkeypatch, wacht, entiteit):
+    bezig, geimporteerd = threading.Event(), []
+
+    def controleer(_qgz, _authcfg):
+        bezig.set()
+        assert wacht.wait(10)
+
+    monkeypatch.setattr(layers, "ensure_db_authcfg", lambda login, database_id: "cfg0001")
+    monkeypatch.setattr(layers, "check_database", controleer)
+    monkeypatch.setattr(layers, "import_layers", lambda *args, **kwargs: geimporteerd.append(args))
+    project = QgsProject.instance()
+    project.clear()
+    o = Opzet(ZetOpRoutes())
+    wacht_tot_klaar(o)
+    o.kies(0)
+    o.tab._zet_op(entiteit=entiteit)
+    pomp(bezig.is_set)
+    zet_projecten(PID)
+    o.tab.project_geopend()
+    wacht.set()
+    wacht_tot_klaar(o)
+    assert geimporteerd == [] and project.mapLayers() == {}
+    assert o.meldingen == [projects_tab.OFFLINE_NIET_TOEGEVOEGD]
+    assert o.meldingen == ["Geen lagen toegevoegd: het open project is een offline kopie."]
+    assert not o.tab.zet_op_bezig and not o.tab.zet_op.isEnabled()
     project.clear()
 
 

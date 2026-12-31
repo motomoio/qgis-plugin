@@ -8,7 +8,10 @@ databaselogin, dan de auth-configuratie (QgsAuthManager), dan het lezen van de d
 Toepassen leest de QML van de gekozen stijl in een taak en zet hem op de hoofdthread op één laag in het project.
 
 Schrijven gebeurt alleen na een klik en gaat via `_schrijf`: de wijziging en het opnieuw lezen van de lijst in één taak,
-en pas succes als het resultaat in die lijst staat."""
+en pas succes als het resultaat in die lijst staat.
+
+Is het open project een offline kopie (motomoio/core#4839), dan zegt één regel dat stijlen alleen voor databaselagen
+werken. Laadt het tabblad daar vanzelf en is er geen verbinding, dan blijft een melding weg; na een klik niet."""
 
 from __future__ import annotations
 
@@ -36,11 +39,13 @@ from ..api.catalog import DbLogin, Delivery
 from ..api.client import ApiClient
 from ..api.errors import ApiError, NotLoggedIn
 from ..core import layers, stijlen, stijlopslag
+from ..core.offline_lezen import is_offline
 from .bevestigvraag import Bevestigvraag
-from .projects_tab import LEVERING_ONBEKEND, levering_tekst, zet_op_foutmelding
+from .projects_tab import LEVERING_ONBEKEND, geen_verbinding, levering_tekst, zet_op_foutmelding
 from .taken import TaakBeheer
 
 UITLEG = "Log in om de stijlen in de database van je organisatie te zien."
+OFFLINE_REGEL = "Dit is een offline kopie. Stijlen uit de database werken alleen voor databaselagen."
 BEZIG = "Bezig met laden…"
 GEEN_STIJLEN = "De database van je organisatie heeft nog geen stijlen."
 ONBEREIKBAAR = "De database is niet bereikbaar of weigerde de login. Probeer het later opnieuw."
@@ -142,7 +147,10 @@ class StijlenTab(QWidget):
         self._schrijven = False  # of de login stijlen mag opslaan
         self._lagen: tuple[stijlen.Laag, ...] = ()  # `_stijlen` per laag, met de lagen in het project; zo staat de boom
         self.bezig = False
+        self._vanzelf = False  # het laatste laden begon zonder klik van de gebruiker
 
+        self.offline = QLabel(OFFLINE_REGEL, self)
+        self.offline.setWordWrap(True)
         self.uitleg = QLabel(UITLEG, self)
         self.uitleg.setWordWrap(True)
         self.inloggen = QPushButton("Inloggen", self)
@@ -187,6 +195,7 @@ class StijlenTab(QWidget):
         self._eigen = QWidget(self)  # wat alleen met een eigen stijl kan
         self._eigen.setLayout(eigen)
         kolom = QVBoxLayout(self)
+        kolom.addWidget(self.offline)
         kolom.addWidget(self.uitleg)
         kolom.addWidget(self._uit)
         kolom.addWidget(self.status)
@@ -212,6 +221,7 @@ class StijlenTab(QWidget):
         self._lagen_timer.timeout.connect(self._project_bijwerken)
         QgsProject.instance().layersAdded.connect(self._lagen_gewijzigd)
         QgsProject.instance().layersRemoved.connect(self._lagen_gewijzigd)
+        self._offline_bijwerken()
         self._weergave_bijwerken()
         self._knoppen_bijwerken()
 
@@ -238,13 +248,33 @@ class StijlenTab(QWidget):
     def ververs_als_nodig(self) -> None:
         """Laadt als het tabblad te zien is en sinds het inloggen (of een afgebroken aanvraag) nog niet laadde."""
         if not self._geladen and self.isVisible():
-            self.vernieuwen()
+            self._laad(vanzelf=True)
+
+    def project_geopend(self) -> None:
+        """Aanroepen als er een QGIS-project is geopend."""
+        self._project_gewisseld()
+
+    def project_gesloten(self) -> None:
+        """Aanroepen als het QGIS-project leeg wordt: bij een nieuw project, en vóór een ander opengaat."""
+        self._project_gewisseld()
+
+    def _project_gewisseld(self) -> None:
+        self._offline_bijwerken()
+        self.ververs_als_nodig()  # als het laden in een offline kopie stil mislukte
+
+    def _offline_bijwerken(self) -> None:
+        self.offline.setVisible(is_offline(QgsProject.instance()))
 
     def vernieuwen(self) -> None:
+        """De gebruiker vraagt om de lijst: elke fout is een melding."""
+        self._laad(vanzelf=False)
+
+    def _laad(self, vanzelf: bool) -> None:
         """delivery → db_login in een taak; daarna op de hoofdthread de auth-configuratie, en dan het lezen."""
         if not self._ingelogd():
             return
         self._geladen = True
+        self._vanzelf = vanzelf
         self._volgnummer += 1
         volgnummer = self._volgnummer
         self._zet_bezig(True)
@@ -321,8 +351,20 @@ class StijlenTab(QWidget):
             self._laden_mislukt(mislukt)
 
     def _laden_mislukt(self, fout: BaseException | None) -> None:
-        """Eén melding; een lijst die er al stond blijft staan. Zonder fout is de taak afgebroken: geen melding."""
-        if isinstance(fout, stijlopslag.Onbereikbaar):
+        """Eén melding; een lijst die er al stond blijft staan. Zonder fout is de taak afgebroken: geen melding. Ook
+        geen melding als het tabblad vanzelf laadde in een offline kopie en er geen verbinding of sessie is: daar zegt
+        `OFFLINE_REGEL` genoeg, en bij het volgende tonen of het volgende project laadt het tabblad opnieuw."""
+        onbereikbaar = isinstance(fout, stijlopslag.Onbereikbaar)
+        if (
+            fout is not None
+            and self._vanzelf
+            and (onbereikbaar or geen_verbinding(fout))
+            and is_offline(QgsProject.instance())
+        ):
+            self._geladen = False
+            self._klaar_met_laden("")
+            return
+        if onbereikbaar:
             self._klaar_met_laden(ONBEREIKBAAR)
             self._melding(ONBEREIKBAAR)
             return

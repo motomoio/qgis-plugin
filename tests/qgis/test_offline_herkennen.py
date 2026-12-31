@@ -8,9 +8,12 @@ overgeslagen.
 """
 
 import os
+import time
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
-from fakes import json_response
+from fakes import FakeTokens, json_response
 from osgeo import gdal
 from qgis.core import QgsApplication, QgsProject
 from test_herverbinden import (
@@ -24,6 +27,7 @@ from test_offline_project import NIEUWE_NAAM, opzet  # noqa: F401 - fixture
 from test_ongeldige_laag import beheer
 from test_projects_tab import (
     ENTITEITEN,
+    FakeSession,
     pomp,
     stand,
     tabs_sluiten,  # noqa: F401 - autouse: de tabs na elke test sluiten
@@ -32,12 +36,17 @@ from test_projects_tab import Opzet as TabOpzet
 from test_projects_tab import project as catalogusproject
 from test_zet_op import LOGIN, ZetOpRoutes
 
+from motomo import classFactory
+from motomo import plugin as plugin_module
+from motomo.api.client import ApiClient
+from motomo.auth.oauth import Session
 from motomo.core import layers, offline_lezen
 from motomo.core.offline_lezen import is_offline, lees_kopie, offline_lagen, offline_projecten
 from motomo.core.offline_project import LAAG_OVER
-from motomo.core.offline_stand import ACTUEEL, NIET_BESCHIKBAAR, tijd_tekst
+from motomo.core.offline_stand import ACTUEEL, NIET_BESCHIKBAAR, VEROUDERD, tijd_tekst
 from motomo.tasks.offline_kopie import MOTOMO_KOPIE, _gdal_stil
-from motomo.ui.offline_paneel import VERGELEKEN
+from motomo.ui import projects_tab
+from motomo.ui.offline_paneel import NIET_VERGELEKEN, VERGELEKEN
 
 pytestmark = [
     pytest.mark.skipif(not (HOST and WACHTWOORD and BEHEER), reason="geen PostGIS (scripts/ci/postgis-tls.sh)"),
@@ -177,10 +186,15 @@ def test_het_online_project_is_niet_offline(opzet):  # noqa: F811
     assert offline_lagen(opzet.project) == ()
 
 
+def datum_per_laag(project):
+    """Wat het paneel per laag toont zonder vergelijking. Elke tabel heeft haar eigen tijd van kopiëren."""
+    return {laag.naam: f"gekopieerd op {tijd_tekst(laag.kopie.gekopieerd_op)}" for laag in offline_lagen(project)}
+
+
 @pytest.mark.parametrize("gewijzigd", [True, False])
 def test_paneel_van_een_echte_map(geopend, gewijzigd):
     """Uitgelogd: per motomo-laag de datum uit `motomo_kopie`, en het project is er niet door gewijzigd."""
-    project, kopie = QgsProject.instance(), lees_kopie(geopend.paden.gpkg)
+    project = QgsProject.instance()
     project.setDirty(gewijzigd)
 
     o = TabOpzet(ingelogd=False)
@@ -190,9 +204,9 @@ def test_paneel_van_een_echte_map(geopend, gewijzigd):
     boom = o.tab.kopie_paneel.boom
     rijen = [(boom.topLevelItem(i).text(0), boom.topLevelItem(i).text(1)) for i in range(boom.topLevelItemCount())]
     namen = [knoop.name() for knoop in project.layerTreeRoot().findLayers() if knoop.name() != LAAG_OVER]
-    (gekopieerd_op,) = {rij.gekopieerd_op for rij in kopie.values()}
+    datums = datum_per_laag(project)
     assert o.tab.kopie_paneel.isVisible()
-    assert len(rijen) > 1 and rijen == [(naam, f"gekopieerd op {tijd_tekst(gekopieerd_op)}") for naam in namen]
+    assert len(rijen) > 1 and rijen == [(naam, datums[naam]) for naam in namen]
     assert o.meldingen == [] and o.routes.calls == []
     assert project.isDirty() is gewijzigd
 
@@ -200,30 +214,50 @@ def test_paneel_van_een_echte_map(geopend, gewijzigd):
 TABELLEN = ("gemengd", "perceel", "perceel__eigendom", "meetpunt")
 
 
+NIEUWER = "2026-12-30T10:00:00.000Z"
+
+
+def catalogus(**bijgewerkt):
+    """`/entities` met `TABELLEN`; `bijgewerkt` geeft per tabel een andere tijd dan `TOEN`."""
+    return json_response(
+        200,
+        [
+            {
+                **ENTITEITEN[0],
+                "entity": tabel,
+                "table": tabel,
+                "refresh": "monthly",
+                "state": stand(updatedAt=bijgewerkt.get(tabel, TOEN)),
+            }
+            for tabel in TABELLEN
+        ],
+    )
+
+
 @pytest.fixture
-def ingelogd():
-    """Een ingelogd tabblad op de catalogus van `TABELLEN`, met de echte databaselogin en verbinding."""
+def routes():
+    """De dienst van motomo met de catalogus van `TABELLEN` en de echte databaselogin."""
     login = {**LOGIN, "username": "meting", "password": WACHTWOORD, "host": HOST, "database": "klant"}
-    entiteiten = [
-        {**ENTITEITEN[0], "entity": tabel, "table": tabel, "refresh": "monthly", "state": stand(updatedAt=TOEN)}
-        for tabel in TABELLEN
-    ]
-
-    def maak():
-        return TabOpzet(
-            ZetOpRoutes(
-                login=json_response(200, login),
-                projects=json_response(200, [catalogusproject(id=PID, entiteiten=TABELLEN)]),
-                entities=json_response(200, entiteiten),
-            )
-        )
-
-    yield maak
+    yield ZetOpRoutes(
+        login=json_response(200, login),
+        projects=json_response(200, [catalogusproject(id=PID, entiteiten=TABELLEN)]),
+        entities=catalogus(),
+    )
     manager = QgsApplication.authManager()
     manager.removeAuthenticationConfig(manager.authSetting(layers.AUTHCFG_SETTING + "db1", "", False))
 
 
-def test_ingetrokken_leesrecht(opzet, ingelogd):  # noqa: F811
+def standen_in(tab):
+    boom = tab.kopie_paneel.boom
+    return {boom.topLevelItem(i).text(0): boom.topLevelItem(i).text(1) for i in range(boom.topLevelItemCount())}
+
+
+def wacht_tot_vergeleken(tab):
+    pomp(lambda: not tab.bezig and not tab._beheer.taken, 30)
+    assert tab.kopie_paneel.regel.text() == VERGELEKEN
+
+
+def test_ingetrokken_leesrecht(opzet, routes):  # noqa: F811
     opzet.maak(bijgewerkt=lambda: dict.fromkeys(TABELLEN, TOEN))
     project = QgsProject.instance()
     assert project.read(opzet.paden.qgz)
@@ -231,14 +265,13 @@ def test_ingetrokken_leesrecht(opzet, ingelogd):  # noqa: F811
     lagen = {knoop.name() for knoop in project.layerTreeRoot().findLayers()}
 
     def standen(o):
-        pomp(lambda: not o.tab.bezig and not o.tab._beheer.taken, 30)
-        boom = o.tab.kopie_paneel.boom
-        assert o.tab.kopie_paneel.regel.text() == VERGELEKEN and o.meldingen == []
-        return {boom.topLevelItem(i).text(0): boom.topLevelItem(i).text(1) for i in range(boom.topLevelItemCount())}
+        wacht_tot_vergeleken(o.tab)
+        assert o.meldingen == []
+        return standen_in(o.tab)
 
     beheer("REVOKE SELECT ON motomo_data.gemengd FROM meting")
     try:
-        o = ingelogd()
+        o = TabOpzet(routes)
         nu = standen(o)
     finally:
         beheer("GRANT SELECT ON motomo_data.gemengd TO meting")
@@ -253,3 +286,64 @@ def test_ingetrokken_leesrecht(opzet, ingelogd):  # noqa: F811
 
     o.tab.vernieuwen()  # het recht is terug
     assert standen(o) == dict.fromkeys(nu, ACTUEEL)
+
+
+@pytest.fixture
+def plugin(iface, routes, monkeypatch):
+    """De plugin zoals QGIS hem laadt, uitgelogd. Nagemaakt: de dienst (`routes`), de sessie en de berichtenbalk."""
+    meldingen, sessie = [], FakeSession()
+    balk = SimpleNamespace(
+        pushWarning=lambda _titel, tekst: meldingen.append(tekst),
+        pushSuccess=lambda _titel, tekst: meldingen.append(tekst),
+    )
+    iface.messageBar = lambda: balk
+    monkeypatch.setattr(plugin_module, "OAuthSession", lambda *_args: sessie)
+    monkeypatch.setattr(plugin_module, "ApiClient", lambda *_args: ApiClient(routes, FakeTokens("t")))
+    p = classFactory(iface)
+    p.initGui()
+    yield SimpleNamespace(dock=p.dock, sessie=sessie, meldingen=meldingen)
+    p.unload()
+
+
+def test_echte_map_van_begin_tot_eind(opzet, routes, plugin):  # noqa: F811
+    """Een offline map van de kopietaak, geopend in QGIS met de plugin: alles van herkennen tot vergelijken is echt."""
+    opzet.maak(bijgewerkt=lambda: dict.fromkeys(TABELLEN, TOEN))
+    bestanden = [Path(opzet.paden.qgz), Path(opzet.paden.gpkg)]
+    voor = [bestand.read_bytes() for bestand in bestanden]
+    project, dock, tab = QgsProject.instance(), plugin.dock, plugin.dock.projecten
+    assert tab.kopie_paneel.isHidden() and dock.stijlen.offline.isHidden()  # het online project
+
+    # Uitgelogd: het signaal van QGIS is genoeg.
+    assert project.read(opzet.paden.qgz)
+    namen = {knoop.name() for knoop in project.layerTreeRoot().findLayers()} - {LAAG_OVER}
+    assert {"Vlakken", "Lijnen", NIEUWE_NAAM, "Eigendom"} <= namen == set(datum_per_laag(project))
+    assert standen_in(tab) == datum_per_laag(project)
+    assert not tab.kopie_paneel.isHidden() and tab.kopie_paneel.regel.text() == NIET_VERGELEKEN
+    assert not dock.stijlen.offline.isHidden()
+    assert routes.calls == [] and plugin.meldingen == [] and not project.isDirty()
+
+    # Ingelogd: `gemengd` is sinds de kopie bijgewerkt.
+    routes.antwoorden["/entities"] = catalogus(gemengd=NIEUWER)
+    plugin.sessie.huidig = Session("t", time.time() + 3600, "Gemeente Utrecht", "Mila")
+    dock.login.sessie_gewijzigd.emit()
+    wacht_tot_vergeleken(tab)
+    van_gemengd = {"Vlakken", "Lijnen", "Eén vlak"}
+    assert standen_in(tab) == {naam: VEROUDERD if naam in van_gemengd else ACTUEEL for naam in namen}
+    assert not tab.zet_op.isEnabled() and tab.zet_op.toolTip() == projects_tab.OFFLINE_TIP
+    assert not project.isDirty()
+
+    # De bron is gelijk aan de kopie. Een project met wijzigingen houdt die.
+    routes.antwoorden["/entities"] = catalogus()
+    project.setDirty(True)
+    tab.vernieuwen_knop.click()
+    wacht_tot_vergeleken(tab)
+    assert standen_in(tab) == dict.fromkeys(namen, ACTUEEL)
+    assert project.isDirty()
+    assert all(laag.isValid() for laag in project.mapLayers().values())
+
+    project.clear()
+    assert tab.kopie_paneel.isHidden() and dock.stijlen.offline.isHidden()
+    assert tab.zet_op.isEnabled() and tab.zet_op.toolTip() == ""
+    assert plugin.meldingen == []
+    assert [bestand.read_bytes() for bestand in bestanden] == voor
+    assert sorted(os.listdir(opzet.paden.map)) == sorted(bestand.name for bestand in bestanden)
