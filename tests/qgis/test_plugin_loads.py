@@ -132,7 +132,7 @@ def test_een_project_openen_en_sluiten_komt_bij_mijn_projecten_tot_unload(iface,
 
     gezien = []
     monkeypatch.setattr(ProjectsTab, "project_geopend", lambda self: gezien.append("geopend"))
-    monkeypatch.setattr(ProjectsTab, "project_gesloten", lambda self: gezien.append("gesloten"), raising=False)
+    monkeypatch.setattr(ProjectsTab, "project_gesloten", lambda self: gezien.append("gesloten"))
     project, pad = QgsProject.instance(), tmp_path / "leeg.qgz"
     project.clear()
     assert project.write(str(pad))
