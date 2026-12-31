@@ -527,6 +527,7 @@ class ProjectsTab(QWidget):
         self._offline_standen: dict[str, str] | None = None
         self._offline_regel = NIET_VERGELEKEN
         self._kopie_nummer = 0  # telt elke vergelijking die vervalt; een ouder antwoord raakt het paneel niet
+        self._leesrecht_nummer: int | None = None  # het `_kopie_nummer` van de leesrechtcontrole die nu loopt
 
         self.kopie_paneel = OfflinePaneel(self)
         self.uitleg = QLabel(UITLEG, self)
@@ -707,7 +708,9 @@ class ProjectsTab(QWidget):
     def annuleer(self) -> None:
         """Lopende taken afbreken (dock gesloten); een latere terugroep raakt het tabblad niet meer."""
         self._beheer.annuleer()  # een lopende AHN-uitsnede blijft lopen: hij is lang en eenmalig
-        if self.bezig and is_offline(QgsProject.instance()):
+        controle_loopt = self._leesrecht_nummer == self._kopie_nummer
+        self._leesrecht_nummer = None
+        if (self.bezig or controle_loopt) and is_offline(QgsProject.instance()):
             self._ververs_bij_tonen = True  # het paneel zou anders blijven staan zonder te zijn vergeleken
         self._volgnummer += 1
         self._kopie_nummer += 1
@@ -1566,13 +1569,19 @@ class ProjectsTab(QWidget):
         if levering.state == "not-delivering" or not database_id or not tabellen:
             return
         nummer, client = self._kopie_nummer, self._client
+        self._leesrecht_nummer = nummer
 
         def ingehaald() -> bool:
             return nummer != self._kopie_nummer or self._beheer.gesloten
 
+        def einde() -> None:
+            if self._leesrecht_nummer == nummer:  # niet dat van een nieuwere controle
+                self._leesrecht_nummer = None
+
         def daarna(stap: Callable[..., None]) -> Callable[[BaseException | None, object], None]:
             def klaar(fout: BaseException | None, resultaat) -> None:
                 if ingehaald():
+                    einde()
                     return
                 try:
                     if fout is not None:
@@ -1583,6 +1592,7 @@ class ProjectsTab(QWidget):
                         QgsMessageLog.logMessage(
                             f"Leesrecht nagaan: {type(mislukt).__name__}", "motomo", Qgis.MessageLevel.Warning
                         )
+                    einde()
 
             return klaar
 
@@ -1590,6 +1600,7 @@ class ProjectsTab(QWidget):
             # Kan het venster voor het hoofdwachtwoord openen; daarbinnen kan het project of de plugin sluiten.
             authcfg = layers.ensure_db_authcfg(login, database_id)
             if ingehaald():
+                einde()
                 return
             service = tls.service_for(authcfg)
             if service is None:
@@ -1598,8 +1609,12 @@ class ProjectsTab(QWidget):
                 "motomo: leesrechten nagaan",
                 # In een tupel: QgsTask.fromFunction geeft een leeg (onwaar) resultaat niet door.
                 lambda _taak: (leesbaar(tabellen, authcfg, service, login),),
-                daarna(lambda redenen: self._offline_vergelijken(projecten, entiteiten, redenen[0])),
+                daarna(vergelijken),
             )
+
+        def vergelijken(redenen: tuple[Collection[tuple[str, str]]]) -> None:
+            einde()
+            self._offline_vergelijken(projecten, entiteiten, redenen[0])
 
         self._beheer.start(
             "motomo: databaselogin ophalen", lambda _taak: catalog.db_login(client, database_id), daarna(lezen)

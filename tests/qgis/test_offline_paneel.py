@@ -374,21 +374,27 @@ def gevraagd(o, pad):
     return any(url.endswith(pad) for url in o.routes.calls)
 
 
-@pytest.mark.parametrize("leeg", [True, False], ids=["leeg", "het volgende is al offline"])
-def test_antwoord_na_sluiten_van_het_project(offline_open, wacht, leeg):
+@pytest.mark.parametrize("volgende", ["leeg", "online", "offline"])
+def test_antwoord_na_sluiten_van_het_project(offline_open, wacht, volgende):
     o = Opzet(ZetOpRoutes(entities=na(wacht, entiteiten())))
     pomp(lambda: gevraagd(o, "/entities"))
-    if leeg:
+    if volgende != "offline":
         QgsProject.instance().clear()
     o.tab.project_gesloten()
+    if volgende == "online":
+        motomo_laag("Panden")
+        o.tab.project_geopend()
+    assert o.tab.bezig and not gevraagd(o, "/qgis")
     wacht.set()
     wacht_tot_klaar(o)
     assert o.tab.boom.topLevelItemCount() > 0  # de projecten zelf zijn wel geladen
     assert o.tab._offline_standen is None
-    if leeg:
-        assert o.tab.kopie_paneel.isHidden()
-    else:
+    if volgende == "offline":
         assert toont_datums(o)
+    else:
+        assert o.tab.kopie_paneel.isHidden()
+    assert gevraagd(o, "/qgis") is (volgende == "online")  # de gewone zoektocht naar nieuwe lagen
+    assert o.meldingen == [] and DB_URL not in o.routes.calls
 
 
 def test_uitloggen_haalt_de_standen_weg(offline_open):
@@ -439,17 +445,34 @@ def test_een_lopende_zoektocht_naar_nieuwe_lagen_vervalt_als_een_offline_project
     project.clear()
 
 
-@pytest.mark.parametrize("offline", [True, False])
-def test_een_vergelijking_die_het_dichte_dock_afbrak_begint_bij_het_tonen_opnieuw(offline_open, wacht, offline):
+@pytest.mark.parametrize(
+    ("offline", "waar"),
+    [(True, "/entities"), (False, "/entities"), (True, "leesbaar")],
+    ids=["catalogus", "gewoon project", "leesrecht"],
+)
+def test_een_vergelijking_die_het_dichte_dock_afbrak_begint_bij_het_tonen_opnieuw(
+    offline_open, monkeypatch, wacht, offline, waar
+):
     o = vergeleken()
     if not offline:
         QgsProject.instance().clear()
-    antwoord = o.routes.antwoorden["/entities"]
-    o.routes.antwoorden["/entities"] = na(wacht, antwoord)
+    antwoord, bezig = o.routes.antwoorden["/entities"], threading.Event()
+
+    def lees(*_args):
+        bezig.set()
+        assert wacht.wait(10)
+        return {}
+
+    if waar == "leesbaar":
+        monkeypatch.setattr(projects_tab, "leesbaar", lees)
+    else:
+        o.routes.antwoorden["/entities"] = na(wacht, antwoord)
     o.tab.project_geopend()
     if not offline:
         o.tab.vernieuwen()
-    assert o.tab.bezig
+    if waar == "leesbaar":
+        pomp(bezig.is_set)
+    assert o.tab.bezig is (waar != "leesbaar")  # de catalogus is dan al binnen
     o.tab.annuleer()
     wacht.set()
     pomp(lambda: not o.tab._beheer.taken)
@@ -459,7 +482,7 @@ def test_een_vergelijking_die_het_dichte_dock_afbrak_begint_bij_het_tonen_opnieu
     assert o.tab.bezig is offline  # in een gewoon project staat de lijst er nog
     wacht_tot_klaar(o)
     if offline:
-        assert rijen(o.tab.kopie_paneel) == STANDEN
+        assert rijen(o.tab.kopie_paneel) == STANDEN and o.tab.kopie_paneel.regel.text() == op.VERGELEKEN
 
     o.tab.annuleer()  # er liep niets
     o.tab.ververs_als_nodig()
@@ -637,6 +660,10 @@ def test_controle_mislukt(offline_open, monkeypatch, logboek, waar, fout):
     soort = "KopieFout" if fout is None else type(fout).__name__
     assert [regel for regel in logboek if soort in regel]
     assert not [regel for regel in logboek if GEHEIM in regel]
+
+    o.tab.annuleer()  # de controle is klaar, ook al mislukte ze: er is niets afgebroken
+    o.tab.ververs_als_nodig()
+    assert not o.tab.bezig
 
 
 @pytest.mark.parametrize(
