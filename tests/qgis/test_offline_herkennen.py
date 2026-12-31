@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Een echte offline map openen en `motomo_kopie` teruglezen (motomoio/core#4839).
 
-De map komt uit de kopietaak en `schrijf_offline_project`, tegen een echte PostGIS met TLS. Draait met dezelfde database
+De map komt uit de kopietaak en `schrijf_offline_project`, tegen een echte PostGIS met TLS; daar wordt ook nagegaan
+of de login de tabellen nog mag lezen. Draait met dezelfde database
 als test_herverbinden.py (CI-job `herverbinden`, `scripts/ci/postgis-tls.sh`); zonder die omgeving wordt de module
 overgeslagen.
 """
@@ -9,23 +10,34 @@ overgeslagen.
 import os
 
 import pytest
+from fakes import json_response
 from osgeo import gdal
-from qgis.core import QgsProject
+from qgis.core import QgsApplication, QgsProject
 from test_herverbinden import (
     BEHEER,
     HOST,
+    PID,
     WACHTWOORD,
     opgezet,  # noqa: F401 - fixture, voor `opzet`
 )
-from test_offline_project import opzet  # noqa: F401 - fixture
+from test_offline_project import NIEUWE_NAAM, opzet  # noqa: F401 - fixture
+from test_ongeldige_laag import beheer
+from test_projects_tab import (
+    ENTITEITEN,
+    pomp,
+    stand,
+    tabs_sluiten,  # noqa: F401 - autouse: de tabs na elke test sluiten
+)
 from test_projects_tab import Opzet as TabOpzet
-from test_projects_tab import tabs_sluiten  # noqa: F401 - autouse: de tabs na elke test sluiten
+from test_projects_tab import project as catalogusproject
+from test_zet_op import LOGIN, ZetOpRoutes
 
 from motomo.core import layers, offline_lezen
 from motomo.core.offline_lezen import is_offline, lees_kopie, offline_lagen, offline_projecten
 from motomo.core.offline_project import LAAG_OVER
-from motomo.core.offline_stand import tijd_tekst
+from motomo.core.offline_stand import ACTUEEL, NIET_BESCHIKBAAR, tijd_tekst
 from motomo.tasks.offline_kopie import MOTOMO_KOPIE, _gdal_stil
+from motomo.ui.offline_paneel import VERGELEKEN
 
 pytestmark = [
     pytest.mark.skipif(not (HOST and WACHTWOORD and BEHEER), reason="geen PostGIS (scripts/ci/postgis-tls.sh)"),
@@ -183,3 +195,61 @@ def test_paneel_van_een_echte_map(geopend, gewijzigd):
     assert len(rijen) > 1 and rijen == [(naam, f"gekopieerd op {tijd_tekst(gekopieerd_op)}") for naam in namen]
     assert o.meldingen == [] and o.routes.calls == []
     assert project.isDirty() is gewijzigd
+
+
+TABELLEN = ("gemengd", "perceel", "perceel__eigendom", "meetpunt")
+
+
+@pytest.fixture
+def ingelogd():
+    """Een ingelogd tabblad op de catalogus van `TABELLEN`, met de echte databaselogin en verbinding."""
+    login = {**LOGIN, "username": "meting", "password": WACHTWOORD, "host": HOST, "database": "klant"}
+    entiteiten = [
+        {**ENTITEITEN[0], "entity": tabel, "table": tabel, "refresh": "monthly", "state": stand(updatedAt=TOEN)}
+        for tabel in TABELLEN
+    ]
+
+    def maak():
+        return TabOpzet(
+            ZetOpRoutes(
+                login=json_response(200, login),
+                projects=json_response(200, [catalogusproject(id=PID, entiteiten=TABELLEN)]),
+                entities=json_response(200, entiteiten),
+            )
+        )
+
+    yield maak
+    manager = QgsApplication.authManager()
+    manager.removeAuthenticationConfig(manager.authSetting(layers.AUTHCFG_SETTING + "db1", "", False))
+
+
+def test_ingetrokken_leesrecht(opzet, ingelogd):  # noqa: F811
+    opzet.maak(bijgewerkt=lambda: dict.fromkeys(TABELLEN, TOEN))
+    project = QgsProject.instance()
+    assert project.read(opzet.paden.qgz)
+    project.setDirty(False)
+    lagen = {knoop.name() for knoop in project.layerTreeRoot().findLayers()}
+
+    def standen(o):
+        pomp(lambda: not o.tab.bezig and not o.tab._beheer.taken, 30)
+        boom = o.tab.kopie_paneel.boom
+        assert o.tab.kopie_paneel.regel.text() == VERGELEKEN and o.meldingen == []
+        return {boom.topLevelItem(i).text(0): boom.topLevelItem(i).text(1) for i in range(boom.topLevelItemCount())}
+
+    beheer("REVOKE SELECT ON motomo_data.gemengd FROM meting")
+    try:
+        o = ingelogd()
+        nu = standen(o)
+    finally:
+        beheer("GRANT SELECT ON motomo_data.gemengd TO meting")
+    assert set(nu) == lagen - {LAAG_OVER}
+    van_gemengd = {"Vlakken", "Lijnen", "Eén vlak"}
+    assert NIEUWE_NAAM in nu
+    assert nu == {naam: NIET_BESCHIKBAAR if naam in van_gemengd else ACTUEEL for naam in nu}
+    # De kopie zelf blijft staan en werkt.
+    assert {knoop.name() for knoop in project.layerTreeRoot().findLayers()} == lagen
+    assert all(laag.isValid() for laag in project.mapLayers().values())
+    assert not project.isDirty()
+
+    o.tab.vernieuwen()  # het recht is terug
+    assert standen(o) == dict.fromkeys(nu, ACTUEEL)

@@ -1,26 +1,28 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Het paneel "Offline kopie" in Mijn projecten, zonder en met sessie (motomoio/core#4839). Zonder database:
-`offline_lagen` is hier nagemaakt; het teruglezen van een echte map staat in test_offline_herkennen.py."""
+`offline_lagen` en `leesbaar` zijn hier nagemaakt; een echte map en een ingetrokken leesrecht staan in
+test_offline_herkennen.py."""
 
 import json
 import threading
 
 import pytest
 from fakes import FakeTokens, json_response
-from qgis.core import QgsProject, QgsVectorLayer
+from qgis.core import QgsApplication, QgsProject, QgsVectorLayer
 from qgis.PyQt.QtCore import QCoreApplication
 from test_projects_tab import (
     ENTITEITEN,
     PID,
     Opzet,
-    Routes,
     pomp,
     tabs_sluiten,  # noqa: F401 - autouse: de tabs na elke test sluiten
 )
-from test_zet_op import ZetOpRoutes
+from test_zet_op import DB_URL, LOGIN, ZetOpRoutes
 
+from motomo.api.catalog import NO_DB_LOGIN
 from motomo.api.errors import ApiError, NotLoggedIn
-from motomo.core import layers
+from motomo.core import layers, stijlopslag
+from motomo.core.offline_inventaris import REDEN_BESTAAT_NIET, REDEN_GEEN_LEESRECHT
 from motomo.core.offline_project import EIGENSCHAP
 from motomo.core.offline_stand import (
     ACTUEEL,
@@ -86,7 +88,8 @@ def motomo_laag(naam):
 
 @pytest.fixture
 def offline_open(monkeypatch):
-    """Een offline kopie als het open project, met vier lagen. `offline_lagen` geeft de lagen die er nog in staan."""
+    """Een offline kopie als het open project, met vier lagen. `offline_lagen` geeft de lagen die er nog in staan, en
+    de login mag elke tabel nog lezen."""
     project = QgsProject.instance()
     project.clear()
     lagen = []
@@ -97,6 +100,9 @@ def offline_open(monkeypatch):
     monkeypatch.setattr(
         projects_tab, "offline_lagen", lambda project: tuple(la for la in lagen if project.mapLayer(la.laag_id))
     )
+    monkeypatch.setattr(projects_tab.layers, "ensure_db_authcfg", lambda login, database_id: "cfg0001")
+    monkeypatch.setattr(projects_tab.tls, "service_for", lambda authcfg: "motomo-cfg0001")
+    monkeypatch.setattr(projects_tab, "leesbaar", lambda tabellen, authcfg, service, login: {})
     yield lagen
     project.clear()
 
@@ -210,7 +216,7 @@ def test_een_laag_weghalen_werkt_de_rijen_bij_ook_uitgelogd(offline_open):
 
 
 def test_met_sessie_staat_het_paneel_boven_de_boom(offline_open):
-    o = Opzet()
+    o = Opzet(ZetOpRoutes())
     o.laad()
     assert not o.tab.kopie_paneel.isHidden() and not o.tab.boom.isHidden()
     QgsProject.instance().removeMapLayer(offline_open[0].laag_id)
@@ -240,17 +246,22 @@ def entiteiten(perceel="2026-12-20T08:00:00Z"):
 
 
 def vergeleken(**antwoorden):
-    """Een ingelogd tabblad dat klaar is met laden."""
+    """Een ingelogd tabblad dat klaar is met laden, vergelijken en het nagaan van de leesrechten."""
     antwoorden.setdefault("entities", entiteiten())
-    o = Opzet(Routes(**antwoorden))
-    pomp(lambda: not o.tab.bezig)
+    o = Opzet(ZetOpRoutes(**antwoorden))
+    wacht_tot_klaar(o)
     return o
+
+
+def wacht_tot_klaar(o):
+    """De volgende taak start in de terugroep van de vorige: zonder taken is alles klaar."""
+    pomp(lambda: not o.tab.bezig and not o.tab._beheer.taken)
 
 
 def ververs(o):
     o.tab.vernieuwen_knop.click()
     assert o.tab.bezig
-    pomp(lambda: not o.tab.bezig)
+    wacht_tot_klaar(o)
 
 
 def toont_datums(o, regel=op.NIET_VERGELEKEN):
@@ -268,7 +279,7 @@ def test_met_sessie_per_laag_de_stand(offline_open):
     QgsProject.instance().setDirty(False)
     o.tab.project_geopend()
     assert toont_datums(o) and o.tab.bezig  # eerst de datums, de vergelijking loopt
-    pomp(lambda: not o.tab.bezig)
+    wacht_tot_klaar(o)
     paneel = o.tab.kopie_paneel
     assert rijen(paneel) == STANDEN
     assert paneel.regel.text() == op.VERGELEKEN == "Vergeleken met motomo."
@@ -363,13 +374,13 @@ def gevraagd(o, pad):
 
 @pytest.mark.parametrize("leeg", [True, False], ids=["leeg", "het volgende is al offline"])
 def test_antwoord_na_sluiten_van_het_project(offline_open, wacht, leeg):
-    o = Opzet(Routes(entities=na(wacht, entiteiten())))
+    o = Opzet(ZetOpRoutes(entities=na(wacht, entiteiten())))
     pomp(lambda: gevraagd(o, "/entities"))
     if leeg:
         QgsProject.instance().clear()
     o.tab.project_gesloten()
     wacht.set()
-    pomp(lambda: not o.tab.bezig)
+    wacht_tot_klaar(o)
     assert o.tab.boom.topLevelItemCount() > 0  # de projecten zelf zijn wel geladen
     assert o.tab._offline_standen is None
     if leeg:
@@ -387,12 +398,12 @@ def test_uitloggen_haalt_de_standen_weg(offline_open):
 
 
 def test_inloggen_vergelijkt(offline_open):
-    o = Opzet(Routes(entities=entiteiten()), ingelogd=False)
+    o = Opzet(ZetOpRoutes(entities=entiteiten()), ingelogd=False)
     o.tab.project_geopend()
     assert toont_datums(o) and o.routes.calls == []
     o.ingelogd = True
     o.tab.sessie_bijgewerkt()
-    pomp(lambda: not o.tab.bezig)
+    wacht_tot_klaar(o)
     assert rijen(o.tab.kopie_paneel) == STANDEN
 
 
@@ -404,7 +415,7 @@ def test_offline_zoekt_niet_naar_nieuwe_lagen(offline_open):
     o = Opzet(ZetOpRoutes(entities=entiteiten()))
     o.laad()
     o.tab.project_geopend()
-    pomp(lambda: not o.tab.bezig)
+    wacht_tot_klaar(o)
     assert rijen(o.tab.kopie_paneel) == STANDEN
     assert geen_nieuwe_lagen(o) and not gevraagd(o, "/qgis")
 
@@ -421,6 +432,164 @@ def test_een_lopende_zoektocht_naar_nieuwe_lagen_vervalt_als_een_offline_project
     zet_projecten(PID)
     o.tab.project_geopend()
     wacht.set()
-    pomp(lambda: not o.tab.bezig and not o.tab._beheer.taken)
+    wacht_tot_klaar(o)
     assert geen_nieuwe_lagen(o)
     project.clear()
+
+
+# -- mag het lid de tabellen nog lezen? ------------------------------------------------------------------
+
+GEHEIM = "geheim"
+
+
+@pytest.fixture
+def logboek():
+    regels = []
+
+    def ontvang(tekst, _tag, _niveau):
+        regels.append(tekst)
+
+    QgsApplication.messageLog().messageReceived.connect(ontvang)
+    yield regels
+    QgsApplication.messageLog().messageReceived.disconnect(ontvang)
+
+
+def toont_catalogus_zonder_leesrecht(o):
+    """De standen uit de catalogus staan er, met de regel dat het leesrecht niet is nagegaan."""
+    return rijen(o.tab.kopie_paneel) == STANDEN and o.tab.kopie_paneel.regel.text() == op.LEESRECHT_ONBEKEND
+
+
+@pytest.mark.parametrize("reden", [REDEN_GEEN_LEESRECHT, REDEN_BESTAAT_NIET])
+def test_onleesbare_tabel_is_niet_beschikbaar(offline_open, monkeypatch, reden):
+    tweede = motomo_laag("Percelen op naam")  # een tweede laag op hetzelfde paar
+    offline_open.append(offline_laag(tweede.id(), "Percelen op naam", VROEG, tabel="perceel"))
+    aanroepen = []
+
+    def nep(tabellen, authcfg, service, login):
+        aanroepen.append((threading.current_thread(), tabellen, authcfg, service, login))
+        return {("perceel", "geometrie"): reden}
+
+    monkeypatch.setattr(projects_tab, "leesbaar", nep)
+    o = vergeleken()
+
+    weg = "bron niet meer beschikbaar"
+    assert rijen(o.tab.kopie_paneel) == [
+        STANDEN[0],
+        ("Percelen", weg),
+        *STANDEN[2:],
+        ("Percelen op naam", weg),
+    ]
+    assert o.tab.kopie_paneel.regel.text() == op.VERGELEKEN and o.meldingen == []
+    ((thread, tabellen, authcfg, service, login),) = aanroepen
+    assert thread is not threading.main_thread()
+    assert [(b.tabel, b.geometriekolom, b.gpkg_tabel) for b in tabellen] == [
+        (tabel, "geometrie", tabel) for tabel in ("pand", "perceel", "drone", "weg")
+    ]
+    assert (authcfg, service) == ("cfg0001", "motomo-cfg0001")
+    assert (login.username, login.database) == (LOGIN["username"], LOGIN["database"])
+
+
+@pytest.mark.parametrize(
+    ("waar", "fout"),
+    [
+        ("leesbaar", stijlopslag.Onbereikbaar(GEHEIM)),
+        ("leesbaar", stijlopslag.AndereLogin(GEHEIM)),
+        ("leesbaar", RuntimeError(f"password={GEHEIM}")),
+        ("hoofdwachtwoord", layers.AuthStoreError(GEHEIM)),
+        ("login", ApiError(404, NO_DB_LOGIN, GEHEIM)),
+        ("service", None),
+    ],
+    ids=["onbereikbaar", "andere login", "onverwacht", "geen hoofdwachtwoord", "geen databaselogin", "geen service"],
+)
+def test_controle_mislukt(offline_open, monkeypatch, logboek, waar, fout):
+    def gooi(*_args):
+        raise fout
+
+    routes = ZetOpRoutes(entities=entiteiten())
+    if waar == "leesbaar":
+        monkeypatch.setattr(projects_tab, "leesbaar", gooi)
+    elif waar == "hoofdwachtwoord":
+        monkeypatch.setattr(projects_tab.layers, "ensure_db_authcfg", gooi)
+    elif waar == "login":
+        routes.login = json_response(404, {"statusCode": 404, "code": fout.code, "message": GEHEIM})
+    else:
+        monkeypatch.setattr(projects_tab.tls, "service_for", lambda authcfg: None)
+    o = Opzet(routes)
+    wacht_tot_klaar(o)
+
+    assert toont_catalogus_zonder_leesrecht(o) and o.meldingen == []
+    soort = "KopieFout" if fout is None else type(fout).__name__
+    assert [regel for regel in logboek if soort in regel]
+    assert not [regel for regel in logboek if GEHEIM in regel]
+
+
+@pytest.mark.parametrize(
+    "levering", [{"state": "not-delivering", "reason": "no-right"}, {"state": "not-delivering", "databaseId": "db1"}]
+)
+def test_zonder_levering_geen_controle(offline_open, levering):
+    o = vergeleken(delivery=json_response(200, levering))
+    assert toont_catalogus_zonder_leesrecht(o) and o.meldingen == []
+    assert DB_URL not in o.routes.calls
+
+
+def test_andere_organisatie_geen_controle(offline_open):
+    zet_projecten("6f1c1d6a-0000-4000-8000-00000000000a")
+    o = vergeleken()
+    assert toont_datums(o, op.ANDERE_ORGANISATIE) and DB_URL not in o.routes.calls
+
+
+def test_zonder_leesbare_kopie_geen_controle(offline_open):
+    offline_open[:] = [OfflineLaag(laag.laag_id, laag.naam, None) for laag in offline_open]
+    o = vergeleken()
+    assert o.tab.kopie_paneel.regel.text() == op.KOPIE_ONLEESBAAR and DB_URL not in o.routes.calls
+
+
+@pytest.mark.parametrize("waar", ["login", "hoofdwachtwoord", "leesbaar"])
+def test_project_dicht_tijdens_de_controle(offline_open, monkeypatch, wacht, waar):
+    """Er gaat een andere offline kopie open; het antwoord hoort bij de vorige."""
+    routes, bezig, gelezen = ZetOpRoutes(entities=entiteiten()), threading.Event(), []
+
+    def houd_vast(antwoord):
+        bezig.set()
+        assert wacht.wait(10)
+        return antwoord
+
+    def lees(*_args):
+        gelezen.append(1)
+        return houd_vast({}) if waar == "leesbaar" else {}
+
+    monkeypatch.setattr(projects_tab, "leesbaar", lees)
+    if waar == "login":
+        login = routes.login
+        routes.login = lambda: houd_vast(login)
+    o = Opzet(routes)
+    if waar == "hoofdwachtwoord":  # het venster draait een eigen lus: het project kan intussen dichtgaan
+
+        def vraag(_login, _database_id):
+            o.tab.project_gesloten()
+            return "cfg0001"
+
+        monkeypatch.setattr(projects_tab.layers, "ensure_db_authcfg", vraag)
+    else:
+        pomp(bezig.is_set)
+        assert not o.tab.bezig and toont_catalogus_zonder_leesrecht(o)  # de vergelijking staat er meteen
+        o.tab.project_gesloten()
+    wacht.set()
+    wacht_tot_klaar(o)
+    assert toont_datums(o) and o.meldingen == []
+    assert len(gelezen) == (1 if waar == "leesbaar" else 0)
+
+
+def test_tabblad_dicht_tijdens_het_hoofdwachtwoord(offline_open, monkeypatch, logboek):
+    o = Opzet(ZetOpRoutes(entities=entiteiten()))
+    gevraagd_om = []
+
+    def vraag(_login, _database_id):
+        gevraagd_om.append(1)
+        o.tab.sluit()
+        return "cfg0001"
+
+    monkeypatch.setattr(projects_tab.layers, "ensure_db_authcfg", vraag)
+    monkeypatch.setattr(projects_tab, "leesbaar", lambda *_args: pytest.fail("leest na het sluiten"))
+    pomp(lambda: gevraagd_om and not o.tab._beheer.taken)
+    assert logboek == [] and o.meldingen == []

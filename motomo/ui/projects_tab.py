@@ -15,9 +15,10 @@ nagaan, het overzicht van offline_venster.py, de kopietaak (tasks/offline_kopie.
 
 Is het geopende QGIS-project zelf zo'n offline map (#4839), dan staat bovenaan het paneel van offline_paneel.py, ook
 zonder sessie. Met sessie vergelijkt `vernieuwen` de kopie met de catalogus; lukt dat niet, dan staan er alleen datums
-en komt er over de verbinding geen melding. De namen hiervan: `kopie_paneel`, `_kopie_nummer`, `_offline_standen`,
-`_offline_regel`, `_offline_bijwerken`, `_offline_vergelijken` en `_offline_terugzetten`; alle andere `offline`-namen
-zijn van "Maak offline map…"."""
+en komt er over de verbinding geen melding. Daarna vraagt `_leesrecht_controleren` de database welke tabellen het lid
+nog mag lezen: de catalogus noemt ook tabellen die dat niet mag. De namen hiervan: `kopie_paneel`, `_kopie_nummer`,
+`_offline_standen`, `_offline_regel`, `_offline_bijwerken`, `_offline_vergelijken`, `_leesrecht_controleren` en
+`_offline_terugzetten`; alle andere `offline`-namen zijn van "Maak offline map…"."""
 
 from __future__ import annotations
 
@@ -68,11 +69,11 @@ from ..core import layers, loskoppelen, stijlopslag, tls
 from ..core import nieuw_project as np
 from ..core.fill_state import fill_label, klare_tabellen
 from ..core.geometry import geojson_to_wkt
-from ..core.offline_inventaris import Inventaris, NietMee, heeft_motomo_lagen, inventaris, zonder
-from ..core.offline_kopie import Paden, paden
+from ..core.offline_inventaris import Brontabel, Inventaris, NietMee, heeft_motomo_lagen, inventaris, zonder
+from ..core.offline_kopie import Paden, gpkg_tabel, paden
 from ..core.offline_lezen import is_offline, offline_lagen, offline_projecten
 from ..core.offline_project import schrijf_offline_project
-from ..core.offline_stand import bronnen_nu, standen
+from ..core.offline_stand import OfflineLaag, bronnen_nu, standen
 from ..tasks.ahn import MAP_ONTBREEKT, AhnTask, UitsnedeFout, laagnaam
 from ..tasks.offline_kopie import Gekopieerd, KopieFout, OfflineKopieTask, leesbaar, ruim_map_op
 from . import offline_venster as ov
@@ -83,7 +84,7 @@ from .gebied_aanpassen_venster import open_venster as open_gebied_venster
 from .gebied_zoeker import Zoeken
 from .login_panel import open_url_in_browser
 from .nieuw_project_venster import NieuwProjectVenster, open_venster
-from .offline_paneel import ANDERE_ORGANISATIE, NIET_VERGELEKEN, VERGELEKEN, OfflinePaneel
+from .offline_paneel import ANDERE_ORGANISATIE, LEESRECHT_ONBEKEND, NIET_VERGELEKEN, VERGELEKEN, OfflinePaneel
 from .schrijven import SchrijfActie, vraag_in_venster
 from .taken import TaakBeheer, afgeschermd
 
@@ -768,7 +769,8 @@ class ProjectsTab(QWidget):
         if not offline:
             self._controleer()
         elif kopie_nummer == self._kopie_nummer:
-            self._offline_vergelijken(projecten, entiteiten)
+            if self._offline_vergelijken(projecten, entiteiten):
+                self._leesrecht_controleren(projecten, entiteiten, levering)
 
     # -- weergave ----------------------------------------------------------------------------------------
 
@@ -1517,20 +1519,70 @@ class ProjectsTab(QWidget):
         self,
         projecten: Iterable[Project],
         entiteiten: Iterable[Entity],
-        onleesbaar: Collection[tuple[str, str]] = (),
+        onleesbaar: Collection[tuple[str, str]] | None = None,
     ) -> bool:
         """Zet per laag de stand van de kopie tegenover de catalogus van nu; True als er is vergeleken. Kent de
         organisatie geen enkel project van de kopie, dan zegt haar catalogus er niets over. Zijn de projecten van de
-        kopie onbekend, dan wordt er wel vergeleken. `onleesbaar`: paren (brontabel, geometriekolom)."""
+        kopie onbekend, dan wordt er wel vergeleken. `onleesbaar`: paren (brontabel, geometriekolom); None als dat
+        niet is nagegaan, en dan zegt het paneel dat."""
         project = QgsProject.instance()
         van_kopie = {pid for pid, _naam in offline_projecten(project) or ()}
         if van_kopie and van_kopie.isdisjoint(p.id for p in projecten):
             self._offline_standen, self._offline_regel = None, ANDERE_ORGANISATIE
         else:
-            self._offline_standen = standen(offline_lagen(project), bronnen_nu(entiteiten), onleesbaar)
-            self._offline_regel = VERGELEKEN
+            self._offline_standen = standen(offline_lagen(project), bronnen_nu(entiteiten), onleesbaar or ())
+            self._offline_regel = LEESRECHT_ONBEKEND if onleesbaar is None else VERGELEKEN
         self._offline_bijwerken()
         return self._offline_standen is not None
+
+    def _leesrecht_controleren(
+        self, projecten: Iterable[Project], entiteiten: Iterable[Entity], levering: Delivery
+    ) -> None:
+        """Na de vergelijking: vraagt de database welke tabellen van de kopie het lid nog mag lezen en vergelijkt dan
+        opnieuw. Lukt dat niet, dan blijft de vergelijking met de catalogus staan, zonder melding."""
+        database_id = levering.database_id
+        tabellen = brontabellen(offline_lagen(QgsProject.instance()))
+        if levering.state == "not-delivering" or not database_id or not tabellen:
+            return
+        nummer, client = self._kopie_nummer, self._client
+
+        def ingehaald() -> bool:
+            return nummer != self._kopie_nummer or self._beheer.gesloten
+
+        def daarna(stap: Callable[..., None]) -> Callable[[BaseException | None, object], None]:
+            def klaar(fout: BaseException | None, resultaat) -> None:
+                if ingehaald():
+                    return
+                try:
+                    if fout is not None:
+                        raise fout
+                    stap(resultaat)
+                except Exception as mislukt:  # noqa: BLE001 - alleen de soort fout: de tekst kan het wachtwoord bevatten
+                    if not ingehaald():
+                        QgsMessageLog.logMessage(
+                            f"Leesrecht nagaan: {type(mislukt).__name__}", "motomo", Qgis.MessageLevel.Warning
+                        )
+
+            return klaar
+
+        def lezen(login: catalog.DbLogin) -> None:
+            # Kan het venster voor het hoofdwachtwoord openen; daarbinnen kan het project of de plugin sluiten.
+            authcfg = layers.ensure_db_authcfg(login, database_id)
+            if ingehaald():
+                return
+            service = tls.service_for(authcfg)
+            if service is None:
+                raise KopieFout(ov.GEEN_SERVICE)
+            self._beheer.start(
+                "motomo: leesrechten nagaan",
+                # In een tupel: QgsTask.fromFunction geeft een leeg (onwaar) resultaat niet door.
+                lambda _taak: (leesbaar(tabellen, authcfg, service, login),),
+                daarna(lambda redenen: self._offline_vergelijken(projecten, entiteiten, redenen[0])),
+            )
+
+        self._beheer.start(
+            "motomo: databaselogin ophalen", lambda _taak: catalog.db_login(client, database_id), daarna(lezen)
+        )
 
     def _controleer(self) -> None:
         """Haalt het .qgz op van elk project dat in het open QGIS-project staat en telt de nieuwe lagen; voegt niets
@@ -2147,6 +2199,18 @@ def bijgewerkt_per_tabel(client: ApiClient) -> dict[str, str | None]:
         return {}
     delen = [deel for entiteit in entiteiten for deel in (entiteit, *entiteit.aspects)]
     return {deel.table: deel.state.updated_at for deel in delen if deel.table and deel.state}
+
+
+def brontabellen(lagen: Iterable[OfflineLaag]) -> tuple[Brontabel, ...]:
+    """De tabellen waar deze offline lagen uit zijn gekopieerd: één per paar (brontabel, geometriekolom)."""
+    paren: dict[tuple[str, str], list[str]] = {}
+    for laag in lagen:
+        if laag.kopie is not None:
+            paren.setdefault((laag.kopie.brontabel, laag.kopie.geometriekolom), []).append(laag.laag_id)
+    return tuple(
+        Brontabel(tabel, kolom, gpkg_tabel(tabel, kolom), None, tuple(laag_ids))
+        for (tabel, kolom), laag_ids in paren.items()
+    )
 
 
 def eigen_gebiedslaag(project_id: str) -> QgsVectorLayer | None:

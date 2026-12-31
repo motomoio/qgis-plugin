@@ -17,6 +17,7 @@ NIET_VERGELEKEN = (
     "Je ziet wanneer elke laag is gekopieerd. Met een sessie en verbinding zie je ook of de bron nieuwer is."
 )
 VERGELEKEN = "Vergeleken met motomo."
+LEESRECHT_ONBEKEND = "Vergeleken met motomo. Of je de tabellen nog mag lezen, is niet gecontroleerd."
 ANDERE_ORGANISATIE = "Niet vergeleken: de organisatie waarmee je bent ingelogd kent de projecten van deze kopie niet."
 KOPIE_ONLEESBAAR = "Het GeoPackage van deze kopie is niet te lezen. Staat het nog naast het project?"
 GEEN_LAGEN = "In dit project staan geen lagen van motomo meer."
