@@ -74,6 +74,7 @@ class Entity:
     project_ids: tuple[str, ...]
     source: str | None = None  # de titel van de bron
     refresh: str | None = None  # als bij Aspect (REFRESH_VALUES, stack/lib/dataset/src/org-catalog.ts)
+    uitsnedes: bool = False  # er is een uitsnede met een eigen ritme gekozen; `state.updated_at` telt die niet mee
 
 
 @dataclass(frozen=True)
@@ -494,4 +495,5 @@ def _entity(item: Any) -> Entity | None:
         project_ids=_teksten(item.get("projectIds")),
         source=_tekst(bron.get("title")) if isinstance(bron, dict) else None,
         refresh=_tekst(item.get("refresh")),
+        uitsnedes=bool(item.get("cuts")),  # afwezig als er geen gekozen zijn
     )

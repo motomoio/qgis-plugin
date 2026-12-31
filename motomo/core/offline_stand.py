@@ -43,12 +43,17 @@ class OfflineLaag:
 class BronNu:
     bijgewerkt: str | None
     direct: bool
+    uitsnedes: bool = False  # er laden ook uitsnedes in deze tabel, op een eigen ritme dat `bijgewerkt` niet meetelt
 
 
 def bronnen_nu(entiteiten: Iterable[Entity]) -> dict[str, BronNu]:
     """Per tabel van de entiteiten en hun aspecten: hoe de catalogus er nu voor staat."""
     return {
-        deel.table: BronNu(deel.state.updated_at if deel.state else None, deel.refresh == "direct")
+        deel.table: BronNu(
+            deel.state.updated_at if deel.state else None,
+            deel.refresh == "direct",
+            isinstance(deel, Entity) and deel.uitsnedes,  # een aspect heeft een eigen tabel, zonder uitsnedes
+        )
         for entiteit in entiteiten
         for deel in (entiteit, *entiteit.aspects)
         if deel.table
@@ -77,7 +82,9 @@ def vergelijk(kopie: Kopie | None, nu: BronNu | None, leesbaar: bool = True) -> 
     toen, thans = _tijdstip(kopie.bron_bijgewerkt), _tijdstip(nu.bijgewerkt)
     if toen is None or thans is None or thans < toen:
         return ONBEKEND
-    return ACTUEEL if thans == toen else VEROUDERD
+    if thans > toen:
+        return VEROUDERD
+    return ONBEKEND if nu.uitsnedes else ACTUEEL
 
 
 def standen(

@@ -32,8 +32,8 @@ def kopie(bijgewerkt=T1, tabel="pand", kolom="geometrie"):
     return Kopie(tabel, kolom, "2026-12-30T12:00:00Z", bijgewerkt, 5)
 
 
-def nu(bijgewerkt=T1, direct=False):
-    return BronNu(bijgewerkt, direct)
+def nu(bijgewerkt=T1, direct=False, uitsnedes=False):
+    return BronNu(bijgewerkt, direct, uitsnedes)
 
 
 def test_vergelijk():
@@ -61,6 +61,22 @@ def test_zonder_twee_bruikbare_tijdstempels_is_het_onbekend(in_kopie, van_nu):
 def test_direct_is_een_momentopname_en_nooit_verouderd():
     for in_kopie, van_nu in ((T1, T2), (T1, T1), (None, T2), (T1, None)):
         assert vergelijk(kopie(in_kopie), nu(van_nu, direct=True)) == MOMENTOPNAME
+
+
+def test_met_uitsnedes_nooit_actueel():
+    """Een uitsnede laadt op haar eigen ritme in de tabel van de entiteit; `updatedAt` telt dat niet mee."""
+    assert vergelijk(kopie(), nu(T1, uitsnedes=True)) == ONBEKEND
+    assert vergelijk(kopie(), nu(T2, uitsnedes=True)) == VEROUDERD
+    assert vergelijk(kopie(), nu(T1, direct=True, uitsnedes=True)) == MOMENTOPNAME
+    assert vergelijk(kopie(), nu(T1, uitsnedes=True), leesbaar=False) == NIET_BESCHIKBAAR
+
+
+def test_uitsnedes_gelden_voor_de_tabel_van_de_entiteit_en_niet_voor_haar_aspecten():
+    stand = TableState(filled=True, updated_at=T1, rows=1, failed=False)
+    gebruik = Aspect("gebruik", None, "pand__gebruik", stand, refresh="monthly")
+    pand = Entity("pand", None, None, "pand", stand, (gebruik,), (), refresh="monthly", uitsnedes=True)
+    lagen = [OfflineLaag("a", "A", kopie()), OfflineLaag("b", "B", kopie(tabel="pand__gebruik"))]
+    assert standen(lagen, bronnen_nu([pand])) == {"a": ONBEKEND, "b": ACTUEEL}
 
 
 def test_weg_of_onleesbaar_gaat_voor_alles():

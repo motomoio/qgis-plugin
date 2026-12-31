@@ -131,6 +131,18 @@ def test_refresh_van_entiteit_en_aspect(waarde, gelezen):
     assert (entiteit.refresh, entiteit.aspects[0].refresh) == (gelezen, gelezen)
 
 
+@pytest.mark.parametrize(
+    "extra, gelezen",
+    [({"cuts": [{"cut": "gesloopt", "refresh": "daily"}]}, True), ({"cuts": []}, False), ({}, False)],
+    ids=["gekozen", "lege lijst", "afwezig"],
+)
+def test_uitsnedes_van_een_entiteit(extra, gelezen):
+    # `availableCuts` is wat er te kiezen valt en telt niet.
+    c, _ = client(json_response(200, [{**ENTITEIT, "availableCuts": [{"cut": "gesloopt"}], **extra}]))
+    [entiteit] = catalog.entities(c)
+    assert entiteit.uitsnedes is gelezen
+
+
 def test_entiteit_zonder_table_of_state_geeft_none():
     c, _ = client(json_response(200, [KAAL]))
     [entiteit] = catalog.entities(c)
