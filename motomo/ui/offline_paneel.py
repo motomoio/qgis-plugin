@@ -16,6 +16,8 @@ KOLOMMEN = ("Laag", "Stand")
 NIET_VERGELEKEN = (
     "Je ziet wanneer elke laag is gekopieerd. Met een sessie en verbinding zie je ook of de bron nieuwer is."
 )
+VERGELEKEN = "Vergeleken met motomo."
+ANDERE_ORGANISATIE = "Niet vergeleken: de organisatie waarmee je bent ingelogd kent de projecten van deze kopie niet."
 KOPIE_ONLEESBAAR = "Het GeoPackage van deze kopie is niet te lezen. Staat het nog naast het project?"
 GEEN_LAGEN = "In dit project staan geen lagen van motomo meer."
 OUDSTE = "Oudste laag: gekopieerd op {tijd}."

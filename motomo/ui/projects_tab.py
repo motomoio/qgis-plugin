@@ -14,15 +14,17 @@ nagaan, het overzicht van offline_venster.py, de kopietaak (tasks/offline_kopie.
 (core/offline_project.py). Mislukt of stopt er iets, dan blijft er geen map achter.
 
 Is het geopende QGIS-project zelf zo'n offline map (#4839), dan staat bovenaan het paneel van offline_paneel.py, ook
-zonder sessie. De namen hiervan: `kopie_paneel`, `_offline_standen`, `_offline_regel`, `_offline_bijwerken` en
-`_offline_terugzetten`; alle andere `offline`-namen zijn van "Maak offline map…"."""
+zonder sessie. Met sessie vergelijkt `vernieuwen` de kopie met de catalogus; lukt dat niet, dan staan er alleen datums
+en komt er over de verbinding geen melding. De namen hiervan: `kopie_paneel`, `_kopie_nummer`, `_offline_standen`,
+`_offline_regel`, `_offline_bijwerken`, `_offline_vergelijken` en `_offline_terugzetten`; alle andere `offline`-namen
+zijn van "Maak offline map…"."""
 
 from __future__ import annotations
 
 import html
 import os
 import threading
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Collection, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from typing import Callable
 from urllib.parse import quote
@@ -68,8 +70,9 @@ from ..core.fill_state import fill_label, klare_tabellen
 from ..core.geometry import geojson_to_wkt
 from ..core.offline_inventaris import Inventaris, NietMee, heeft_motomo_lagen, inventaris, zonder
 from ..core.offline_kopie import Paden, paden
-from ..core.offline_lezen import is_offline, offline_lagen
+from ..core.offline_lezen import is_offline, offline_lagen, offline_projecten
 from ..core.offline_project import schrijf_offline_project
+from ..core.offline_stand import bronnen_nu, standen
 from ..tasks.ahn import MAP_ONTBREEKT, AhnTask, UitsnedeFout, laagnaam
 from ..tasks.offline_kopie import Gekopieerd, KopieFout, OfflineKopieTask, leesbaar, ruim_map_op
 from . import offline_venster as ov
@@ -80,7 +83,7 @@ from .gebied_aanpassen_venster import open_venster as open_gebied_venster
 from .gebied_zoeker import Zoeken
 from .login_panel import open_url_in_browser
 from .nieuw_project_venster import NieuwProjectVenster, open_venster
-from .offline_paneel import NIET_VERGELEKEN, OfflinePaneel
+from .offline_paneel import ANDERE_ORGANISATIE, NIET_VERGELEKEN, VERGELEKEN, OfflinePaneel
 from .schrijven import SchrijfActie, vraag_in_venster
 from .taken import TaakBeheer, afgeschermd
 
@@ -158,6 +161,11 @@ def foutmelding(fout: BaseException) -> str:
     if isinstance(fout, NotLoggedIn):
         return fout.message
     return ONVERWACHT
+
+
+def geen_verbinding(fout: BaseException) -> bool:
+    """Er is geen sessie, of er kwam geen antwoord van de server."""
+    return isinstance(fout, NotLoggedIn) or (isinstance(fout, ApiError) and fout.status == 0)
 
 
 def los_venster(parent: QWidget | None, tekst: loskoppelen.Bevestiging) -> tuple[QMessageBox, object]:
@@ -514,6 +522,7 @@ class ProjectsTab(QWidget):
         # Het geopende project is een offline kopie: de stand per laag-id, of None als er niet is vergeleken.
         self._offline_standen: dict[str, str] | None = None
         self._offline_regel = NIET_VERGELEKEN
+        self._kopie_nummer = 0  # telt elke vergelijking die vervalt; een ouder antwoord raakt het paneel niet
 
         self.kopie_paneel = OfflinePaneel(self)
         self.uitleg = QLabel(UITLEG, self)
@@ -663,6 +672,7 @@ class ProjectsTab(QWidget):
             self._geladen = False
             self._ververs_bij_tonen = False  # uitgelogd: er is niets te verversen
             self._wissen()
+            self._offline_terugzetten()
             self._in_catalogus(frozenset())
         self._weergave_bijwerken()
         self._offlineknop_bijwerken()
@@ -673,6 +683,8 @@ class ProjectsTab(QWidget):
         self._ververs_bij_tonen = False
         self._volgnummer += 1
         volgnummer = self._volgnummer
+        self._kopie_nummer += 1
+        kopie_nummer = self._kopie_nummer
         self.bezig = True
         self._zet_status(BEZIG)
         self._regel = {}
@@ -684,7 +696,7 @@ class ProjectsTab(QWidget):
             return catalog.projects(client), catalog.entities(client), catalog.delivery(client)
 
         def klaar(fout: BaseException | None, resultaat) -> None:
-            self._klaar(volgnummer, fout, resultaat)
+            self._klaar(volgnummer, kopie_nummer, fout, resultaat)
 
         self._beheer.start("motomo: projecten laden", werk, klaar)
 
@@ -692,6 +704,7 @@ class ProjectsTab(QWidget):
         """Lopende taken afbreken (dock gesloten); een latere terugroep raakt het tabblad niet meer."""
         self._beheer.annuleer()  # een lopende AHN-uitsnede blijft lopen: hij is lang en eenmalig
         self._volgnummer += 1
+        self._kopie_nummer += 1
         self.bezig = False
         self.gebied_bezig = False
         self.zet_op_bezig = False
@@ -734,7 +747,7 @@ class ProjectsTab(QWidget):
             except (TypeError, RuntimeError):
                 pass
 
-    def _klaar(self, volgnummer: int, fout: BaseException | None, resultaat) -> None:
+    def _klaar(self, volgnummer: int, kopie_nummer: int, fout: BaseException | None, resultaat) -> None:
         # Op de hoofdthread. Een oudere aanvraag is ingehaald: zijn antwoord en zijn fout zijn niet meer van belang.
         if volgnummer != self._volgnummer:
             return
@@ -742,15 +755,20 @@ class ProjectsTab(QWidget):
         self.vernieuwen_knop.setEnabled(True)
         self._zet_status("")
         kies, self._kies_na_laden = self._kies_na_laden, None
-        if fout is not None:
-            self._melding(foutmelding(fout))
-            return
-        if resultaat is None:  # de taak is afgebroken
+        offline = is_offline(QgsProject.instance())
+        if fout is not None or resultaat is None:  # zonder fout en zonder resultaat: de taak is afgebroken
+            self._offline_terugzetten()
+            # Een offline kopie werkt ook zonder verbinding: daar is dat geen fout, en het paneel zegt het al.
+            if fout is not None and not (offline and geen_verbinding(fout)):
+                self._melding(foutmelding(fout))
             return
         projecten, entiteiten, levering = resultaat
         self._weergeven(projecten, entiteiten, levering, kies)
         self._in_catalogus(frozenset(e.entity for e in entiteiten))
-        self._controleer()
+        if not offline:
+            self._controleer()
+        elif kopie_nummer == self._kopie_nummer:
+            self._offline_vergelijken(projecten, entiteiten)
 
     # -- weergave ----------------------------------------------------------------------------------------
 
@@ -1459,21 +1477,29 @@ class ProjectsTab(QWidget):
         return [e.title or e.entity for e in layers.entities_without_layer(bronnen, van_project)]
 
     def project_geopend(self) -> None:
-        """Aanroepen als de gebruiker een QGIS-project opent: toon het paneel van een offline kopie en kijk of er voor
-        een opgezet project nieuwe lagen zijn."""
+        """Aanroepen als de gebruiker een QGIS-project opent: toon het paneel van een offline kopie en vergelijk die
+        met de catalogus, of kijk of er voor een opgezet project nieuwe lagen zijn."""
         self._offline_terugzetten()
         self._nieuw = {}
         self._opnieuw = {}
         self._standen_bijwerken()
         self._knoppen_bijwerken()
-        self._controleer()
+        if is_offline(QgsProject.instance()):
+            # Nieuwe lagen zijn aan een kopie niet toe te voegen: een zoektocht voor het vorige project vervalt.
+            self._controle_nummer += 1
+            self.controle_bezig = False
+            self.vernieuwen()
+        else:
+            self._controleer()
 
     def project_gesloten(self) -> None:
         """Aanroepen als het QGIS-project leeg wordt: bij een nieuw project, en vóór een ander opengaat."""
         self._offline_terugzetten()
 
     def _offline_terugzetten(self) -> None:
-        """Een ander project: wat er over het vorige was vergeleken geldt niet meer."""
+        """Een ander project, uitgelogd of een fout: wat er was vergeleken geldt niet meer, en een vergelijking die nog
+        loopt ook niet."""
+        self._kopie_nummer += 1
         self._offline_standen = None
         self._offline_regel = NIET_VERGELEKEN
         self._offline_bijwerken()
@@ -1486,6 +1512,25 @@ class ProjectsTab(QWidget):
         if offline:
             self.kopie_paneel.toon(offline_lagen(project), self._offline_standen, self._offline_regel)
         self.kopie_paneel.setVisible(offline)
+
+    def _offline_vergelijken(
+        self,
+        projecten: Iterable[Project],
+        entiteiten: Iterable[Entity],
+        onleesbaar: Collection[tuple[str, str]] = (),
+    ) -> bool:
+        """Zet per laag de stand van de kopie tegenover de catalogus van nu; True als er is vergeleken. Kent de
+        organisatie geen enkel project van de kopie, dan zegt haar catalogus er niets over. Zijn de projecten van de
+        kopie onbekend, dan wordt er wel vergeleken. `onleesbaar`: paren (brontabel, geometriekolom)."""
+        project = QgsProject.instance()
+        van_kopie = {pid for pid, _naam in offline_projecten(project) or ()}
+        if van_kopie and van_kopie.isdisjoint(p.id for p in projecten):
+            self._offline_standen, self._offline_regel = None, ANDERE_ORGANISATIE
+        else:
+            self._offline_standen = standen(offline_lagen(project), bronnen_nu(entiteiten), onleesbaar)
+            self._offline_regel = VERGELEKEN
+        self._offline_bijwerken()
+        return self._offline_standen is not None
 
     def _controleer(self) -> None:
         """Haalt het .qgz op van elk project dat in het open QGIS-project staat en telt de nieuwe lagen; voegt niets
