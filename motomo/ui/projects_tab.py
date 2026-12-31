@@ -11,7 +11,11 @@ onzeker antwoord sluit het venster en ververst, zonder tweede poging (die kan ee
 
 "Maak offline map…" (#4838) geldt voor het geopende QGIS-project, niet voor het gekozen project: login en leesrechten
 nagaan, het overzicht van offline_venster.py, de kopietaak (tasks/offline_kopie.py) en dan het offline project
-(core/offline_project.py). Mislukt of stopt er iets, dan blijft er geen map achter."""
+(core/offline_project.py). Mislukt of stopt er iets, dan blijft er geen map achter.
+
+Is het geopende QGIS-project zelf zo'n offline map (#4839), dan staat bovenaan het paneel van offline_paneel.py, ook
+zonder sessie. De namen hiervan: `kopie_paneel`, `_offline_standen`, `_offline_regel`, `_offline_bijwerken` en
+`_offline_terugzetten`; alle andere `offline`-namen zijn van "Maak offline map…"."""
 
 from __future__ import annotations
 
@@ -64,6 +68,7 @@ from ..core.fill_state import fill_label, klare_tabellen
 from ..core.geometry import geojson_to_wkt
 from ..core.offline_inventaris import Inventaris, NietMee, heeft_motomo_lagen, inventaris, zonder
 from ..core.offline_kopie import Paden, paden
+from ..core.offline_lezen import is_offline, offline_lagen
 from ..core.offline_project import schrijf_offline_project
 from ..tasks.ahn import MAP_ONTBREEKT, AhnTask, UitsnedeFout, laagnaam
 from ..tasks.offline_kopie import Gekopieerd, KopieFout, OfflineKopieTask, leesbaar, ruim_map_op
@@ -75,6 +80,7 @@ from .gebied_aanpassen_venster import open_venster as open_gebied_venster
 from .gebied_zoeker import Zoeken
 from .login_panel import open_url_in_browser
 from .nieuw_project_venster import NieuwProjectVenster, open_venster
+from .offline_paneel import NIET_VERGELEKEN, OfflinePaneel
 from .schrijven import SchrijfActie, vraag_in_venster
 from .taken import TaakBeheer, afgeschermd
 
@@ -505,7 +511,11 @@ class ProjectsTab(QWidget):
         self._offline_nummer = 0  # telt elke voorbereiding die vervalt; een laat antwoord doet dan niets
         self._offline_gewisseld = False  # tijdens de kopie ging een ander QGIS-project open
         self._beheer.bij_annuleren(self._sluit_offline_vensters)
+        # Het geopende project is een offline kopie: de stand per laag-id, of None als er niet is vergeleken.
+        self._offline_standen: dict[str, str] | None = None
+        self._offline_regel = NIET_VERGELEKEN
 
+        self.kopie_paneel = OfflinePaneel(self)
         self.uitleg = QLabel(UITLEG, self)
         self.uitleg.setWordWrap(True)
         self.inloggen = QPushButton("Inloggen", self)
@@ -586,6 +596,7 @@ class ProjectsTab(QWidget):
         self._bovenaan = QWidget(self)
         self._bovenaan.setLayout(bovenaan)
         kolom = QVBoxLayout(self)
+        kolom.addWidget(self.kopie_paneel)
         kolom.addWidget(self.uitleg)
         kolom.addWidget(self._uit)
         kolom.addWidget(self.levering)
@@ -624,6 +635,7 @@ class ProjectsTab(QWidget):
         QgsProject.instance().layersRemoved.connect(self._lagen_gewijzigd)
         QgsProject.instance().cleared.connect(self._project_gewisseld)
         self._weergave_bijwerken()
+        self._offline_bijwerken()
         self._knoppen_bijwerken()
 
     # -- sessie en laden ---------------------------------------------------------------------------------
@@ -882,10 +894,11 @@ class ProjectsTab(QWidget):
 
     def _lagen_gewijzigd(self, *_) -> None:
         """Alleen de timer starten: het werk volgt één keer na deze ronde van de event loop."""
-        if self._ingelogd():
+        if self._ingelogd() or is_offline(QgsProject.instance()):
             self._lagen_timer.start()
 
     def _lagen_bijwerken(self) -> None:
+        self._offline_bijwerken()
         self._offlineknop_bijwerken()
         if self._ingelogd() and self._projecten:
             self._entiteitknoppen_bijwerken(self._gekozen_project())
@@ -1446,12 +1459,33 @@ class ProjectsTab(QWidget):
         return [e.title or e.entity for e in layers.entities_without_layer(bronnen, van_project)]
 
     def project_geopend(self) -> None:
-        """Aanroepen als de gebruiker een QGIS-project opent: kijk of er voor een opgezet project nieuwe lagen zijn."""
+        """Aanroepen als de gebruiker een QGIS-project opent: toon het paneel van een offline kopie en kijk of er voor
+        een opgezet project nieuwe lagen zijn."""
+        self._offline_terugzetten()
         self._nieuw = {}
         self._opnieuw = {}
         self._standen_bijwerken()
         self._knoppen_bijwerken()
         self._controleer()
+
+    def project_gesloten(self) -> None:
+        """Aanroepen als het QGIS-project leeg wordt: bij een nieuw project, en vóór een ander opengaat."""
+        self._offline_terugzetten()
+
+    def _offline_terugzetten(self) -> None:
+        """Een ander project: wat er over het vorige was vergeleken geldt niet meer."""
+        self._offline_standen = None
+        self._offline_regel = NIET_VERGELEKEN
+        self._offline_bijwerken()
+
+    def _offline_bijwerken(self) -> None:
+        """Leest het geopende project opnieuw. Het paneel staat er alleen bij een offline kopie, met of zonder
+        sessie."""
+        project = QgsProject.instance()
+        offline = is_offline(project)
+        if offline:
+            self.kopie_paneel.toon(offline_lagen(project), self._offline_standen, self._offline_regel)
+        self.kopie_paneel.setVisible(offline)
 
     def _controleer(self) -> None:
         """Haalt het .qgz op van elk project dat in het open QGIS-project staat en telt de nieuwe lagen; voegt niets

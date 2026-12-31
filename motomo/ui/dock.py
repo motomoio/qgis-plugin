@@ -96,6 +96,14 @@ class MotomoDock(QgsDockWidget):
         self.stijlen.annuleer()
         super().closeEvent(event)
 
+    def project_geopend(self) -> None:
+        """Er is een QGIS-project geopend."""
+        self.projecten.project_geopend()
+
+    def project_gesloten(self) -> None:
+        """Het QGIS-project is leeggemaakt: een nieuw project, of vóór een ander opengaat."""
+        self.projecten.project_gesloten()
+
     def shutdown(self) -> None:
         """Bij het uitladen van de plugin: alle lopende taken afbreken en niets meer terugkoppelen."""
         self.register.sluit()

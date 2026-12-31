@@ -18,10 +18,13 @@ from test_herverbinden import (
     opgezet,  # noqa: F401 - fixture, voor `opzet`
 )
 from test_offline_project import opzet  # noqa: F401 - fixture
+from test_projects_tab import Opzet as TabOpzet
+from test_projects_tab import tabs_sluiten  # noqa: F401 - autouse: de tabs na elke test sluiten
 
 from motomo.core import layers, offline_lezen
 from motomo.core.offline_lezen import is_offline, lees_kopie, offline_lagen, offline_projecten
 from motomo.core.offline_project import LAAG_OVER
+from motomo.core.offline_stand import tijd_tekst
 from motomo.tasks.offline_kopie import MOTOMO_KOPIE, _gdal_stil
 
 pytestmark = [
@@ -160,3 +163,23 @@ def test_het_online_project_is_niet_offline(opzet):  # noqa: F811
     opzet.maak()
     assert not is_offline(opzet.project)
     assert offline_lagen(opzet.project) == ()
+
+
+@pytest.mark.parametrize("gewijzigd", [True, False])
+def test_paneel_van_een_echte_map(geopend, gewijzigd):
+    """Uitgelogd: per motomo-laag de datum uit `motomo_kopie`, en het project is er niet door gewijzigd."""
+    project, kopie = QgsProject.instance(), lees_kopie(geopend.paden.gpkg)
+    project.setDirty(gewijzigd)
+
+    o = TabOpzet(ingelogd=False)
+    o.ouder.show()
+    o.tab.project_geopend()
+
+    boom = o.tab.kopie_paneel.boom
+    rijen = [(boom.topLevelItem(i).text(0), boom.topLevelItem(i).text(1)) for i in range(boom.topLevelItemCount())]
+    namen = [knoop.name() for knoop in project.layerTreeRoot().findLayers() if knoop.name() != LAAG_OVER]
+    (gekopieerd_op,) = {rij.gekopieerd_op for rij in kopie.values()}
+    assert o.tab.kopie_paneel.isVisible()
+    assert len(rijen) > 1 and rijen == [(naam, f"gekopieerd op {tijd_tekst(gekopieerd_op)}") for naam in namen]
+    assert o.meldingen == [] and o.routes.calls == []
+    assert project.isDirty() is gewijzigd

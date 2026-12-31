@@ -47,6 +47,8 @@ class MotomoPlugin:
         )
         self.iface.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.dock)
         QgsProject.instance().readProject.connect(self._project_geopend)
+        # Een nieuw leeg project geeft alleen `cleared`, geen `readProject`.
+        QgsProject.instance().cleared.connect(self._project_gesloten)
 
     def _melding(self, tekst):
         self.iface.messageBar().pushWarning("motomo", tekst)
@@ -62,7 +64,11 @@ class MotomoPlugin:
 
     def _project_geopend(self, *_):
         if self.dock is not None:
-            self.dock.projecten.project_geopend()
+            self.dock.project_geopend()
+
+    def _project_gesloten(self):
+        if self.dock is not None:
+            self.dock.project_gesloten()
 
     def _kaartbeeld(self):
         return kaartbeeld_wgs84(self.iface.mapCanvas())
@@ -81,10 +87,15 @@ class MotomoPlugin:
             self._volger = None
         if self.dock is None:
             return
-        try:
-            QgsProject.instance().readProject.disconnect(self._project_geopend)
-        except (TypeError, RuntimeError):
-            pass
+        project = QgsProject.instance()
+        for signaal, ontvanger in (
+            (project.readProject, self._project_geopend),
+            (project.cleared, self._project_gesloten),
+        ):
+            try:
+                signaal.disconnect(ontvanger)
+            except (TypeError, RuntimeError):
+                pass
         self.dock.shutdown()
         self.iface.removeDockWidget(self.dock)
         self.dock.setParent(None)
