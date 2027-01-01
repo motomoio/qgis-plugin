@@ -48,8 +48,9 @@ jobs:
     # eigen stijlen schrijven onder de rijbeveiliging (motomoio/core#4782). En test_offline_kopie_taak.py: de
     # brontabellen naar een GeoPackage kopiëren, test_offline_project.py: het offline project ernaast,
     # en test_offline_eind.py: van de knop tot de map (motomoio/core#4838). En test_offline_herkennen.py: een offline
-    # project herkennen, `motomo_kopie` teruglezen en een ingetrokken leesrecht tonen (motomoio/core#4839). En test_offline_ververs_taak.py: een
-    # tabel in het GeoPackage in één keer vervangen door zijn aanbouwtabel (motomoio/core#4840).
+    # project herkennen, `motomo_kopie` teruglezen en een ingetrokken leesrecht tonen (motomoio/core#4839). En
+    # test_offline_ververs_taak.py: een tabel in het GeoPackage in één keer vervangen door zijn aanbouwtabel, en
+    # verversen van de knop tot de melding (motomoio/core#4840).
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false

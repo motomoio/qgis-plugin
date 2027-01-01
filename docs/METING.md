@@ -573,7 +573,7 @@ macOS en Linux, 3.44 en 4.4: overal hetzelfde.
 | toestand van laag `a` | tabel overschrijven | heel bestand vervangen |
 | --- | --- | --- |
 | open, niemand leest | lukt | lukt |
-| een iterator halverwege (zoals een tekening die loopt) | lukt; de lopende lezer krijgt 4.864 van de 5.000 rijen en geen fout | lukt; de lopende lezer leest de oude 5.000 rijen uit |
+| een iterator halverwege | lukt; de lopende lezer krijgt 4.864 van de 5.000 rijen en geen fout | lukt; de lopende lezer leest de oude 5.000 rijen uit |
 | in bewerking, met een niet-opgeslagen wijziging | lukt; opslaan daarna lukt ook en de wijziging komt in de nieuwe tabel terecht | **het bestand is kapot** (`database disk image is malformed`), de laag wordt ongeldig |
 
 - Na het vervangen leest de open laag de nieuwe rijen, maar `featureCount()` blijft 5.000 tot
@@ -766,7 +766,8 @@ Gelezen met `sqlite3`, buiten QGIS en GDAL om, terwijl het project het bestand o
 
 De wissel zelf maakt het project niet vuil, en geen van de drie herlaadwijzen doet dat (`isDirty()` blijft `False`).
 Hernoemen en vullen geven dezelfde tabel. **3.44 en 4.4 gaven, op macOS en op Linux, in elke cel dezelfde waarde**;
-alleen de duur verschilt en staat er per versie.
+de duur verschilt en staat er per versie. Ook de bestandsgrootte (een paar pagina's) en het absolute aantal beeldpunten
+van het standaardsymbool verschillen per versie.
 
 | de laag op `a` (verwacht: 2.800 rijen, 440 in het nieuwe deel) | zonder herladen | `dataProvider().reloadData()` | `reload()` | `setDataSource(...)` met dezelfde bron |
 | --- | --- | --- | --- | --- |
@@ -900,4 +901,8 @@ Verder, voor de taken die de wissel en het opruimen bouwen:
 - Een grote tabel: de wissel is gemeten met 7.000 rijen. Hernoemen verplaatst geen rijen; hoe lang vullen duurt bij
   een miljoen rijen is niet gemeten.
 - Een tweede QGIS die hetzelfde bestand open heeft, en een netwerkschijf.
+- Herladen terwijl de taak al aan de volgende tabel schrijft. Bij de bouw meldde QGIS één keer (docker, 4.4.0, in een
+  test) dat het GeoPackage niet te openen was: "gpkg_contents is missing", terwijl de taak de volgende tabel schreef.
+  Een laag die op dat moment herlaadt kan zo ongeldig worden. De oorzaak is niet bewezen. De taak wacht daarom na elke
+  wissel tot de lagen herladen zijn; sindsdien is de melding niet meer gezien.
 - QGIS 4.0.2.
