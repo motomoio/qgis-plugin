@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 
 from osgeo import gdal
 from qgis.core import QgsMapLayer, QgsProject, QgsProviderRegistry
@@ -76,14 +76,26 @@ def herlaad(project: QgsProject, gpkg: str, gpkg_tabel: str) -> None:
     """Op de hoofdthread, direct na de wissel van `gpkg_tabel`: herlaadt elke `ogr`-laag op die tabel en op
     `motomo_kopie`, ook een die niet van motomo is. `reload()` is de enige manier die aantal, kolommen en uitsnede
     alle drie bijwerkt (docs/METING.md, "Een tabel verversen in een open GeoPackage")."""
+    for laag in _lagen_op(project, gpkg, (gpkg_tabel, MOTOMO_KOPIE)):
+        laag.reload()
+        laag.triggerRepaint()
+
+
+def herteken(project: QgsProject, gpkg: str, gpkg_tabellen: Collection[str]) -> None:
+    """Op de hoofdthread: tekent de lagen op deze tabellen opnieuw, zonder ze te herladen."""
+    for laag in _lagen_op(project, gpkg, gpkg_tabellen):
+        laag.triggerRepaint()
+
+
+def _lagen_op(project: QgsProject, gpkg: str, gpkg_tabellen: Collection[str]) -> Iterator[QgsMapLayer]:
+    """Elke geldige `ogr`-laag op een van deze tabellen in `gpkg`, ook een die niet van motomo is."""
     bestand = _zelfde_pad(gpkg)
     for laag in project.mapLayers().values():
         if laag.providerType() != "ogr" or not laag.isValid():
             continue
         pad, tabel = _bron(laag)
-        if _zelfde_pad(pad) == bestand and tabel in (gpkg_tabel, MOTOMO_KOPIE):
-            laag.reload()
-            laag.triggerRepaint()
+        if _zelfde_pad(pad) == bestand and tabel in gpkg_tabellen:
+            yield laag
 
 
 def _offline(project: QgsProject) -> Iterator[tuple[QgsMapLayer, str, Kopie | None]]:

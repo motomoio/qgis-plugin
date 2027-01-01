@@ -650,17 +650,87 @@ def test_niet_schrijfbaar(taak_voor, geopend, geen_bron, monkeypatch):  # noqa: 
 
 
 def test_map_alleen_lezen(taak_voor, geopend, geen_bron, monkeypatch):  # noqa: F811
-    """Het bestand zelf gaat dan wel open om te schrijven; als root houdt chmod niets tegen."""
-    mappen = []
+    """Het bestand zelf gaat dan wel open om te schrijven; als root houdt chmod niets tegen. Eén poging: op Windows
+    blijft `tempfile` het bij een weigering met andere namen proberen."""
+    pogingen, echt = [], os.open
+    map_ = os.path.dirname(geopend.paden.gpkg)
 
-    def weiger(*_args, **kwargs):
-        mappen.append(kwargs["dir"])
-        raise PermissionError("geheim")
+    def weiger(pad, vlaggen, *args, **kwargs):
+        if os.path.dirname(os.fspath(pad)) == map_ and vlaggen & os.O_CREAT:
+            pogingen.append(pad)
+            raise PermissionError("geheim")
+        return echt(pad, vlaggen, *args, **kwargs)
 
-    monkeypatch.setattr(offline_verversen.tempfile, "TemporaryFile", weiger)
+    voor = sorted(os.listdir(map_))
+    monkeypatch.setattr(os, "open", weiger)
     fout, _uitkomst = draai(taak_voor())
     assert fout.tekst == offline_verversen.NIET_SCHRIJFBAAR and geen_bron == []
-    assert mappen == [os.path.dirname(geopend.paden.gpkg)]
+    assert len(pogingen) == 1
+    assert sorted(os.listdir(map_)) == voor
+
+
+def test_de_schrijfproef_laat_niets_achter(taak_voor, geopend, geen_bron):  # noqa: F811
+    voor = sorted(os.listdir(geopend.paden.map))
+    fout, _uitkomst = draai(taak_voor())
+    assert len(geen_bron) == 1 and fout.tekst == offline_verversen.GEEN_VERBINDING  # de proef zelf lukte
+    assert sorted(os.listdir(geopend.paden.map)) == voor
+
+
+def test_de_bron_sluit_in_stilte_na_annuleren(taak_voor, monkeypatch, capfd):
+    """Annuleren terwijl GDAL kopieert: ook dan sluit de verbinding terwijl GDAL stil is."""
+    gesloten = []
+
+    class LuidruchtigeBron:
+        def __del__(self):
+            gesloten.append(1)
+            gdal.Error(gdal.CE_Failure, gdal.CPLE_AppDefined, "geheim bij het sluiten")
+
+    def kopieer_half(_doel, _bron, options, callback):
+        taak.cancel()
+        assert callback(0.5, "", None) == 0
+        gdal.Error(gdal.CE_Failure, gdal.CPLE_UserInterrupt, "geheim bij het stoppen")
+
+    taak = taak_voor((BRON_GEMENGD,))
+    monkeypatch.setattr(offline_verversen, "open_bron", lambda *_args: LuidruchtigeBron())
+    monkeypatch.setattr(gdal, "VectorTranslate", kopieer_half)
+    capfd.readouterr()
+    with heel_logboek() as berichten:
+        fout, uitkomst = draai(taak)
+    assert fout is None and uitkomst.afgebroken
+    assert gesloten == [1]
+    assert "geheim" not in "".join((*capfd.readouterr(), *berichten))
+
+
+@pytest.mark.parametrize("wissel_lukt", [True, False])
+def test_klaar_komt_ook_als_herladen_mislukt(taak_voor, monkeypatch, wissel_lukt):
+    """Na een mislukte wissel herlaadt `finished` zelf."""
+    def faal(*_args):
+        raise RuntimeError("geheim")
+
+    for naam in ("herlaad", "herteken"):
+        monkeypatch.setattr(offline_verversen, naam, faal)
+    if not wissel_lukt:
+        monkeypatch.setattr(offline_verversen, "_werk_rij_bij", lambda *_args: offline_verversen._eis(1))
+    taak = taak_voor()
+    with heel_logboek() as berichten:
+        fout, uitkomst = draai(taak)
+    assert (fout is None) is wissel_lukt
+    assert namen_van(uitkomst) == (["gemengd", "perceel__eigendom"] if wissel_lukt else [])
+    assert len(taak.uitkomst) == 1
+    assert berichten.count(f"motomo: {offline_verversen.TITEL}: RuntimeError") == (3 if wissel_lukt else 2)
+    assert "geheim" not in "".join(berichten)
+
+
+def test_na_afloop_opnieuw_getekend(taak_voor):
+    """Een tekening die liep terwijl de taak de volgende tabel schreef kan leeg zijn."""
+    getekend, laatste = [], []
+    taak = taak_voor((BRON_GEMENGD, BRON_EIGENDOM))
+    for naam in ("Vlakken", "Eén vlak", "Mijn percelen"):
+        laag_op(naam).repaintRequested.connect(lambda *_args, naam=naam: getekend.append(naam))
+    taak.tabel_ververst.connect(lambda tabel: tabel == "perceel__eigendom" and laatste.append(len(getekend)))
+    draai(taak)
+    assert len(laatste) == 1
+    assert set(getekend[laatste[0]:]) == {"Vlakken", "Eén vlak"}
 
 
 def test_tabel_bestaat_niet_meer(taak_voor, geopend):  # noqa: F811

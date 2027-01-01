@@ -9,8 +9,8 @@ gebeurt op de hoofdthread. Geen tekst van GDAL, QGIS of de database komt naar bu
 from __future__ import annotations
 
 import os
-import tempfile
 import threading
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
@@ -21,7 +21,7 @@ from qgis.PyQt.QtCore import pyqtSignal, pyqtSlot
 from ..api.catalog import DbLogin
 from ..core import stijlopslag
 from ..core.offline_inventaris import Brontabel
-from ..core.offline_lezen import herlaad, lees_kopie
+from ..core.offline_lezen import herlaad, herteken, lees_kopie
 from ..core.offline_project import _filter_werkt
 from ..core.offline_verversen import AANBOUW, REDEN_NIEUW_FILTER, aanbouw_tabel, verdwenen_kolom
 from . import offline_kopie
@@ -70,7 +70,10 @@ class VerversTask(QgsTask):
 
     `tabel_begonnen(nummer, totaal, tabel)` komt voor elke tabel, met `nummer` vanaf 1; `tabel_ververst(gpkg_tabel)` na
     elke wissel. `klaar(fout, uitkomst)` komt één keer, op de hoofdthread, nadat de lagen herladen zijn. Annuleren is
-    geen fout: dan is `uitkomst.afgebroken` waar."""
+    geen fout: dan is `uitkomst.afgebroken` waar.
+
+    De taak wacht na elke wissel zonder bovengrens tot de hoofdthread de lagen herladen heeft. Wie op de hoofdthread op
+    het einde van de taak wacht, annuleert hem dus eerst."""
 
     tabel_begonnen = pyqtSignal(int, int, str)
     tabel_ververst = pyqtSignal(str)
@@ -122,8 +125,7 @@ class VerversTask(QgsTask):
         try:
             ruim_aanbouw(self._gpkg)
             # In een map die alleen-lezen is gaat het bestand wel open, maar kan SQLite geen journaal maken.
-            with tempfile.TemporaryFile(dir=os.path.dirname(self._gpkg)):
-                pass
+            _probeer_te_schrijven(os.path.dirname(self._gpkg))
         except (_GdalFout, OSError) as fout:
             _log(fout)
             raise KopieFout(NIET_SCHRIJFBAAR) from None
@@ -196,9 +198,11 @@ class VerversTask(QgsTask):
         try:
             return kopieer_tabel(bron, tabel, kolommen, self._gpkg, aanbouw_tabel(tabel.gpkg_tabel), True, voortgang)
         except _GdalFout:
-            if gestopt:
-                raise _Geannuleerd from None
-            raise
+            if not gestopt:
+                raise
+        # Buiten de except: de traceback van de GDAL-fout hangt er anders aan en houdt `bron` open tot na het stille
+        # sluiten in `met_bron`.
+        raise _Geannuleerd
 
     def _wissel(self, kopie: Gekopieerd, gekopieerd_op: str) -> None:
         self._te_herladen.append(kopie.gpkg_tabel)  # ook na een fout: zie hieronder
@@ -237,12 +241,19 @@ class VerversTask(QgsTask):
             self._te_herladen.remove(gpkg_tabel)
             try:
                 herlaad(QgsProject.instance(), self._gpkg, gpkg_tabel)
+            except Exception as fout:  # noqa: BLE001 - het bestand is goed; `klaar` moet nog komen
+                _log(fout)
             finally:
                 self._herladen.set()
 
     def finished(self, _result: bool) -> None:
         for gpkg_tabel in tuple(self._te_herladen):
             self._herlaad(gpkg_tabel)
+        try:
+            # Na een wissel schreef de taak door aan de volgende tabel; wat toen getekend werd kan leeg zijn.
+            herteken(QgsProject.instance(), self._gpkg, [kopie.gpkg_tabel for kopie in self._ververst])
+        except Exception as fout:  # noqa: BLE001 - als in `_herlaad`
+            _log(fout)
         if self.klaar is not None:
             self.klaar(self.fout, Uitkomst(tuple(self._ververst), tuple(self._niet_gewisseld), self._afgebroken))
 
@@ -257,6 +268,14 @@ def ruim_aanbouw(gpkg: str) -> None:
                 _voer_uit(bestand, f"DROP TABLE {_citeer(naam)}")
 
     _bewerk(gpkg, ruim)
+
+
+def _probeer_te_schrijven(map_: str) -> None:
+    """`OSError` als er in `map_` geen bestand te maken is. Eén poging: `tempfile` blijft het op Windows bij een
+    weigering met andere namen proberen, vrijwel eindeloos."""
+    pad = os.path.join(map_, f".motomo-{uuid.uuid4().hex}.tmp")
+    os.close(os.open(pad, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+    os.remove(pad)
 
 
 def wissel(gpkg: str, kopie: Gekopieerd, gekopieerd_op: str) -> None:
@@ -307,7 +326,8 @@ def _filters_werken(gpkg: str, tabel: str, filters: Sequence[str]) -> bool:
     try:
         return all(_filter_werkt(gpkg, nieuw, filter_) for filter_ in filters)
     except KopieFout:  # met de tekst van het offline project
-        raise _GdalFout from None
+        pass
+    raise _GdalFout  # buiten de except: de traceback van de andere fout houdt het bestand vast
 
 
 def _kolommen(gpkg: str, tabel: str) -> list[str]:
