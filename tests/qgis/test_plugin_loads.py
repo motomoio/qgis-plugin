@@ -125,6 +125,31 @@ def test_een_project_openen_laat_mijn_projecten_naar_nieuwe_lagen_kijken(iface, 
     QgsProject.instance().clear()
 
 
+def test_een_project_openen_en_sluiten_komt_bij_mijn_projecten_tot_unload(iface, monkeypatch, tmp_path):
+    from qgis.core import QgsProject
+
+    from motomo.ui.projects_tab import ProjectsTab
+
+    gezien = []
+    monkeypatch.setattr(ProjectsTab, "project_geopend", lambda self: gezien.append("geopend"))
+    monkeypatch.setattr(ProjectsTab, "project_gesloten", lambda self: gezien.append("gesloten"))
+    project, pad = QgsProject.instance(), tmp_path / "leeg.qgz"
+    project.clear()
+    assert project.write(str(pad))
+    plugin = classFactory(iface)
+    plugin.initGui()
+    assert project.read(str(pad))
+    assert gezien.count("geopend") == 1 and gezien[-1] == "geopend"  # sluiten van het vorige komt eerst
+    gezien.clear()
+    project.clear()
+    assert set(gezien) == {"gesloten"}  # QGIS mag het signaal vaker geven
+    gezien.clear()
+    plugin.unload()
+    assert project.read(str(pad))
+    project.clear()
+    assert gezien == []
+
+
 def test_mijn_projecten_krijgt_de_brug_tussen_lagenboom_en_kaart_van_qgis(iface):
     iface.brug = object()
     plugin = classFactory(iface)

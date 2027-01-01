@@ -2,7 +2,7 @@
 
 QGIS-plugin voor het Register van motomo: bladeren door het Register, inloggen met je motomo-account, een nieuw project maken met het kaartbeeld of geselecteerde vlakken als gebied, een entiteit uit het Register aan een van je projecten toevoegen of eruit loskoppelen, je projecten als lagen in QGIS zetten, de stijlen in de database van je organisatie bekijken, toepassen en je eigen stijlen opslaan, en een AHN-uitsnede ophalen.
 
-Met "Maak offline map…" in Mijn projecten maak je van het geopende QGIS-project een map om zonder verbinding mee te werken: een kopie van het project met een GeoPackage ernaast, met de data van de lagen van motomo. Die lagen zijn alleen-lezen en openen ook zonder de plugin en in een ander QGIS-profiel; je geopende project verandert niet. Een offline map verversen kan nog niet.
+Met "Maak offline map…" in Mijn projecten maak je van het geopende QGIS-project een map om zonder verbinding mee te werken: een kopie van het project met een GeoPackage ernaast, met de data van de lagen van motomo. Die lagen zijn alleen-lezen en openen ook zonder de plugin en in een ander QGIS-profiel; je geopende project verandert niet. Open je zo'n map in QGIS met de plugin, dan zie je in Mijn projecten per laag wanneer hij is gekopieerd en, als je bent ingelogd, of de bron nieuwer is. Een offline map verversen kan nog niet.
 
 Experimenteel. Gemeten op macOS met QGIS 3.44 en 4.4; Windows is nog niet gemeten. Licentie: GPL-2.0-or-later. Wat de plugin doet en welke meldingen je kunt zien staat in de [handleiding](https://github.com/motomoio/core/blob/main/docs/guides/qgis-plugin.md) bij motomo.
 

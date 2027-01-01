@@ -10,6 +10,8 @@ Het formaat volgt [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/); vers
   per tabel en kunt annuleren; er blijft dan geen map achter. Je geopende project blijft zoals het is.
 - Van elke laag gaat alle data mee die je mag zien, ook wat een filter verbergt. Het filter zelf blijft op de laag staan.
 - De kopie is alleen-lezen: de lagen van motomo in het offline project kun je bekijken en bevragen, niet bewerken.
+- Open je een offline map, dan zie je in Mijn projecten per laag wanneer hij is gekopieerd en, als je bent ingelogd, of
+  de bron nieuwer is. Lagen toevoegen en herstellen staat in een offline project uit; dat doe je in het online project.
 - Een offline map verversen kan nog niet; dat komt in een latere versie. Maak tot dan een nieuwe map.
 - Lagen uit een andere database dan die van je login gaan niet mee; het overzicht en de slotmelding noemen ze.
 - Lagen met een filter dat offline niet werkt gaan niet mee; de slotmelding noemt ze.

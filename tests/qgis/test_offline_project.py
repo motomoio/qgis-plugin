@@ -93,17 +93,17 @@ class Opzet:
     def inventaris(self):
         return inventaris(self.project, [], {PID: "Herverbinden"})
 
-    def kopieer(self, inv):
-        taak = OfflineKopieTask(inv.mee, self.paden, login_van(), tls.service_for(self.authcfg), dict)
+    def kopieer(self, inv, bijgewerkt=dict):
+        taak = OfflineKopieTask(inv.mee, self.paden, login_van(), tls.service_for(self.authcfg), bijgewerkt)
         taak.uitkomst = []
         taak.klaar = lambda fout, resultaat: taak.uitkomst.append((fout, resultaat))
         fout, resultaat = draai(taak)
         assert fout is None
         return resultaat
 
-    def maak(self, inv=None):
+    def maak(self, inv=None, bijgewerkt=dict):
         inv = inv or self.inventaris()
-        return schrijf_offline_project(self.project, self.paden, self.kopieer(inv), inv)
+        return schrijf_offline_project(self.project, self.paden, self.kopieer(inv, bijgewerkt), inv)
 
     def id(self, naam):
         return self.lagen[naam].id()
