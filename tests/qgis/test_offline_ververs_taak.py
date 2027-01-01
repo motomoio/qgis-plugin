@@ -620,6 +620,32 @@ def test_verbinding_valt_weg(taak_voor, geopend, capfd):  # noqa: F811
     assert WACHTWOORD not in uit and HOST not in uit
 
 
+def gdal_verbindingen():
+    """Hoeveel verbindingen GDAL met de database heeft; die van QGIS hebben een andere `application_name`."""
+    sql = "SELECT count(*) FROM pg_stat_activity WHERE usename = 'meting' AND application_name LIKE 'GDAL%'"
+    return vraag_bron(sql)[0][0]
+
+
+@pytest.mark.parametrize("einde", ["gelukt", "afgebroken", "mislukt"])
+def test_de_taak_laat_geen_verbinding_open(taak_voor, einde):
+    tijdens = []
+
+    def bijgewerkt():
+        tijdens.append(gdal_verbindingen())
+        if einde == "mislukt" and len(tijdens) == 2:
+            raise RuntimeError
+        return {}
+
+    taak = taak_voor((BRON_GEMENGD,), bijgewerkt=bijgewerkt)
+    if einde == "afgebroken":
+        halverwege(taak, 20, taak.cancel)
+    with bron_met(VEEL_ERBIJ, VEEL_WEG):
+        fout, uitkomst = draai(taak)
+    assert (fout is not None, uitkomst.afgebroken) == (einde == "mislukt", einde == "afgebroken")
+    assert tijdens[0] == 1
+    pomp(lambda: gdal_verbindingen() == 0)  # de server merkt het sluiten iets later
+
+
 def test_geen_verbinding(taak_voor, geopend, spion, capfd):  # noqa: F811
     bestand = Path(geopend.paden.gpkg)
     voor, vragen = bestand.read_bytes(), len(spion.vragen)
