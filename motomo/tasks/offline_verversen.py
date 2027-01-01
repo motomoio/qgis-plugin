@@ -46,7 +46,7 @@ from .offline_kopie import (
 )
 
 TITEL = "motomo: offline map verversen"
-MISLUKT = "Het verversen is mislukt. De lagen die nog niet ververst waren, zijn onveranderd."
+MISLUKT = "Het verversen is mislukt. De lagen die nog niet aan de beurt waren, zijn onveranderd."
 GEEN_VERBINDING = "De database is niet te bereiken of weigerde de login. Er is niets ververst."
 ANDERE_LOGIN = (
     "QGIS gebruikt nog de verbinding van een ander account. Herstart QGIS en probeer het opnieuw. Er is niets ververst."
