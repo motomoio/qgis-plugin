@@ -22,6 +22,7 @@ class MotomoDock(QgsDockWidget):
         kaartbrug=lambda: None,
         kaart=lambda: None,
         geselecteerde_lagen=lambda: [],
+        open_project=None,
     ):
         super().__init__("motomo", parent)
         self.setObjectName("MotomoDock")
@@ -52,6 +53,7 @@ class MotomoDock(QgsDockWidget):
             parent=self,
             schrijfrecht=Schrijfrecht(session),
             kaart=kaart,  # de kaart van QGIS: het kaartbeeld als gebied van een nieuw project
+            open_project=open_project,
         )
         self.tabs.addTab(self.projecten, "Mijn projecten")
         self.stijlen = StijlenTab(

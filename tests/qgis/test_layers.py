@@ -24,7 +24,7 @@ from qgis.core import (
 from qgis.PyQt.QtGui import QColor
 from qgis.PyQt.QtXml import QDomDocument
 
-from motomo.api.catalog import Aspect, Entity
+from motomo.api.catalog import Aspect, DbLogin, Entity
 from motomo.core import layers
 from motomo.core.layers import ImportResult, SourceLayer
 
@@ -674,8 +674,6 @@ def test_entiteiten_zonder_laag_op_tabelnaam_met_aspecten():
 
 
 def db_login(wachtwoord=WACHTWOORD, gebruiker="mila_r"):
-    from motomo.api.catalog import DbLogin
-
     return DbLogin(gebruiker, wachtwoord, "data-utrecht.db.motomo.invalid", 5432, "data", "verify-full")
 
 
@@ -1062,3 +1060,20 @@ def test_herstel_mag_aan_deze_bronnen_komen(profielservices, laagbron):
 )
 def test_herstel_blijft_van_deze_bronnen_af(profielservices, laagbron):
     assert not layers._zelfde_bron(laagbron, MOTOMO, NU, "motomo-nu0001")
+
+
+@pytest.mark.parametrize(
+    "laagbron, hoort",
+    [
+        (bron("service='motomo-nu0001' authcfg=nu0001"), True),
+        (bron("service='motomo-nu0001' authcfg=nu0001", '"motomo_data"."perceel" (kruinlijn)'), True),  # elke tabel
+        (bron("service='motomo-oud0001' authcfg=oud0001"), True),  # een ouder id voor dezelfde host
+        (bron("host=data.example port=5432 sslmode=verify-full authcfg=ander9"), True),
+        (bron("service='motomo-ander01' authcfg=ander01"), False),  # andere organisatie, zelfde databasenaam
+        (bron("host=ander.example port=5432 sslmode=verify-full authcfg=ander01"), False),
+        (bron("service='motomo-nu0001' authcfg=nu0001", db="andere_db"), False),
+    ],
+)
+def test_of_een_laag_bij_de_database_van_de_login_hoort(profielservices, laagbron, hoort):
+    login = DbLogin("mila", "geheim", "data.example", 5432, "klant")
+    assert layers.bij_login(laagbron, login, NU, "motomo-nu0001") is hoort

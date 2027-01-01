@@ -7,7 +7,8 @@
 # server een certificaat voor `localhost` krijgt, die CA in de systeemopslag (zoals meet-herverbinden.sh), en de
 # database `klant` met de tabellen van het referentieproject en een login `meting` die alleen leest. Ook de stijlopslag
 # (`stijlen.sql`) met de logins `vuller` (zet de stijlen van motomo erin) en `schrijver` (een collega met schrijfrecht),
-# voor tests/qgis/test_eigen_stijl.py. Daarna:
+# voor tests/qgis/test_eigen_stijl.py. En `gemengd` (gemengde en gebogen geometrie, twee geometriekolommen) en `verboden`
+# (geen leesrecht), voor tests/qgis/test_offline_kopie_taak.py. Daarna:
 #   MOTOMO_TEST_PG=localhost python3 -m pytest tests/qgis/test_herverbinden.py
 set -euo pipefail
 
@@ -55,10 +56,20 @@ CREATE SCHEMA motomo_data;
 CREATE TABLE motomo_data.perceel (identificatie text PRIMARY KEY, gemeente text, geometry geometry(Polygon, 4326));
 CREATE TABLE motomo_data.meetpunt (identificatie text PRIMARY KEY, soort text, geometry geometry(Point, 4326));
 CREATE TABLE motomo_data.perceel__eigendom (identificatie text, volgnummer integer, aard text, PRIMARY KEY (identificatie, volgnummer));
+CREATE TABLE motomo_data.gemengd (id text PRIMARY KEY, soorten text[], details jsonb, geometrie geometry(Geometry, 4326),
+  hulplijn geometry(Geometry, 4326));
 INSERT INTO motomo_data.perceel VALUES
   ('p1', 'Utrecht', ST_GeomFromText('POLYGON((5.12 52.09, 5.1201 52.09, 5.1201 52.0901, 5.12 52.0901, 5.12 52.09))', 4326));
 INSERT INTO motomo_data.meetpunt VALUES ('m1', 'peil', 'SRID=4326;POINT(5.12005 52.09005)'), ('m2', 'anders', 'SRID=4326;POINT(5.1201 52.0901)');
 INSERT INTO motomo_data.perceel__eigendom VALUES ('p1', 1, '2'), ('p1', 2, '10');
+INSERT INTO motomo_data.gemengd VALUES
+  ('vlak', ARRAY['wonen', 'met, komma'], '{"b": {"c": null}}', 'SRID=4326;POLYGON((5.1 52.1, 5.102 52.1, 5.102 52.1002, 5.1 52.1))',
+   'SRID=4326;LINESTRING(5.1 52.1, 5.102 52.1)'),
+  ('boogvlak', NULL, NULL,
+   'SRID=4326;CURVEPOLYGON(COMPOUNDCURVE(CIRCULARSTRING(5.1 52.1, 5.101 52.101, 5.102 52.1), (5.102 52.1, 5.1 52.1)))', NULL),
+  ('multilijn', ARRAY['x'], '[1]', 'SRID=4326;MULTICURVE((5.1 52.1, 5.102 52.1), CIRCULARSTRING(5.1 52.1, 5.101 52.101, 5.102 52.1))',
+   'SRID=4326;CIRCULARSTRING(5.1 52.1, 5.101 52.101, 5.102 52.1)'),
+  ('leeg', NULL, NULL, NULL, NULL);
 GRANT USAGE ON SCHEMA motomo_data TO meting;
 GRANT SELECT ON ALL TABLES IN SCHEMA motomo_data TO meting;
 SQL
@@ -74,5 +85,7 @@ CREATE ROLE schrijver LOGIN PASSWORD '$MOTOMO_TEST_PG_SCHRIJVER' IN ROLE motomo_
 GRANT USAGE ON SCHEMA motomo_data TO schrijver;
 GRANT SELECT ON ALL TABLES IN SCHEMA motomo_data TO schrijver;
 GRANT SELECT ON motomo_stijlen.layer_styles, public.layer_styles TO meting;
+-- Na de GRANT's hierboven: deze tabel mag de login meting niet lezen.
+CREATE TABLE motomo_data.verboden (id integer PRIMARY KEY);
 SQL
 echo "PostGIS met TLS draait op localhost:5432"

@@ -43,6 +43,7 @@ class MotomoPlugin:
             kaartbrug=self.iface.layerTreeCanvasBridge,
             kaart=self._kaart,
             geselecteerde_lagen=lambda: self.iface.layerTreeView().selectedLayers(),
+            open_project=self._open_project,
         )
         self.iface.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.dock)
         QgsProject.instance().readProject.connect(self._project_geopend)
@@ -52,6 +53,12 @@ class MotomoPlugin:
 
     def _succes(self, tekst):
         self.iface.messageBar().pushSuccess("motomo", tekst)
+
+    def _open_project(self, pad):
+        """Opent een project zoals QGIS zelf. `addProject` alleen vraagt niets en gooit niet-opgeslagen werk weg
+        (gemeten op 3.44 en 4.4); `newProject(True)` vraagt eerst om op te slaan en geeft False bij annuleren."""
+        if self.iface.newProject(True):
+            self.iface.addProject(pad)
 
     def _project_geopend(self, *_):
         if self.dock is not None:
