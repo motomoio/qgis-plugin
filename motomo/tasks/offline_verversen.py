@@ -231,8 +231,8 @@ class VerversTask(QgsTask):
                 self._ververst.append(kopie)
             raise
         self._ververst.append(kopie)
-        # Herladen terwijl de taak de volgende tabel schrijft maakte één keer een laag ongeldig (docs/METING.md, "Een
-        # tabel verversen in een open GeoPackage", onder "Niet gemeten").
+        # Eén keer kon QGIS het bestand niet openen bij het herladen terwijl de taak de volgende tabel schreef
+        # (docs/METING.md, "Een tabel verversen in een open GeoPackage", onder "Niet gemeten"). Daarom eerst herladen.
         self._laat_hoofdthread(self.tabel_ververst, kopie.gpkg_tabel)
 
     def _is_in_bewerking(self, gpkg_tabel: str) -> bool:
