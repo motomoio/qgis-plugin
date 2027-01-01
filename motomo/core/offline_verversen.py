@@ -74,7 +74,8 @@ def verversplan(
             te_verversen.append(k.laag_id)
         else:
             overgeslagen.append(Overgeslagen(k.laag_id, k.naam, reden))
-    niet_in_kopie = _niet_in_kopie(kandidaten, bronlagen, weggehaald) if alleen is None else ()
+    genoemd = {laag.laag_id for laag in overgeslagen}
+    niet_in_kopie = _niet_in_kopie(kandidaten, bronlagen, weggehaald, genoemd) if alleen is None else ()
     return Verversplan(tuple(te_verversen), tuple(overgeslagen), niet_in_kopie)
 
 
@@ -120,11 +121,25 @@ def _niet_in_kopie(
     kandidaten: Sequence[Kandidaat],
     bronlagen: Mapping[str, Sequence[tuple[str, str]] | None],
     weggehaald: Mapping[str, Collection[str]],
+    genoemd: Collection[str],
 ) -> tuple[str, ...]:
+    """Kreeg een laag in motomo een ander filter, dan heeft ze daar een andere sleutel (`<tabel>|<kolom>|<filter>`).
+    Staat ze al in `genoemd` (laag-id's), dan is ze niet ook nog "niet in de kopie"."""
+    ander_filter = {
+        (k.project_id, f"{k.kopie.brontabel}|{k.kopie.geometriekolom}|", k.naam)
+        for k in kandidaten
+        if k.laag_id in genoemd and k.kopie is not None
+    }
+
+    def al_genoemd(project_id: str, sleutel: str, naam: str) -> bool:
+        return any(p == project_id and n == naam and sleutel.startswith(begin) for p, begin, n in ander_filter)
+
     aanwezig = {(k.project_id, k.sleutel) for k in kandidaten}
     return tuple(
         naam
         for project_id, lagen in bronlagen.items()
         for sleutel, naam in lagen or ()
-        if (project_id, sleutel) not in aanwezig and sleutel not in weggehaald.get(project_id, ())
+        if (project_id, sleutel) not in aanwezig
+        and sleutel not in weggehaald.get(project_id, ())
+        and not al_genoemd(project_id, sleutel, naam)
     )

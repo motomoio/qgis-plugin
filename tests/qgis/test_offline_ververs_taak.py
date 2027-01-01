@@ -24,7 +24,7 @@ from types import SimpleNamespace
 import pytest
 from osgeo import gdal
 from qgis.core import QgsApplication, QgsFeatureRequest, QgsProject, QgsVectorLayer
-from qgis.PyQt.QtCore import Qt
+from qgis.PyQt.QtCore import QCoreApplication, Qt
 from test_herverbinden import (
     BEHEER,
     HOST,
@@ -510,6 +510,7 @@ def test_filter_werkt_niet_meer(taak_voor, geopend, filter_):  # noqa: F811
 
     assert fout is None
     assert uitkomst.niet_gewisseld == (("gemengd", REDEN_NIEUW_FILTER),) and not uitkomst.afgebroken
+    assert uitkomst.kapotte_filters == (("gemengd", filter_),)  # niet die van de laag zonder filter
     assert namen_van(uitkomst) == ["perceel__eigendom"]
     assert tabel_stand(gpkg, "gemengd") == oud
     assert laag_op("Eén vlak").featureCount() == 1
@@ -1027,20 +1028,26 @@ def test_verversen_van_begin_tot_eind(kaart):
     controleer_heel(gpkg)
 
 
-def test_afbreken_halverwege_op_een_echte_map(kaart, monkeypatch):
-    """De taak staat stil terwijl GDAL de tweede tabel schrijft, tot er op Annuleren is geklikt."""
-    gpkg = kaart.gpkg
-    halverwege_, geklikt, gemeld = threading.Event(), threading.Event(), []
+@pytest.fixture
+def poort(monkeypatch):
+    """De taak staat stil terwijl GDAL de tweede van twee tabellen schrijft (`halverwege`), tot `door`."""
+    p = SimpleNamespace(halverwege=threading.Event(), door=threading.Event(), gemeld=[])
 
     class TaakMetPoort(offline_verversen.VerversTask):
         def setProgress(self, waarde):
-            gemeld.append(waarde)
-            if waarde > 60:  # de tweede van twee tabellen is begonnen en nog niet klaar
-                halverwege_.set()
-                geklikt.wait(60)
+            p.gemeld.append(waarde)
+            if waarde > 60:
+                p.halverwege.set()
+                p.door.wait(60)
             super().setProgress(waarde)
 
     monkeypatch.setattr(projects_tab, "VerversTask", TaakMetPoort)
+    yield p
+    p.door.set()
+
+
+def test_afbreken_halverwege_op_een_echte_map(kaart, poort):
+    gpkg = kaart.gpkg
     with bron_met(WIJZIG_GEMENGD, HERSTEL_GEMENGD), bron_met(VEEL_EIGENDOM, VEEL_EIGENDOM_WEG):
         kaart.inloggen(gemengd=NIEUWER, perceel__eigendom=NIEUWER)
         assert verouderd(kaart) == {*VAN_GEMENGD, "Eigendom"}
@@ -1048,13 +1055,13 @@ def test_afbreken_halverwege_op_een_echte_map(kaart, monkeypatch):
         try:
             kaart.paneel.ververs.click()
             regel = ov.TABEL_REGEL.format(nummer=2, totaal=2, tabel="perceel__eigendom")
-            pomp(lambda: halverwege_.is_set() and kaart.paneel.voortgang.text() == regel, 60)
+            pomp(lambda: poort.halverwege.is_set() and kaart.paneel.voortgang.text() == regel, 60)
             kaart.paneel.annuleren.click()
         finally:
-            geklikt.set()  # ook als de test faalt: de taak mag niet blijven wachten
+            poort.door.set()  # ook als de test faalt: de taak mag niet blijven wachten
         melding = kaart.tot_rust()
 
-    assert 60 < gemeld[-1] < 90  # GDAL stopte midden in de tabel
+    assert 60 < poort.gemeld[-1] < 90  # GDAL stopte midden in de tabel
     assert melding == f"{op.VERVERST.format(lagen=', '.join(VAN_GEMENGD))} {op.GESTOPT}"
     assert verouderd(kaart) == {"Eigendom"}
     assert {standen_in(kaart.tab)[naam] for naam in VAN_GEMENGD} == {ACTUEEL}
@@ -1064,6 +1071,63 @@ def test_afbreken_halverwege_op_een_echte_map(kaart, monkeypatch):
     assert laag_op("Eigendom").featureCount() == 2
     assert resten(gpkg) == []
     controleer_heel(gpkg)
+
+
+@pytest.mark.parametrize("hoe", ["dock dicht", "uitloggen"])
+def test_stoppen_zonder_annuleren_op_een_echte_map(kaart, poort, monkeypatch, hoe):
+    """De taak schrijft nog als het tabblad haar loslaat: het paneel leest het bestand pas na haar einde."""
+    gpkg, tab, dock = kaart.gpkg, kaart.tab, kaart.plugin.dock
+    gelezen, echt = [], projects_tab.offline_lagen
+
+    def lees(project):
+        gelezen.append(poort.door.is_set())
+        return echt(project)
+
+    dock.tabs.setCurrentWidget(tab)
+    dock.parentWidget().show()
+    dock.show()
+    assert tab.isVisible()
+    with bron_met(WIJZIG_GEMENGD, HERSTEL_GEMENGD), bron_met(VEEL_EIGENDOM, VEEL_EIGENDOM_WEG):
+        kaart.inloggen(gemengd=NIEUWER, perceel__eigendom=NIEUWER)
+        oud = tabel_stand(gpkg, "perceel__eigendom")
+        datums = gekopieerd_op(kaart)
+        try:
+            kaart.paneel.ververs.click()
+            pomp(poort.halverwege.is_set, 60)
+            pomp(lambda: laag_op("Vlakken").featureCount() == 3)
+            (taak,) = [t for t in tab._beheer.taken if isinstance(t, offline_verversen.VerversTask)]
+            monkeypatch.setattr(projects_tab, "offline_lagen", lees)
+            if hoe == "dock dicht":
+                dock.close()
+                dock.show()  # meteen weer open: vergelijken wacht ook
+                pomp(lambda: not tab.bezig, 30)
+            else:
+                kaart.plugin.sessie.huidig = None
+                dock.login.sessie_gewijzigd.emit()
+            tab._lagen_bijwerken()
+            QCoreApplication.processEvents()
+            assert taak.isCanceled() and taak in tab._beheer.taken and gelezen == []
+            assert not kaart.paneel.ververs.isEnabled()
+        finally:
+            poort.door.set()
+        pomp(lambda: gelezen and not tab._beheer.taken and not tab.bezig, 60)
+
+    assert all(gelezen)
+    nieuw = datums | {("gemengd", "geometrie"): NU}
+    assert set(datums.values()) == {OUD} and gekopieerd_op(kaart) == nieuw
+    assert kaart.plugin.meldingen == []
+    assert laag_op("Vlakken").featureCount() == 3 and laag_op("Eigendom").featureCount() == 2
+    assert tabel_stand(gpkg, "perceel__eigendom") == oud
+    assert resten(gpkg) == []
+    controleer_heel(gpkg)
+    if hoe == "dock dicht":
+        wacht_tot_vergeleken(tab)
+        assert verouderd(kaart) == {"Eigendom"} and kaart.paneel.ververs.isEnabled()
+    else:
+        assert standen_in(tab) == datum_per_laag(kaart.project)
+        assert kaart.paneel.ververs.toolTip() == op.TIP_GEEN_SESSIE
+        kaart.inloggen(gemengd=NIEUWER, perceel__eigendom=NIEUWER)
+        assert kaart.paneel.ververs.isEnabled()
 
 
 def test_per_laag_op_een_echte_map(kaart):

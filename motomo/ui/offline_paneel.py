@@ -22,7 +22,7 @@ from qgis.PyQt.QtWidgets import (
 )
 
 from ..core.offline_stand import MOMENTOPNAME, ONBEKEND, OfflineLaag, oudste, tijd_tekst
-from ..core.offline_verversen import Verversplan
+from ..core.offline_verversen import REDEN_NIEUW_FILTER, Overgeslagen, Verversplan
 from ..tasks.offline_verversen import Uitkomst
 from .offline_venster import ANNULEREN
 
@@ -51,6 +51,9 @@ TIP_BEZIG = "Er wordt al ververst."
 VOORBEREIDEN = "Het verversen wordt voorbereid…"
 VERVERST = "Ververst: {lagen}."
 NIET_VERVERST = "Niet ververst: {lagen}."
+TOONT_NIEUW = "Toont wel de nieuwe inhoud: {lagen}."  # als NIET_VERVERST, maar de tabel ververste via een andere laag
+REDEN_ANDER_FILTER = "Het filter van {lagen} werkt niet op de nieuwe inhoud."
+REDEN_EEN_FILTER = "Het filter van een laag op deze tabel werkt niet op de nieuwe inhoud."
 NIET_IN_KOPIE = (
     "In het motomo-project staan lagen die niet in deze kopie zitten: {lagen}. "
     "Maak vanuit het online project een nieuwe offline map om ze mee te nemen."
@@ -65,6 +68,7 @@ GEEN_SERVICE_VERVERSEN = (
     "Verversen kan niet: de beveiligde verbinding met de database is niet ingesteld. Er is niets ververst. "
     "Zie het logboek."
 )
+VOORBEREIDEN_MISLUKT = "Het verversen is mislukt. Er is niets ververst."
 NIETS_VERVERST_REDEN = NIETS_VERVERST + " {reden}"  # de reden komt van de dienst van motomo
 
 LAAG_ID = Qt.ItemDataRole.UserRole  # op kolom 0 van elke rij
@@ -81,29 +85,47 @@ def stand_tekst(laag: OfflineLaag, stand: str | None) -> str:
     return stand
 
 
-def uitkomst_tekst(plan: Verversplan, uitkomst: Uitkomst | None, namen: Mapping[str, Sequence[str]]) -> str:
+def uitkomst_tekst(
+    plan: Verversplan,
+    uitkomst: Uitkomst | None,
+    namen: Mapping[str, Sequence[str]],
+    toont_nieuw: Sequence[Overgeslagen] = (),
+    kapot: Mapping[str, Sequence[str]] | None = None,
+) -> str:
     """De melding na het verversen; `uitkomst` is None als er geen taak is gestart. `namen` geeft per `gpkg_tabel` de
-    namen van de lagen erop. Een laag in `plan.overgeslagen` staat in de melding als niet ververst: haal er lagen uit
-    waarvan de tabel via een andere laag toch ververst is."""
+    namen van de lagen erop, zonder de overgeslagen lagen: die staan met hun reden in `plan.overgeslagen`, of in
+    `toont_nieuw` als hun tabel via een andere laag toch ververst is. `kapot` geeft per `gpkg_tabel` de namen van de
+    lagen waarvan het filter niet meer werkt."""
 
-    def op_tabellen(tabellen: Iterable[str]) -> list[str]:
-        return [naam for tabel in tabellen for naam in namen.get(tabel, (tabel,))]
+    def op_tabel(tabel: str) -> Sequence[str]:
+        return namen.get(tabel, (tabel,))
 
-    ververst = op_tabellen(kopie.gpkg_tabel for kopie in uitkomst.ververst) if uitkomst else []
+    def reden_voor(naam: str, tabel: str, reden: str) -> str:
+        schuldig = (kapot or {}).get(tabel, ())
+        if reden != REDEN_NIEUW_FILTER or naam in schuldig:
+            return reden
+        return REDEN_ANDER_FILTER.format(lagen=", ".join(schuldig)) if schuldig else REDEN_EEN_FILTER
+
+    ververst = [naam for kopie in uitkomst.ververst for naam in op_tabel(kopie.gpkg_tabel)] if uitkomst else []
     niet = [(laag.naam, laag.reden) for laag in plan.overgeslagen]
     if uitkomst:
-        niet += [(naam, reden) for tabel, reden in uitkomst.niet_gewisseld for naam in op_tabellen((tabel,))]
+        niet += [(n, reden_voor(n, tabel, reden)) for tabel, reden in uitkomst.niet_gewisseld for n in op_tabel(tabel)]
     delen = []
     if ververst:
         delen.append(VERVERST.format(lagen=", ".join(ververst)))
+    if toont_nieuw:
+        delen.append(TOONT_NIEUW.format(lagen=_met_reden((laag.naam, laag.reden) for laag in toont_nieuw)))
     if niet:
-        lagen = "; ".join(f"{naam} ({reden[:-1] if reden.endswith('.') else reden})" for naam, reden in niet)
-        delen.append(NIET_VERVERST.format(lagen=lagen))
+        delen.append(NIET_VERVERST.format(lagen=_met_reden(niet)))
     if plan.niet_in_kopie:
         delen.append(NIET_IN_KOPIE.format(lagen=", ".join(plan.niet_in_kopie)))
     if uitkomst and uitkomst.afgebroken:
         delen.append(GESTOPT)
     return " ".join(delen) or NIETS_VERVERST
+
+
+def _met_reden(lagen: Iterable[tuple[str, str]]) -> str:
+    return "; ".join(f"{naam} ({reden[:-1] if reden.endswith('.') else reden})" for naam, reden in lagen)
 
 
 def _stand_tip(laag: OfflineLaag) -> str:

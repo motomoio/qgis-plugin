@@ -16,8 +16,9 @@ Het formaat volgt [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/); vers
   wijzigingen terug.
 - Een laag waarvan het filter op de nieuwe inhoud niet meer werkt, bijvoorbeeld omdat een kolom weg is, wordt niet
   ververst en houdt zijn oude inhoud. De slotmelding noemt hem.
-- Lagen die niet meer zo in het motomo-project staan, worden niet ververst. De slotmelding noemt ze. De knop noemt ook
-  lagen uit het motomo-project die niet in je kopie zitten; maak een nieuwe offline map om die mee te nemen.
+- Lagen die niet meer zo in het motomo-project staan, worden niet ververst; ze tonen wel nieuwe inhoud als een andere
+  laag dezelfde tabel ververst. De slotmelding noemt ze. De knop noemt ook lagen uit het motomo-project die niet in je
+  kopie zitten; maak een nieuwe offline map om die mee te nemen.
 - Het GeoPackage wordt door verversen niet kleiner, en groeit tijdens het verversen. Wil je een klein bestand, maak dan
   een nieuwe offline map.
 

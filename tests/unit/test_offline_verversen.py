@@ -114,6 +114,18 @@ def test_niet_in_kopie_kijkt_per_project():
     assert verversplan([kandidaat("a")], {}, bronlagen, {}).niet_in_kopie == ("Panden van twee",)
 
 
+def test_een_genoemde_laag_met_een_ander_filter_is_niet_ook_niet_in_de_kopie():
+    """In motomo kreeg de laag een ander filter, dus een andere sleutel."""
+    lagen = (("pand|geometrie|nieuw", "Panden"), ("pand|geometrie|x", "Wegen"), ("weg|geometrie|", "Panden"))
+    bronlagen = {"p1": lagen}
+    kandidaten = [kandidaat("a", naam="Panden", sleutel="pand|geometrie|oud")]
+    plan = verversplan(kandidaten, {"a": VEROUDERD}, bronlagen, {})
+    assert plan.overgeslagen == (Overgeslagen("a", "Panden", REDEN_UIT_PROJECT),)
+    assert plan.niet_in_kopie == ("Wegen", "Panden")  # de laatste op een andere tabel
+    # Wordt de laag niet genoemd, dan hoort die van motomo in de melding.
+    assert verversplan(kandidaten, {"a": ACTUEEL}, bronlagen, {}).niet_in_kopie == ("Panden", "Wegen", "Panden")
+
+
 def test_aanbouw_tabel():
     assert aanbouw_tabel("pand__hoogtelijn") == "pand__hoogtelijn__motomo_nieuw"
 

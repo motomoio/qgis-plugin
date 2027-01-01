@@ -59,6 +59,7 @@ class Uitkomst:
     ververst: tuple[Gekopieerd, ...]
     niet_gewisseld: tuple[tuple[str, str], ...]  # (gpkg_tabel, reden)
     afgebroken: bool
+    kapotte_filters: tuple[tuple[str, str], ...] = ()  # (gpkg_tabel, filter), bij `REDEN_NIEUW_FILTER`
 
 
 class VerversTask(QgsTask):
@@ -98,6 +99,7 @@ class VerversTask(QgsTask):
         self.fout: KopieFout | None = None
         self._ververst: list[Gekopieerd] = []
         self._niet_gewisseld: list[tuple[str, str]] = []
+        self._kapotte_filters: list[tuple[str, str]] = []
         self._te_herladen: list[str] = []
         self._herladen = threading.Event()
         self._afgebroken = True  # tot `run` zelf klaar is: geannuleerd voor het begin loopt `run` niet
@@ -174,7 +176,9 @@ class VerversTask(QgsTask):
             rijen = self._kopieer(bron, tabel, [k.naam for k in kolommen], index)
             self._stop_bij_annuleren()
             na = self._vraag_bijgewerkt()
-            if not _filters_werken(self._gpkg, tabel.gpkg_tabel, self._filters.get(tabel.gpkg_tabel, ())):
+            kapot = _kapotte_filters(self._gpkg, tabel.gpkg_tabel, self._filters.get(tabel.gpkg_tabel, ()))
+            if kapot:
+                self._kapotte_filters += [(tabel.gpkg_tabel, filter_) for filter_ in kapot]
                 return REDEN_NIEUW_FILTER, na
             self._stop_bij_annuleren()
             bijgewerkt = _vroegste(voor.get(tabel.tabel), na.get(tabel.tabel), TITEL)
@@ -255,7 +259,10 @@ class VerversTask(QgsTask):
         except Exception as fout:  # noqa: BLE001 - als in `_herlaad`
             _log(fout)
         if self.klaar is not None:
-            self.klaar(self.fout, Uitkomst(tuple(self._ververst), tuple(self._niet_gewisseld), self._afgebroken))
+            uitkomst = Uitkomst(
+                tuple(self._ververst), tuple(self._niet_gewisseld), self._afgebroken, tuple(self._kapotte_filters)
+            )
+            self.klaar(self.fout, uitkomst)
 
 
 def ruim_aanbouw(gpkg: str) -> None:
@@ -314,17 +321,20 @@ def laat_aanbouw_los(gpkg: str, gpkg_tabel: str) -> None:
         _log(fout)
 
 
-def _filters_werken(gpkg: str, tabel: str, filters: Sequence[str]) -> bool:
-    """Werkt elk filter van de lagen op `tabel` ook op zijn aanbouwtabel? `_GdalFout` als dat niet na te gaan is."""
-    filters = [filter_ for filter_ in filters if filter_]
+def _kapotte_filters(gpkg: str, tabel: str, filters: Sequence[str]) -> list[str]:
+    """De filters van de lagen op `tabel` die op zijn aanbouwtabel niet werken. `_GdalFout` als dat niet na te gaan
+    is."""
+    filters = list(dict.fromkeys(filter_ for filter_ in filters if filter_))
     if not filters:
-        return True
+        return []
     nieuw = aanbouw_tabel(tabel)
     kolommen_oud, kolommen_nieuw = _kolommen(gpkg, tabel), _kolommen(gpkg, nieuw)
-    if any(verdwenen_kolom(filter_, kolommen_oud, kolommen_nieuw) for filter_ in filters):
-        return False
     try:
-        return all(_filter_werkt(gpkg, nieuw, filter_) for filter_ in filters)
+        return [
+            filter_
+            for filter_ in filters
+            if verdwenen_kolom(filter_, kolommen_oud, kolommen_nieuw) or not _filter_werkt(gpkg, nieuw, filter_)
+        ]
     except KopieFout:  # met de tekst van het offline project
         pass
     raise _GdalFout  # buiten de except: de traceback van de andere fout houdt het bestand vast

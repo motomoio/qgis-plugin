@@ -20,6 +20,7 @@ from test_projects_tab import (
     BASIS,
     PID,
     PROJECTEN,
+    ZONDER,
     pomp,
     tabs_sluiten,  # noqa: F401 - autouse: de tabs na elke test sluiten
 )
@@ -155,9 +156,9 @@ class NepTaak(QgsTask):
     def cancel(self):
         self.geannuleerd += 1
 
-    def eind(self, *ververst, fout=None, niet=(), afgebroken=False):
+    def eind(self, *ververst, fout=None, niet=(), afgebroken=False, kapot=()):
         kopieen = tuple(Gekopieerd(tabel, "geometrie", tabel, 2, NIEUWER, ()) for tabel in ververst)
-        self.klaar(fout, Uitkomst(kopieen, tuple(niet), afgebroken))
+        self.klaar(fout, Uitkomst(kopieen, tuple(niet), afgebroken, tuple(kapot)))
 
     def ruim_op(self):
         super().cancel()
@@ -412,8 +413,8 @@ def test_laag_uit_het_motomo_project_en_laag_erbij(kopie, taken):
     assert taak.tabellen == ("pand_actueel",)
     taak.eind("pand_actueel")
     (melding,) = o.succes
-    # De berichtenbalk leest HTML: de naam uit het .qgz is ontsnapt.
-    erbij = "Meetpunt, Perceel, Wegdeel, Wijk &lt;'Oost'&gt;, eigendom, gebruik, x"
+    # De berichtenbalk leest HTML: de naam uit het .qgz is ontsnapt. Meetpunt staat er al in met een reden.
+    erbij = "Perceel, Wegdeel, Wijk &lt;'Oost'&gt;, eigendom, gebruik, x"
     assert melding == " ".join(
         (PANDEN, f"Niet ververst: Meetpunt {reden(REDEN_UIT_PROJECT)}.", op.NIET_IN_KOPIE.format(lagen=erbij))
     )
@@ -430,21 +431,88 @@ def test_een_laag_die_erbij_kwam(kopie, taken):
     assert nieuw and all(naam in melding.split(op.NIET_IN_KOPIE.split("{")[0])[1] for naam in nieuw)
 
 
-@pytest.mark.parametrize("gewisseld", [True, False])
-def test_overgeslagen_zusterlaag(kopie, taken, monkeypatch, gewisseld):
-    """Haar tabel ververst via een andere laag: dan heeft ook zij de nieuwe inhoud en is ze niet "niet ververst"."""
+UIT_PROJECT = "Pand gefilterd (De laag staat zo niet meer in het motomo-project)"
+
+
+def verouder_sleutel(kopie, naam="Pand gefilterd"):
+    """De laag staat met een ander filter in motomo dan in de kopie."""
+    kopie.lagen[naam].setCustomProperty(layers.KEY_PROPERTY, "pand_actueel|geometrie|oud filter")
+
+
+@pytest.mark.parametrize("per_laag", [False, True])
+def test_overgeslagen_zusterlaag(kopie, taken, monkeypatch, per_laag):
+    """Haar tabel ververst via een andere laag: ze wordt gemeld met haar reden, en toont wel de nieuwe inhoud."""
     monkeypatch.setattr(projects_tab.layers, "read_layers", zonder())
     o = open_tab()
-    kopie.lagen["Pand gefilterd"].setCustomProperty(layers.KEY_PROPERTY, "pand_actueel|geometrie|anders")
-    taak = begin(o, taken)
-    assert taak.tabellen == ("pand_actueel",)
-    if gewisseld:
-        taak.eind("pand_actueel")
-        assert meldingen(o) == [PANDEN]
+    verouder_sleutel(kopie)
+    o.paneel.ververs_gevraagd.emit((kopie.lagen["Pand"].id(),) if per_laag else None)
+    pomp(lambda: taken)
+    assert taken[0].tabellen == ("pand_actueel",) and taken[0].filters == {"pand_actueel": (FILTER,)}
+    taken[0].eind("pand_actueel")
+    assert meldingen(o) == o.succes == [f"Ververst: Pand. Toont wel de nieuwe inhoud: {UIT_PROJECT}."]
+
+
+def test_per_laag_op_een_laag_uit_het_project(kopie, taken, monkeypatch):
+    """Haar zusterlaag mag wel, maar daar is niet om gevraagd."""
+    monkeypatch.setattr(projects_tab.layers, "read_layers", zonder())
+    o = open_tab()
+    verouder_sleutel(kopie)
+    assert tot_melding(o, (kopie.lagen["Pand gefilterd"].id(),)) == f"Niet ververst: {UIT_PROJECT}."
+    assert taken == []
+
+
+def test_alleen_het_filter_gewijzigd_in_motomo(kopie, taken, monkeypatch):
+    """Dezelfde laag heet niet ook nog "niet in deze kopie"."""
+    nieuw = layers.SourceLayer("pand_actueel|geometrie|nieuw filter", "pand_actueel", "Pand gefilterd", None)
+    monkeypatch.setattr(projects_tab.layers, "read_layers", lambda qgz: [*zonder()(qgz), nieuw])
+    o = open_tab()
+    verouder_sleutel(kopie)
+    begin(o, taken).eind("pand_actueel")
+    assert meldingen(o) == [f"Ververst: Pand. Toont wel de nieuwe inhoud: {UIT_PROJECT}."]
+
+
+def test_twee_projecten_op_een_tabel(kopie, taken, monkeypatch):
+    """Het tweede project is niet op te halen."""
+    monkeypatch.setattr(projects_tab.layers, "read_layers", zonder())
+    kopie.lagen["Pand gefilterd"].setCustomProperty(layers.PROJECT_PROPERTY, ZONDER)
+    o = open_tab()
+    begin(o, taken).eind("pand_actueel")
+    r = reden(REDEN_PROJECT_WEG)
+    assert meldingen(o) == [f"Ververst: Pand. Toont wel de nieuwe inhoud: Pand gefilterd {r}."]
+
+
+def test_tabel_met_overgeslagen_zusterlaag_niet_gewisseld(kopie, taken, monkeypatch):
+    monkeypatch.setattr(projects_tab.layers, "read_layers", zonder())
+    o = open_tab()
+    verouder_sleutel(kopie)
+    begin(o, taken).eind(niet=[("pand_actueel", REDEN_GEEN_LEESRECHT)])
+    assert meldingen(o) == o.meldingen == [f"Niet ververst: {UIT_PROJECT}; Pand {reden(REDEN_GEEN_LEESRECHT)}."]
+
+
+@pytest.mark.parametrize("bekend", [True, False])
+def test_kapot_filter_van_een_laag(kopie, taken, monkeypatch, bekend):
+    """Alleen de laag met het filter krijgt dat als reden; de andere noemt haar."""
+    monkeypatch.setattr(projects_tab.layers, "read_layers", zonder())
+    o = open_tab()
+    kapot = (("pand_actueel", FILTER),) if bekend else ()
+    begin(o, taken).eind(niet=[("pand_actueel", REDEN_NIEUW_FILTER)], kapot=kapot)
+    if bekend:
+        pand = "Pand (Het filter van Pand gefilterd werkt niet op de nieuwe inhoud)"
+        assert o.meldingen == [f"Niet ververst: {pand}; Pand gefilterd {reden(REDEN_NIEUW_FILTER)}."]
     else:
-        taak.eind(niet=[("pand_actueel", REDEN_NIEUW_FILTER)])
-        r = reden(REDEN_NIEUW_FILTER)
-        assert meldingen(o) == o.meldingen == [f"Niet ververst: Pand {r}; Pand gefilterd {r}."]
+        r = "(Het filter van een laag op deze tabel werkt niet op de nieuwe inhoud)"
+        assert o.meldingen == [f"Niet ververst: Pand {r}; Pand gefilterd {r}."]
+
+
+def test_kapot_filter_van_een_eigen_laag(kopie, taken, monkeypatch):
+    monkeypatch.setattr(projects_tab.layers, "read_layers", zonder())
+    eigen = "\"id\" = 'b'"
+    voeg_laag_toe(kopie.gpkg, "Zelf", "pand_actueel", eigen)
+    o = open_tab()
+    begin(o, taken).eind(niet=[("pand_actueel", REDEN_NIEUW_FILTER)], kapot=(("pand_actueel", eigen),))
+    r = "(Het filter van Zelf werkt niet op de nieuwe inhoud)"
+    zelf = f"Zelf {reden(REDEN_NIEUW_FILTER)}"
+    assert o.meldingen == [f"Niet ververst: Pand {r}; Pand gefilterd {r}; {zelf}."]
 
 
 def test_overgeslagen_zusterlaag_na_annuleren(kopie, taken, monkeypatch):
@@ -571,7 +639,7 @@ def test_fout_bij_het_voorbereiden(kopie, taken, monkeypatch, geval):
         verwacht = ANDERE_LOGIN
     elif geval == "onverwacht":
         monkeypatch.setattr(projects_tab, "leesbaar", gooi(RuntimeError("password=geheim")))
-        verwacht = MISLUKT
+        verwacht = "Het verversen is mislukt. Er is niets ververst."
     elif geval == "dienst":
         o.routes.login = json_response(409, {"statusCode": 409, "code": NO_DB_LOGIN, "message": "x"})
         verwacht = f"Er is niets ververst. {projects_tab.ZET_OP_UITLEG[NO_DB_LOGIN]}"
@@ -675,8 +743,8 @@ def test_dock_dicht_tijdens_het_verversen(kopie, taken):
     taak.tabel_begonnen.emit(1, 1, "pand_actueel")
     taak.eind("pand_actueel", afgebroken=True)
     taak.taskTerminated.emit()
+    pomp(lambda: o.paneel.ververs.isEnabled())
     assert not o.paneel.voortgang.isVisible() and meldingen(o) == []
-    assert o.paneel.ververs.isEnabled()
 
 
 def test_dock_dicht_tijdens_het_voorbereiden(kopie, taken):
@@ -740,3 +808,120 @@ def test_tijdens_het_verversen_leest_het_paneel_het_bestand_niet(kopie, taken, m
     taak.eind("pand_actueel")
     pomp(lambda: rustig(o))
     assert gelezen and o.paneel.ververs.isEnabled()
+
+
+@pytest.fixture
+def gelezen(monkeypatch):
+    """Telt hoe vaak het tabblad de rijen uit het GeoPackage leest."""
+    keren, echt = [], projects_tab.offline_lagen
+    monkeypatch.setattr(projects_tab, "offline_lagen", lambda project: keren.append(1) or echt(project))
+    return keren
+
+
+def stop(o, taak):
+    """Het einde van een geannuleerde taak, in de volgorde van QGIS."""
+    taak.eind(afgebroken=True)
+    taak.taskTerminated.emit()
+
+
+def test_na_dock_dicht_leest_het_paneel_pas_na_de_taak(kopie, taken, gelezen):
+    """De geannuleerde taak schrijft nog even door, ook als het dock alweer open is."""
+    o = open_tab()
+    taak = begin(o, taken)
+    gelezen.clear()
+    o.tab.annuleer()
+    o.tab.ververs_als_nodig()
+    o.tab._lagen_bijwerken()
+    pomp(lambda: rustig(o))
+    assert gelezen == [] and tip(o) == op.TIP_BEZIG and len(rijen(o.paneel)) == len(LAGEN)
+
+    n = aantal(o, "/entities")
+    o.routes.antwoorden["/entities"] = catalogus()
+    stop(o, taak)
+    pomp(lambda: tip(o) == op.TIP_NIETS_VEROUDERD and rustig(o))
+    assert gelezen and aantal(o, "/entities") == n + 1 and meldingen(o) == []
+
+
+def test_dock_blijft_dicht_tot_na_de_taak(kopie, taken, gelezen):
+    """Dan wel de rijen, en vergelijken bij het tonen."""
+    o = open_tab()
+    taak = begin(o, taken)
+    o.ouder.hide()
+    o.tab.annuleer()
+    gelezen.clear()
+    n = len(o.routes.calls)
+    stop(o, taak)
+    pomp(lambda: gelezen)
+    pomp(lambda: rustig(o))
+    assert o.routes.calls[n:] == [] and o.tab._ververs_bij_tonen
+
+
+def test_na_uitloggen_leest_het_paneel_pas_na_de_taak(kopie, taken, gelezen):
+    o = open_tab()
+    taak = begin(o, taken)
+    gelezen.clear()
+    o.ingelogd = False
+    o.tab.sessie_bijgewerkt()
+    o.tab._lagen_bijwerken()
+    assert gelezen == []
+    datum = op.GEKOPIEERD.format(tijd=op.tijd_tekst(KOPIE))  # de standen gelden niet meer
+    assert rijen(o.paneel) == [(naam, datum) for naam, *_ in LAGEN]
+    n = len(o.routes.calls)
+    stop(o, taak)
+    pomp(lambda: gelezen)
+    assert rijen(o.paneel) == [(naam, datum) for naam, *_ in LAGEN]
+    pomp(lambda: rustig(o))
+    assert o.routes.calls[n:] == [] and not o.tab._ververs_bij_tonen and tip(o) == op.TIP_GEEN_SESSIE
+
+
+@pytest.mark.parametrize("dock_dicht", [False, True])
+def test_hetzelfde_project_opnieuw_open_tijdens_de_taak(kopie, taken, gelezen, tmp_path, dock_dicht):
+    o = open_tab()
+    qgz = str(tmp_path / "proef.qgz")
+    assert kopie.project.write(qgz)
+    taak = begin(o, taken)
+    if dock_dicht:
+        o.tab.annuleer()
+    gelezen.clear()
+    kopie.project.clear()
+    o.tab.project_gesloten()
+    assert o.paneel.isHidden()
+    assert kopie.project.read(qgz)
+    o.tab.project_geopend()
+    pomp(lambda: rustig(o))
+    assert gelezen == [] and o.paneel.isHidden()  # er is nog niets om te tonen
+    stop(o, taak)
+    pomp(lambda: gelezen and rustig(o) and o.paneel.ververs.isEnabled())
+    assert len(rijen(o.paneel)) == len(LAGEN) and o.paneel.isVisible()
+    assert meldingen(o) == ([] if dock_dicht else [op.PROJECT_GEWISSELD])
+
+
+def test_een_ander_project_wordt_meteen_gelezen(kopie, taken, gelezen, tmp_path):
+    """De taak schrijft in een ander bestand."""
+    o = open_tab()
+    taak = begin(o, taken)
+    gelezen.clear()
+    kopie.project.clear()
+    ander = tmp_path / "ander.gpkg"
+    maak_gpkg(ander)
+    voeg_laag_toe(ander, "Ander pand", "pand_actueel", project=PID, key="pand_actueel|geometrie|")
+    kopie.project.writeEntry(*EIGENSCHAP, json.dumps({"projecten": [{"id": PID, "naam": "Ander"}]}))
+    o.tab.project_geopend()
+    assert gelezen and [naam for naam, _stand in rijen(o.paneel)] == ["Ander pand"]
+    pomp(lambda: rustig(o))
+    assert tip(o) == op.TIP_BEZIG
+    stop(o, taak)
+    pomp(lambda: o.paneel.ververs.isEnabled())
+    assert meldingen(o) == [op.PROJECT_GEWISSELD]
+
+
+def test_een_fout_na_een_leeg_plan_komt_in_het_logboek(kopie, taken, monkeypatch):
+    monkeypatch.setattr(projects_tab.layers, "read_layers", zonder())
+    o = open_tab()
+    o.routes.antwoorden["/entities"] = catalogus()
+    logboek = []
+    monkeypatch.setattr(projects_tab.QgsMessageLog, "logMessage", lambda tekst, *_a, **_kw: logboek.append(tekst))
+    monkeypatch.setattr(o.tab, "_offline_terugzetten", gooi(RuntimeError("password=geheim")))
+    o.paneel.ververs_gevraagd.emit(None)
+    pomp(lambda: logboek and rustig(o))
+    assert logboek == ["offline map verversen: RuntimeError"] and meldingen(o) == [op.NIETS_VERVERST]

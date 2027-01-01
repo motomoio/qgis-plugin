@@ -81,6 +81,7 @@ from ..core.geometry import geojson_to_wkt
 from ..core.offline_inventaris import Brontabel, Inventaris, NietMee, heeft_motomo_lagen, inventaris, zonder
 from ..core.offline_kopie import Paden, gpkg_tabel, paden
 from ..core.offline_lezen import (
+    gebruikt,
     in_bewerking,
     is_offline,
     kandidaten,
@@ -226,10 +227,10 @@ class Foutteksten:
 
 
 OFFLINE_MAKEN = Foutteksten(ov.ONBEREIKBAAR, ov.ANDERE_LOGIN, ov.MISLUKT, "offline map")
-OFFLINE_VERVERSEN = Foutteksten(
+OFFLINE_VERVERSEN = Foutteksten(  # vóór de taak: dan is er nog niets ververst
     offline_verversen.GEEN_VERBINDING,
     offline_verversen.ANDERE_LOGIN,
-    offline_verversen.MISLUKT,
+    op.VOORBEREIDEN_MISLUKT,
     "offline map verversen",
     op.NIETS_VERVERST_REDEN,
 )
@@ -519,8 +520,8 @@ class _Verversing:
     plan: Verversplan
     gpkg: str
     tabellen: tuple[Brontabel, ...]
-    filters: dict[str, tuple[str, ...]]  # per `gpkg_tabel`, van elke laag erop
-    namen: dict[str, tuple[str, ...]]  # idem
+    op_tabel: dict[str, tuple[tuple[str, str], ...]]  # per `gpkg_tabel` de (naam, filter) van elke laag erop
+    namen: dict[str, tuple[str, ...]]  # per `gpkg_tabel`, zonder de overgeslagen lagen
     tabel_van: dict[str, str]  # per laag-id van motomo in `gpkg`
 
 
@@ -610,6 +611,8 @@ class ProjectsTab(QWidget):
         # De kopie verversen: "rust", "voorbereiden" (ophalen en leesrechten) of "verversen" (de taak loopt).
         self.kopie_ververs_stand = "rust"
         self._kopie_ververs: VerversTask | None = None
+        # De laatste taak en haar GeoPackage, tot haar einde: ook als het tabblad haar losliet, schrijft ze nog even.
+        self._kopie_schrijver: tuple[VerversTask, str] | None = None
         self._kopie_ververs_nummer = 0  # telt elke verversing die eindigt; een laat antwoord doet dan niets
         self._kopie_ververs_gewisseld = False  # tijdens de taak ging een ander QGIS-project open
 
@@ -820,7 +823,8 @@ class ProjectsTab(QWidget):
         self.offline_stand = "rust"  # een lopende kopie is geannuleerd en ruimt haar map zelf op
         self._offline = None
         if self.kopie_ververs_stand != "rust":
-            self._ververs_bij_tonen = True  # een lopende taak is geannuleerd en herlaadt zelf wat al gewisseld was
+            # Een lopende taak is geannuleerd en herlaadt zelf wat al gewisseld was; zie ook `_kopie_taak_voorbij`.
+            self._ververs_bij_tonen = True
             self._kopie_ververs_rust()
         if not self._projecten:
             self._geladen = False
@@ -1625,15 +1629,22 @@ class ProjectsTab(QWidget):
 
     def _offline_bijwerken(self) -> None:
         """Leest het geopende project opnieuw. Het paneel staat er alleen bij een offline kopie, met of zonder
-        sessie. Terwijl de kopie ververst wordt blijven de rijen staan; `_kopie_ververs_klaar` leest ze opnieuw."""
+        sessie. Terwijl de taak in het bestand schrijft blijven de rijen van de vorige keer staan; waren die er niet,
+        dan komt het paneel pas na de taak. Aan het einde leest `_kopie_ververs_klaar` of `_kopie_taak_voorbij`."""
         project = QgsProject.instance()
         offline = is_offline(project)
+        bezet = offline and self._kopie_wordt_geschreven()
         if not offline:
             self._offline_gelezen = ()
-        elif not self._kopie_wordt_geschreven():
+        elif bezet:
+            self._offline_gelezen = tuple(la for la in self._offline_gelezen if project.mapLayer(la.laag_id))
+        else:
             self._offline_gelezen = offline_lagen(project)
+        if self._offline_gelezen or (offline and not bezet):
             self.kopie_paneel.toon(self._offline_gelezen, self._offline_standen, self._offline_regel)
-        self.kopie_paneel.setVisible(offline)
+            self.kopie_paneel.show()
+        else:
+            self.kopie_paneel.hide()
         self._verversknop_bijwerken()
 
     def _offline_vergelijken(
@@ -1852,17 +1863,19 @@ class ProjectsTab(QWidget):
     # -- offline kopie verversen --------------------------------------------------------------------------
 
     def _kopie_wordt_geschreven(self) -> bool:
-        """Schrijft de taak nu in het GeoPackage van het geopende project? Lees het dan niet."""
-        return self._kopie_ververs is not None and not self._kopie_ververs_gewisseld
+        """Schrijft een taak nu in een GeoPackage van het geopende project? Lees het dan niet: op de hoofdthread kan
+        dat seconden wachten, en dan mislukken."""
+        return self._kopie_taak_loopt() and gebruikt(QgsProject.instance(), self._kopie_schrijver[1])
+
+    def _kopie_taak_loopt(self) -> bool:
+        return self._kopie_schrijver is not None and self._kopie_schrijver[0] in self._beheer.taken
 
     def _verversbaar(self) -> tuple[str, frozenset[str]]:
         """(waarom de knop uit staat of leeg, de laag-id's die per laag ververst kunnen worden)."""
         standen_nu = self._offline_standen
-        # Een taak die `annuleer` afbrak kan nog even schrijven; een tweede mag er dan niet bij.
-        loopt = any(isinstance(taak, VerversTask) for taak in self._beheer.taken)
         if not self._ingelogd():
             return op.TIP_GEEN_SESSIE, frozenset()
-        if self.kopie_ververs_stand != "rust" or loopt:
+        if self.kopie_ververs_stand != "rust" or self._kopie_taak_loopt():  # geen tweede taak ernaast
             return op.TIP_BEZIG, frozenset()
         if standen_nu is None:
             return op.TIP_NIET_VERGELEKEN, frozenset()
@@ -1882,14 +1895,18 @@ class ProjectsTab(QWidget):
         self._verversknop_bijwerken()
 
     def _kopie_ververs_afgeschermd(self, stap: Callable[..., None], *args) -> None:
-        """Een stap vóór de taak begint. Een fout stopt het verversen met een melding, tenzij het intussen al gestopt
-        was."""
+        """Een stap vóór de taak begint. Een fout stopt het verversen met een melding; was het intussen al gestopt, dan
+        komt alleen de soort fout in het logboek."""
         nummer = self._kopie_ververs_nummer
         try:
             stap(*args)
         except Exception as fout:  # noqa: BLE001 - elke fout wordt een melding, nooit een traceback in QGIS
             if nummer == self._kopie_ververs_nummer:
                 self._kopie_ververs_gestopt(fout)
+            else:
+                QgsMessageLog.logMessage(
+                    f"{OFFLINE_VERVERSEN.logboek}: {type(fout).__name__}", "motomo", Qgis.MessageLevel.Warning
+                )
 
     def _kopie_ververs_gestopt(self, fout: BaseException) -> None:
         self._kopie_ververs_rust()
@@ -1956,14 +1973,20 @@ class ProjectsTab(QWidget):
         # `verversplan` neemt het bestand van de eerste: de lagen in het bestand van de kopie voorop.
         lagen = sorted(kandidaten(project), key=lambda k: k.gpkg != bestand)
         gelezen = {k.laag_id: OfflineLaag(k.laag_id, k.naam, k.kopie) for k in lagen}
-        plan = verversplan(
-            lagen,
-            standen(gelezen.values(), bronnen_nu(opgehaald.entiteiten)),
-            opgehaald.bronlagen,
-            {pid: layers.removed_keys(project, pid) for pid in opgehaald.bronlagen},
-            laag_ids,
-        )
         gpkg = lagen[0].gpkg if lagen else ""
+        tabel_van = {
+            k.laag_id: gpkg_tabel(k.kopie.brontabel, k.kopie.geometriekolom)
+            for k in lagen
+            if k.kopie is not None and k.gpkg == gpkg
+        }
+        nu = standen(gelezen.values(), bronnen_nu(opgehaald.entiteiten))
+        weggehaald = {pid: layers.removed_keys(project, pid) for pid in opgehaald.bronlagen}
+        plan = verversplan(lagen, nu, opgehaald.bronlagen, weggehaald, laag_ids)
+        if laag_ids is not None:
+            # De andere lagen op de gekozen tabel verversen mee: ook hun redenen horen in de melding.
+            gekozen = {tabel_van[laag_id] for laag_id in plan.laag_ids}
+            erbij = [laag_id for laag_id, tabel in tabel_van.items() if tabel in gekozen]
+            plan = verversplan(lagen, nu, opgehaald.bronlagen, weggehaald, {*laag_ids, *erbij})
         tabellen, overgeslagen = [], list(plan.overgeslagen)
         for tabel in brontabellen(gelezen[laag_id] for laag_id in plan.laag_ids):
             reden = onleesbaar.get((tabel.tabel, tabel.geometriekolom))
@@ -1974,28 +1997,21 @@ class ProjectsTab(QWidget):
             else:
                 overgeslagen += [Overgeslagen(laag_id, gelezen[laag_id].naam, reden) for laag_id in tabel.laag_ids]
         over = {laag_id for tabel in tabellen for laag_id in tabel.laag_ids}
-        tabel_van = {
-            k.laag_id: gpkg_tabel(k.kopie.brontabel, k.kopie.geometriekolom)
-            for k in lagen
-            if k.kopie is not None and k.gpkg == gpkg
-        }
-        filters, namen = {}, {}
-        for tabel in tabellen:
+        niet_mee = {laag.laag_id for laag in overgeslagen}
+        op_tabel, namen = {}, {}
+        for naam in (tabel.gpkg_tabel for tabel in tabellen):
+            van_motomo = [k for k in lagen if tabel_van.get(k.laag_id) == naam]
             # Ook de eigen lagen van het lid op deze tabel: die krijgen dezelfde nieuwe inhoud.
-            op_tabel = [(k.naam, k.filter) for k in lagen if tabel_van.get(k.laag_id) == tabel.gpkg_tabel]
-            op_tabel += [
-                (laag.name(), laag.subsetString())
-                for laag in lagen_op(project, gpkg, (tabel.gpkg_tabel,))
-                if laag.id() not in tabel_van
-            ]
-            namen[tabel.gpkg_tabel] = tuple(naam for naam, _filter in op_tabel)
-            filters[tabel.gpkg_tabel] = tuple(filter_ for _naam, filter_ in op_tabel if filter_)
+            eigen = [laag for laag in lagen_op(project, gpkg, (naam,)) if laag.id() not in tabel_van]
+            eigen = [(laag.name(), laag.subsetString()) for laag in eigen]
+            op_tabel[naam] = (*((k.naam, k.filter) for k in van_motomo), *eigen)
+            namen[naam] = (*(k.naam for k in van_motomo if k.laag_id not in niet_mee), *(n for n, _filter in eigen))
         plan = replace(
             plan,
             laag_ids=tuple(laag_id for laag_id in plan.laag_ids if laag_id in over),
             overgeslagen=tuple(overgeslagen),
         )
-        return _Verversing(plan, gpkg, tuple(tabellen), filters, namen, tabel_van)
+        return _Verversing(plan, gpkg, tuple(tabellen), op_tabel, namen, tabel_van)
 
     def _kopie_ververs_starten(
         self,
@@ -2019,17 +2035,18 @@ class ProjectsTab(QWidget):
         taak = VerversTask(
             verversing.tabellen,
             verversing.gpkg,
-            verversing.filters,
+            {tabel: tuple(f for _naam, f in op_tabel if f) for tabel, op_tabel in verversing.op_tabel.items()},
             opgehaald.login,
             service,
             lambda: bijgewerkt_per_tabel(client),
         )
         taak.tabel_begonnen.connect(self._kopie_ververs_voortgang)
-        # Na `annuleer` komt `_kopie_ververs_klaar` niet meer; de knop wacht dan nog op het einde van de taak.
-        taak.taskCompleted.connect(self._verversknop_bijwerken)
-        taak.taskTerminated.connect(self._verversknop_bijwerken)
+        # In de wachtrij: een taak die nog niet begonnen was, meldt haar einde al binnen `cancel()`.
+        for einde in (taak.taskCompleted, taak.taskTerminated):
+            einde.connect(self._kopie_taak_voorbij, Qt.ConnectionType.QueuedConnection)
         self._kopie_nummer += 1  # een vergelijking die nog loopt leest het bestand niet meer
         self._kopie_ververs = taak
+        self._kopie_schrijver = (taak, verversing.gpkg)
         self.kopie_ververs_stand = "verversen"
         self.kopie_paneel.zet_bezig(op.VOORBEREIDEN)
         self._beheer.start_taak(
@@ -2056,22 +2073,41 @@ class ProjectsTab(QWidget):
         """Eén melding, en dan vergelijkt het paneel opnieuw. `uitkomst` is None als er geen taak nodig was."""
         gewisseld = self._kopie_ververs_gewisseld
         self._kopie_ververs_rust()
-        if gewisseld:  # het paneel is al van het andere project
+        if gewisseld:  # het paneel is al van het andere project; was dat hetzelfde, dan leest `_kopie_taak_voorbij`
             self._melding(op.PROJECT_GEWISSELD)
             return
+        self._kopie_schrijver = None
         afgeschermd(self._kopie_ververs_melden, verversing, fout, uitkomst)
         self._offline_terugzetten()
         self.vernieuwen()
 
+    def _kopie_taak_voorbij(self) -> None:
+        """Na het einde van elke taak. Was het tabblad haar al kwijt (dock dicht, uitgelogd, project gewisseld), dan
+        leest het paneel nu pas weer, als het geopende project dat bestand nog gebruikt."""
+        schrijver, self._kopie_schrijver = self._kopie_schrijver, None
+        if schrijver is None or self._beheer.gesloten:
+            return
+        if gebruikt(QgsProject.instance(), schrijver[1]):
+            self._offline_terugzetten()
+            if self.isVisible():
+                self.vernieuwen()
+            else:
+                self._ververs_bij_tonen = self._ververs_bij_tonen or self._ingelogd()
+        self._verversknop_bijwerken()
+
     def _kopie_ververs_melden(self, verversing: _Verversing, fout: KopieFout | None, uitkomst: Uitkomst | None) -> None:
         ververst = {kopie.gpkg_tabel for kopie in uitkomst.ververst} if uitkomst else set()
-        # Wat de taak over een tabel meldt geldt voor elke laag erop, ook voor een die zelf werd overgeslagen: die
-        # heeft nu de nieuwe inhoud, of is om dezelfde reden niet ververst.
-        gemeld = ververst | ({tabel for tabel, _reden in uitkomst.niet_gewisseld} if uitkomst else set())
-        overgeslagen = tuple(
-            laag for laag in verversing.plan.overgeslagen if verversing.tabel_van.get(laag.laag_id) not in gemeld
-        )
-        tekst = op.uitkomst_tekst(replace(verversing.plan, overgeslagen=overgeslagen), uitkomst, verversing.namen)
+        toont_nieuw, overgeslagen = [], []
+        for laag in verversing.plan.overgeslagen:
+            nieuw = verversing.tabel_van.get(laag.laag_id) in ververst  # via een andere laag op dezelfde tabel
+            (toont_nieuw if nieuw else overgeslagen).append(laag)
+        kapotte_filters = uitkomst.kapotte_filters if uitkomst else ()
+        kapot = {
+            tabel: [naam for naam, filter_ in op_tabel if (tabel, filter_) in kapotte_filters]
+            for tabel, op_tabel in verversing.op_tabel.items()
+        }
+        plan = replace(verversing.plan, overgeslagen=tuple(overgeslagen))
+        tekst = op.uitkomst_tekst(plan, uitkomst, verversing.namen, toont_nieuw, kapot)
         if fout is not None:
             # Of er echt niets ververst is, zegt de tekst van de fout zelf.
             tekst = fout.tekst if tekst == op.NIETS_VERVERST else f"{fout.tekst} {tekst}"

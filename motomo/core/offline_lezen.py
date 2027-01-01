@@ -103,6 +103,13 @@ def kopie_bestand(project: QgsProject) -> str | None:
     return None
 
 
+def gebruikt(project: QgsProject, gpkg: str) -> bool:
+    """Staat er een laag op dit GeoPackage in het project? Leest het bestand niet."""
+    bestand = _zelfde_pad(gpkg)
+    lagen = project.mapLayers().values()
+    return any(laag.providerType() == "ogr" and _zelfde_pad(_bron(laag)[0]) == bestand for laag in lagen)
+
+
 def lagen_op(project: QgsProject, gpkg: str, gpkg_tabellen: Collection[str]) -> Iterator[QgsMapLayer]:
     """Elke geldige `ogr`-laag op een van deze tabellen in `gpkg`, ook een die niet van motomo is."""
     bestand = _zelfde_pad(gpkg)
