@@ -692,7 +692,8 @@ versie telkens opnieuw. Voor de tabellen van de gemeten klantdatabase (hoogstens
 
 ### Niet gemeten
 
-- Windows, voor alle vier de punten.
+- Windows, voor alle vier de punten. Wat er voor het verversen nog op Windows geprobeerd moet worden, staat onder
+  "Een tabel verversen in een open GeoPackage", **Niet gemeten**.
 - De publieke route met TLS en de login van een lid; een tabel van meer dan een miljoen rijen over het netwerk.
 - De echte materializer: punt 4 is een nabootsing van de wissel, en wat er na een mislukte ronde gebeurt is uit de
   code gelezen. Upsert-lagen (zonder view-wissel) en de DDL van de catalogus-sync (`catalogus/sync.ts`, zelfde 5 s)
@@ -700,3 +701,196 @@ versie telkens opnieuw. Voor de tabellen van de gemeten klantdatabase (hoogstens
 - QGIS 4.0.2, en de desktop van 4.x (de desktopmeting is alleen in 3.44.8 gedaan).
 - Hoe core een kolom met gemengde geometrie nu in het `.qgz` zet (welk `type=` per laag); dat bepaalt of de
   schrijver van QGIS het type verandert.
+
+## Een tabel verversen in een open GeoPackage (2027-01-01, motomoio/core#4840)
+
+De meting vóór de bouw van het verversen van een offline map (epic motomoio/core#4296). Geen plugincode: alleen wat
+QGIS en GDAL doen als één tabel van een GeoPackage wordt vervangen terwijl het project hem open heeft. Er is geen
+database bij nodig: de "bron" is een tweede GeoPackage in de werkmap.
+
+```sh
+# macOS, zonder venster, met de Python van de app (QGIS 3.44.8 met GDAL 3.12.0, QGIS 4.4.0 met GDAL 3.13.3)
+QT_QPA_PLATFORM=offscreen /Applications/<app>/Contents/MacOS/python scripts/meting/meet-verversen.py /tmp/meting
+# Linux (QGIS 3.44.16 en 4.4.0, beide met GDAL 3.12.2)
+docker run --rm -e QT_QPA_PLATFORM=offscreen -v "$PWD/scripts/meting:/w:ro" qgis/qgis:3.44.16 python3 /w/meet-verversen.py /tmp/m
+docker run --rm -e QT_QPA_PLATFORM=offscreen -v "$PWD/scripts/meting:/w:ro" qgis/qgis:4.4.0 python3 /w/meet-verversen.py /tmp/m
+# één punt: meet-verversen.py <werkmap> 3
+```
+
+Per geval een vers GeoPackage zoals de kopietaak het maakt: `a` (5.000 rijen, vlakken en punten in één kolom van het
+type `GEOMETRY`, ruimtelijke index), `b`, `t` (zonder geometrie) en `motomo_kopie`. Het staat open in
+`QgsProject.instance()`, in een groep: een laag op `a` met `|geometrytype=Polygon|subset="id" % 2 = 0`, een eigen
+symbool en alleen-lezen; een tweede laag op `a` met `|geometrytype=Point` en een ander filter; lagen op `b`, `t` en
+`motomo_kopie` ("Gekopieerde tabellen"). De nieuwe inhoud heeft 7.000 rijen, de kolom `weg` eraf, `extra` erbij en
+`soort` van getal naar tekst. Ze komt met `gdal.VectorTranslate` als `a__motomo_nieuw` in hetzelfde bestand en wordt
+dan met een tweede GDAL-verbinding gewisseld, op twee manieren:
+
+- **hernoemen**: `StartTransaction()`, `DROP TABLE "a"`, `ALTER TABLE "a__motomo_nieuw" RENAME TO "a"`, `UPDATE
+  motomo_kopie`, `CommitTransaction()`;
+- **vullen**: in één transactie de kolommen bijwerken (`ALTER TABLE ... DROP COLUMN` en `ADD COLUMN`), `DELETE FROM
+  "a"`, `INSERT INTO "a" ... SELECT ... FROM "a__motomo_nieuw"`, de uitsnede in `gpkg_contents` overnemen, `DROP TABLE
+  "a__motomo_nieuw"` en de `UPDATE`. Ook gemeten met nieuwe inhoud die dezelfde kolommen heeft.
+
+**De vier runs (macOS 3.44.8 en 4.4.0, Linux 3.44.16 en 4.4.0) gaven in alle 43 gevallen dezelfde uitkomst**, op de
+tijden, een paar pagina's bestandsgrootte en het aantal beeldpunten van het standaardsymbool na. In de tabellen
+staan daarom alleen de tijden van macOS per versie naast elkaar; Linux zat er steeds vlakbij.
+**In de draaiende QGIS-desktop (met een kaartvenster) zijn punt 2, 3 en 4 nog niet gemeten.**
+**Windows was niet beschikbaar en is niet gemeten.**
+
+### 1. Commit, rollback en een afgebroken kopie
+
+Gelezen met `sqlite3`, buiten QGIS en GDAL om, terwijl het project het bestand open heeft.
+
+| geval | hernoemen | vullen | 3.44 | 4.4 |
+| --- | --- | --- | --- | --- |
+| commit | 7.000 rijen, nieuwe kolommen, nieuwe rij in `motomo_kopie` | hetzelfde | 0,01 s / 0,04 s | 0,01 s / 0,05 s |
+| rollback | 5.000 rijen, oude kolommen, oude rij in `motomo_kopie`; de aanbouwtabel staat er nog (7.000 rijen) | hetzelfde | 0,01 s / 0,04 s | 0,01 s / 0,05 s |
+| aanbouwtabel weggooien na de rollback (`DROP TABLE`) | lukt, niets blijft achter | hetzelfde | | |
+| `VectorTranslate` afgebroken op de helft (callback geeft 0), ook met `-gt 1000` | er is geen aanbouwtabel; `a` is onaangeroerd | n.v.t. | | |
+
+(De tijden zijn hernoemen / vullen.)
+
+- Na de commit klopt alles, bij beide wisselwijzen: `gpkg_contents` noemt `a` één keer met de nieuwe uitsnede,
+  `gpkg_geometry_columns` één keer (`geometrie`, `GEOMETRY`, 28992), `gpkg_ogr_contents` zegt 7.000,
+  `gpkg_extensions` noemt `gpkg_rtree_index` één keer, `rtree_a_geometrie` heeft 7.000 rijen en zijn zeven triggers
+  en de twee tellertriggers heten naar `a`. Niets in `sqlite_master` of de `gpkg_`-tabellen noemt nog
+  `a__motomo_nieuw`. `PRAGMA integrity_check` is `ok` in elk geval van deze meting.
+- GDAL doet het bijwerken van de `gpkg_`-tabellen en de rtree zelf: `ExecuteSQL` herkent `DROP TABLE` en `ALTER TABLE
+  ... RENAME TO`. Bij vullen moet de uitsnede in `gpkg_contents` met de hand mee.
+- Een afgebroken `VectorTranslate` laat niets achter, ook niet als hij per 1.000 rijen vastlegt: de tabel zelf wordt
+  teruggedraaid. Opruimen moet dus tegen een aanbouwtabel kunnen die er niet is (`DROP TABLE` geeft dan een fout).
+  Met `gdal.UseExceptions()` komt er bij het afbreken een `RuntimeError` met een tekst over een trigger; die tekst
+  zegt niets over de oorzaak.
+
+### 2. De open laag na de wissel
+
+De wissel zelf maakt het project niet vuil, en geen van de drie herlaadwijzen doet dat (`isDirty()` blijft `False`).
+Hernoemen en vullen geven dezelfde tabel; 3.44 en 4.4 ook.
+
+| de laag op `a` (verwacht: 2.800 rijen, 440 in het nieuwe deel) | zonder herladen | `dataProvider().reloadData()` | `reload()` | `setDataSource(...)` met dezelfde bron |
+| --- | --- | --- | --- | --- |
+| `featureCount()` | 2.000 (oud) | 2.800 | 2.800 | 2.800 |
+| rijen lezen met kenmerken | **0**, GDAL: `no such column: m.weg` | 2.800 | 2.800 | 2.800 |
+| kolommen | oud | **oud** (`weg`, `soort` als getal) | nieuw | nieuw |
+| ruimtelijke vraag op het nieuwe deel | 0 | 440 | 440 | 440 |
+| `extent()` | oud | nieuw | nieuw | **oud** |
+| een nieuwe tekening (zonder venster) | nieuwe inhoud | nieuwe inhoud | nieuwe inhoud | nieuwe inhoud |
+| id, naam, filter, symbool, alleen-lezen, groep, plek, soort | | gelijk | gelijk | gelijk |
+| duur voor drie lagen, 3.44 / 4.4 | | 3 ms / 3 ms | 3 ms / 4 ms | 8 ms / 8 ms |
+
+- Alleen `reload()` zet aantal, kolommen en uitsnede alle drie goed. `reloadData()` houdt de oude kolommenlijst,
+  `setDataSource` de oude uitsnede.
+- **Zonder herladen is de laag stuk zodra de kolommen veranderd zijn**: hij tekent nog wel (de tekening vraagt geen
+  kenmerken), maar elke leesvraag met kenmerken geeft nul rijen. In deze runs zonder venster schreef GDAL de fout
+  alleen naar stderr; het logboek van QGIS bleef leeg. Herladen hoort dus direct op de wissel te volgen. Bij dezelfde kolommen leest de laag
+  zonder herladen de nieuwe rijen, met het oude aantal in `featureCount()`.
+- De tweede laag op `a` (punten, ander filter) gedraagt zich precies zo: 100 wordt 300 na `reload()`. Elke laag op de
+  tabel moet dus herladen worden, niet alleen de eerste.
+- De laag "Gekopieerde tabellen" toont de nieuwe rij van `motomo_kopie` al zonder herladen. De laag op `b` merkt niets.
+- De tekening is hier een verse tekenopdracht zonder venster (`QgsMapRendererSequentialJob`): 1,4 keer zoveel
+  gekleurde beeldpunten als ervoor, ook in het deel waar alleen nieuwe rijen liggen.
+
+### 3. Een lezer tijdens de wissel
+
+| geval | hernoemen | vullen | wissel 3.44 | wissel 4.4 |
+| --- | --- | --- | --- | --- |
+| een iterator van QGIS halverwege (100 van de 2.000 gelezen) | wissel lukt; de lezer krijgt nog 4 rijen en stopt, GDAL: `database disk image is malformed` | wissel lukt; de lezer krijgt nog 1.326 rijen, **oude en nieuwe door elkaar**, geen fout (1.368 bij dezelfde kolommen) | 0,01 s / 0,04 s | 0,01 s / 0,04 s |
+| dezelfde iterator terwijl een andere laag in bewerking is (bestand in WAL) | wissel lukt; de lezer leest alle 1.900 oude rijen uit | hetzelfde | 0,01 s / 0,05 s | 0,01 s / 0,04 s |
+| een andere verbinding houdt een leesslot (GDAL halverwege de tabel, of `sqlite3` met een open transactie) | **mislukt** in `CommitTransaction` (`database is locked`) | **mislukt**, op dezelfde plek | 5,3 s / 48 tot 54 s | 5,4 s / 48 tot 54 s |
+| de wissel opnieuw nadat het slot weg is | lukt | lukt | 0,01 s / 0,05 s | 0,01 s / 0,05 s |
+| de aanbouwtabel schrijven onder zo'n leesslot | mislukt; er is geen aanbouwtabel | n.v.t. | 10,7 s | 10,7 s |
+
+- Een lezer van QGIS houdt de wissel niet tegen (0,01 s), een lezer van GDAL of `sqlite3` wel: QGIS leest een
+  GeoPackage dat niet in WAL staat kennelijk zonder leesslot. De keerzijde is dat zo'n lezer halverwege afbreekt. Het
+  bestand is heel, er kwam in deze runs zonder venster geen melding in het logboek van QGIS (alleen op stderr), en na
+  `reload()` leest de laag alle 2.800 rijen.
+- **Vullen houdt de lopende lezer niet heel**: hij krijgt zonder fout een mengsel van oude en nieuwe rijen, ook als
+  de kolommen gelijk blijven. Dat is slechter dan afbreken.
+- Na een mislukte commit is het bestand onveranderd (5.000 rijen, oude rij in `motomo_kopie`, de aanbouwtabel staat
+  er nog) en `RollbackTransaction()` geeft zelf een fout (`Transaction not established`): de verbinding sluiten is
+  genoeg. De houder van het slot las zijn 4.900 rijen gewoon uit.
+- GDAL wacht zelf ongeveer 5 s op een bezet bestand. Bij hernoemen is dat één keer wachten; bij vullen duurt het
+  mislukken bijna een minuut (waarom zo veel langer is niet uitgezocht).
+
+### 4. Een laag in bewerking met een niet-opgeslagen wijziging
+
+Zodra een laag in bewerking gaat, staat het bestand in WAL (`journal_mode` `wal`). De laag op `a` is hier niet
+alleen-lezen; de wijziging is `soort` van één rij.
+
+| bewerking op | wissel | opslaan daarna | gevolg |
+| --- | --- | --- | --- |
+| `a`, de tabel die gewisseld wordt | lukt (0,01 s in 3.44 en 4.4) | lukt, zonder waarschuwing | **de oude wijziging staat in de nieuwe inhoud**: de rij met dezelfde `fid` heeft de oude bewerking in `soort` |
+| `b`, een andere tabel in hetzelfde bestand | lukt (0,01 s in 3.44 en 4.4) | lukt | de wijziging staat in `b`; `a` heeft na `reload()` 2.800 rijen |
+
+Hernoemen en vullen doen hier hetzelfde. Er kwam in geen van beide gevallen een melding in het logboek. (In de hele
+meting kwam er één melding in het logboek van QGIS, alleen in 4.4.0 op macOS bij de eerste tekening: `SpatiaLite: no
+such table: tbl_srs`. Die gaat over de eigen CRS-database van QGIS, niet over het GeoPackage.)
+
+### 5. Een tabel zonder geometrie
+
+`t` (50 rijen) vervangen door 80 rijen met andere kolommen, 3.44 en 4.4 gelijk: de wissel lukt met beide
+wisselwijzen, `gpkg_contents` houdt `t` als `attributes`, er is geen rtree. De laag gedraagt zich als in punt 2:
+zonder herladen nul rijen, na `reloadData()` 80 rijen met de oude kolommen, na `reload()` 80 rijen met de nieuwe.
+
+### 6. `ExecuteSQL` tegenover `DeleteLayer` en `OGRLayer.Rename`
+
+| | GDAL 3.12.0 (3.44.8) | GDAL 3.12.2 (3.44.16 en 4.4.0, Linux) | GDAL 3.13.3 (4.4.0, macOS) |
+| --- | --- | --- | --- |
+| `ExecuteSQL` met `DROP TABLE` en `ALTER TABLE ... RENAME TO`, commit en rollback | werkt | werkt | werkt |
+| `DeleteLayer` en `Rename` binnen `StartTransaction()`, commit en rollback | werkt | werkt | werkt |
+
+De uitkomst in het bestand is dezelfde als in punt 1, ook na een rollback. `ODsCTransactions`, `ODsCDeleteLayer` en
+`OLCRename` zijn in alle drie de versies waar.
+
+### 7. De bestandsgrootte na drie verversingen
+
+Het bestand begint op 1,2 MB (5.000 rijen); elke ronde schrijft 7.000 rijen als aanbouw en wisselt.
+
+| na ronde | hernoemen, 3.44 | hernoemen, 4.4 | vullen, 3.44 | vullen, 4.4 |
+| --- | --- | --- | --- | --- |
+| 1 | 2,65 MB | 2,66 MB | 3,06 MB | 3,06 MB |
+| 2 | 3,08 MB | 3,09 MB | 3,06 MB | 3,06 MB |
+| 3 | 3,08 MB | 3,09 MB | 3,06 MB | 3,06 MB |
+
+Het bestand krimpt niet en groeit na de tweede ronde ook niet meer: het blijft ongeveer twee keer zo groot als de
+tabel (361 van de 753 pagina's zijn vrij na elke wissel), en de volgende aanbouw gebruikt die ruimte.
+
+### Wat dit voor de bouw betekent
+
+- **(a) wisselwijze: `hernoemen`.** Beide wisselwijzen zijn atomair in 3.44 en 4.4 (punt 1), het terugvalpad
+  `bestand` is dus niet nodig en niet gemeten. Vullen laat de lopende lezer niet heel (punt 3: een mengsel zonder
+  fout), is trager, moet de uitsnede zelf bijwerken en wacht bijna een minuut op een bezet bestand.
+- **(b) herlaadwijze: `reload()`**, op elke laag op de tabel, direct na de wissel. `reloadData()` laat de oude
+  kolommen staan, `setDataSource` de oude uitsnede (punt 2). Tot het herladen geeft een laag met gewijzigde kolommen
+  geen rijen.
+- **(c) pogingen: 1.** GDAL wacht zelf al ongeveer 5 s op een bezet bestand, en QGIS houdt zelf geen leesslot vast
+  (punt 3). Mislukt de commit, dan is het bestand onveranderd: de verbinding sluiten (niet nog eens
+  `RollbackTransaction()`), de aanbouwtabel weggooien en de tabel als mislukt melden. Ook het schrijven van de
+  aanbouwtabel kan op een bezet bestand mislukken (na ongeveer 10 s) en laat dan niets achter.
+- **(d) API: `ExecuteSQL`.** Beide werken in GDAL 3.12.0, 3.12.2 en 3.13.3 (punt 6); `ExecuteSQL` is ook nodig voor de
+  `UPDATE` op `motomo_kopie`, dus de hele wissel blijft bij één aanroep.
+- **(e) in bewerking:** een tabel waar een laag op in bewerking is, wordt niet gewisseld. De wissel zou lukken, maar
+  opslaan daarna zet de oude wijziging zonder waarschuwing in de nieuwe inhoud (punt 4). Een laag in bewerking op een
+  **andere** tabel van hetzelfde bestand houdt niets tegen: de wissel lukt, het opslaan van die laag ook.
+
+Verder, voor de taken die de wissel en het opruimen bouwen:
+
+- Opruimen van aanbouwtabellen moet eerst kijken of de tabel er is: na een afgebroken kopie is hij er niet (punt 1).
+- Een tekening die loopt op het moment van de wissel is onvolledig (punt 3). Na `reload()` moet de laag dus opnieuw
+  getekend worden.
+- Geen `VACUUM`: het bestand blijft ongeveer twee keer de grootste verversing groot en groeit daarna niet (punt 7).
+
+### Niet gemeten
+
+- **Windows**, voor alle zeven de punten. Windows houdt een open bestand anders vast dan macOS en Linux, en QGIS
+  leest daar mogelijk niet zonder slot. Vóór de uitgave moet op Windows met de Python van QGIS
+  `scripts/meting/meet-verversen.py` gedraaid worden, en daarin vooral: lukt de wissel terwijl het project de laag
+  open heeft (punt 1 en 2), wat doet een iterator halverwege (punt 3: houdt hij de wissel tegen, en hoe lang),
+  een laag in bewerking op een andere tabel (punt 4, het bestand staat dan in WAL met een `-shm`-bestand), en of de
+  vrije ruimte wordt hergebruikt (punt 7). Houdt een open laag de wissel daar tegen, dan gelden (a) en (c) op
+  Windows niet zonder meer.
+- Het terugvalpad `bestand` (kopie als `.gpkg.part` en `os.replace`): niet nodig, want beide wisselwijzen werken.
+- Een grote tabel: de wissel is gemeten met 7.000 rijen. Hernoemen verplaatst geen rijen; hoe lang vullen duurt bij
+  een miljoen rijen is niet gemeten.
+- Een tweede QGIS die hetzelfde bestand open heeft, en een netwerkschijf.
+- QGIS 4.0.2.
