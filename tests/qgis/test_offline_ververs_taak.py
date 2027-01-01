@@ -3,7 +3,8 @@
 inhoud uit de database doet (motomoio/core#4840).
 
 De map komt uit de kopietaak en `schrijf_offline_project`, tegen een echte PostGIS met TLS. Bij de wissel alleen is de
-aanbouwtabel een deel van de gekopieerde tabel; bij de taak wijzigt de test de bron en zet hem terug.
+aanbouwtabel een deel van de gekopieerde tabel; bij de taak wijzigt de test de bron en zet hem terug. Onderaan hetzelfde
+van klik tot melding, met de plugin in QGIS; nagemaakt zijn daar alleen de dienst van motomo, de sessie en de klok.
 
 Draait met dezelfde database als test_herverbinden.py (CI-job `herverbinden`, `scripts/ci/postgis-tls.sh`); zonder die
 omgeving wordt de module overgeslagen.
@@ -12,41 +13,66 @@ omgeving wordt de module overgeslagen.
 import os
 import sqlite3
 import threading
+import time
+import zipfile
 from contextlib import closing, contextmanager
+from html import escape
+from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from osgeo import gdal
-from qgis.core import QgsApplication, QgsFeatureRequest, QgsProject
+from qgis.core import QgsApplication, QgsFeatureRequest, QgsProject, QgsVectorLayer
 from qgis.PyQt.QtCore import Qt
 from test_herverbinden import (
     BEHEER,
     HOST,
+    PID,
     WACHTWOORD,
     breek_verbindingen_af,
     opgezet,  # noqa: F401 - fixture, voor `opzet`
 )
-from test_offline_herkennen import TOEN, geopend  # noqa: F401 - fixture
+from test_offline_herkennen import (
+    NIEUWER,
+    TABELLEN,
+    TOEN,
+    catalogus,
+    datum_per_laag,
+    geopend,  # noqa: F401 - fixture
+    plugin,  # noqa: F401 - fixture
+    routes,  # noqa: F401 - fixture, voor `plugin`
+    standen_in,
+    wacht_tot_vergeleken,
+)
 from test_offline_kopie_taak import FOUT_WACHTWOORD, bron, draai, geometrieen, login_van
 from test_offline_kopie_taak import gpkg as gpkg_laag
 from test_offline_kopie_taak import logboek as heel_logboek
 from test_offline_kopie_taak import vraag as vraag_bron
+from test_offline_paneel import toon_menu
 from test_offline_project import (
     FILTER,
+    NIEUWE_NAAM,
     opzet,  # noqa: F401 - fixture
     stand,
 )
 from test_ongeldige_laag import beheer
 from test_projects_tab import pomp
+from test_zet_op import qgz_antwoord
 
-from motomo.core import stijlopslag, tls
+from motomo.auth.oauth import Session
+from motomo.core import layers, stijlopslag, tls
 from motomo.core.offline_inventaris import REDEN_BESTAAT_NIET, REDEN_GEEN_LEESRECHT
 from motomo.core.offline_lezen import herlaad, lees_kopie
-from motomo.core.offline_stand import Kopie
-from motomo.core.offline_verversen import AANBOUW, REDEN_NIEUW_FILTER, aanbouw_tabel
-from motomo.tasks import offline_verversen
+from motomo.core.offline_project import LAAG_OVER
+from motomo.core.offline_stand import ACTUEEL, VEROUDERD, Kopie
+from motomo.core.offline_verversen import AANBOUW, REDEN_IN_BEWERKING, REDEN_NIEUW_FILTER, aanbouw_tabel
+from motomo.tasks import offline_kopie, offline_verversen
 from motomo.tasks.offline_kopie import Gekopieerd, KopieFout, _gdal_stil, _GdalFout
 from motomo.tasks.offline_verversen import laat_aanbouw_los, ruim_aanbouw, wissel
+from motomo.ui import offline_paneel as op
+from motomo.ui import offline_venster as ov
+from motomo.ui import projects_tab
 
 pytestmark = [
     pytest.mark.skipif(not (HOST and WACHTWOORD and BEHEER), reason="geen PostGIS (scripts/ci/postgis-tls.sh)"),
@@ -853,3 +879,245 @@ def test_geen_tekst_van_het_offline_project(taak_voor, geopend, monkeypatch):  #
     fout, _uitkomst = draai(taak_voor(filters={"gemengd": (FILTER,)}))
     assert fout.tekst == offline_verversen.MISLUKT
     assert resten(geopend.paden.gpkg) == []
+
+
+# -- van klik tot melding --------------------------------------------------------------------------------
+
+OUD = "2026-12-29T11:00:00Z"  # wanneer de map is gemaakt
+VAN_GEMENGD = ("Eén vlak", "Lijnen", "Vlakken")
+WIJZIG_GEMENGD = (
+    f"{VLAK_ERBIJ};"
+    "INSERT INTO motomo_data.gemengd VALUES ('nieuwe lijn', NULL, NULL, 'SRID=4326;MULTICURVE((5 52, 6 53))', NULL);"
+    "UPDATE motomo_data.gemengd SET soorten = ARRAY['gewijzigd'] WHERE id = 'vlak'"
+)
+HERSTEL_GEMENGD = (
+    f"{VLAK_WEG}; DELETE FROM motomo_data.gemengd WHERE id = 'nieuwe lijn';"
+    "UPDATE motomo_data.gemengd SET soorten = ARRAY['wonen', 'met, komma'] WHERE id = 'vlak'"
+)
+VEEL_EIGENDOM = f"INSERT INTO motomo_data.perceel__eigendom SELECT 'veel', g, '4' FROM generate_series(1, {VEEL}) g"
+VEEL_EIGENDOM_WEG = "DELETE FROM motomo_data.perceel__eigendom WHERE identificatie = 'veel'"
+PERCEEL_ERBIJ = (
+    "INSERT INTO motomo_data.perceel VALUES ('p2', 'x', 'SRID=4326;POLYGON((5.2 52, 5.3 52, 5.3 52.1, 5.2 52))')"
+)
+PERCEEL_WEG = "DELETE FROM motomo_data.perceel WHERE identificatie = 'p2'"
+
+
+def qgz_met_sleutels(project):
+    """Een `.qgz` zoals motomo het levert, met precies de lagen en sleutels (`motomo/key`) van `project`. De plugin
+    maakt de sleutel uit tabel, geometriekolom en filter van de bron."""
+    lagen = boom = ""
+    for laag in (knoop.layer() for knoop in project.layerTreeRoot().findLayers()):
+        tabel, kolom, filter_ = laag.customProperty(layers.KEY_PROPERTY).split("|")
+        plek = f'"motomo_data"."{tabel}"' + (f" ({kolom})" if kolom else "")
+        bron_ = f"dbname='klant' table={plek} sql={filter_}"
+        lagen += (
+            f"<maplayer><id>{escape(laag.id())}</id><datasource>{escape(bron_)}</datasource>"
+            f"<layername>{escape(laag.name())}</layername><provider>postgres</provider></maplayer>"
+        )
+        boom += f'<layer-tree-layer id="{escape(laag.id())}"/>'
+    uit = BytesIO()
+    with zipfile.ZipFile(uit, "w") as z:
+        qgs = f"<qgis><layer-tree-group>{boom}</layer-tree-group><projectlayers>{lagen}</projectlayers></qgis>"
+        z.writestr("motomo.qgs", qgs)
+    return uit.getvalue()
+
+
+@pytest.fixture
+def kaart(opzet, routes, plugin, monkeypatch):  # noqa: F811
+    """Een offline map, gemaakt op `OUD` en geopend in QGIS met de plugin; verversen gebeurt op `NU`. `inloggen` zet
+    per tabel hoe nieuw de bron is en wacht tot er vergeleken is."""
+    monkeypatch.setattr(offline_kopie, "_nu", lambda: OUD)
+    monkeypatch.setattr(offline_verversen, "_nu", lambda: NU)
+    routes.antwoorden[f"/projects/{PID}/qgis"] = qgz_antwoord(qgz_met_sleutels(opzet.project))
+    assert opzet.maak(bijgewerkt=lambda: dict.fromkeys(TABELLEN, TOEN)) == ()
+    project, tab = QgsProject.instance(), plugin.dock.projecten
+    assert project.read(opzet.paden.qgz)
+
+    def inloggen(**bijgewerkt):
+        routes.antwoorden["/entities"] = catalogus(**bijgewerkt)
+        plugin.sessie.huidig = Session("t", time.time() + 3600, "Organisatie", "Mila")
+        plugin.dock.login.sessie_gewijzigd.emit()
+        wacht_tot_vergeleken(tab)
+
+    def tot_rust():
+        """Wacht op de melding en op de vergelijking erna; geeft de ene melding."""
+        pomp(lambda: plugin.meldingen and tab.kopie_ververs_stand == "rust", 60)
+        wacht_tot_vergeleken(tab)
+        (melding,) = plugin.meldingen
+        return melding
+
+    return SimpleNamespace(
+        project=project,
+        tab=tab,
+        paneel=tab.kopie_paneel,
+        gpkg=opzet.paden.gpkg,
+        qgz=opzet.paden.qgz,
+        plugin=plugin,
+        inloggen=inloggen,
+        tot_rust=tot_rust,
+    )
+
+
+def verouderd(kaart):
+    return {naam for naam, stand_ in standen_in(kaart.tab).items() if stand_ == VEROUDERD}
+
+
+def gekopieerd_op(kaart):
+    """{(brontabel, geometriekolom): gekopieerd_op} zoals de laag "Gekopieerde tabellen" hem toont."""
+    return {(rij["brontabel"], rij["geometriekolom"]): rij["gekopieerd_op"] for rij in laag_op(LAAG_OVER).getFeatures()}
+
+
+def inhoud():
+    return {naam: sorted(rij["id"] for rij in laag_op(naam).getFeatures()) for naam in VAN_GEMENGD}
+
+
+def test_verversen_van_begin_tot_eind(kaart):
+    project, gpkg = kaart.project, kaart.gpkg
+    oude_inhoud = {"Eén vlak": ["vlak"], "Lijnen": ["multilijn"], "Vlakken": ["boogvlak", "vlak"]}
+    nieuwe_inhoud = {
+        "Eén vlak": ["vlak"],
+        "Lijnen": ["multilijn", "nieuwe lijn"],
+        "Vlakken": ["boogvlak", "nieuw", "vlak"],
+    }
+    with bron_met(WIJZIG_GEMENGD, HERSTEL_GEMENGD):
+        kaart.inloggen(gemengd=NIEUWER)
+        assert verouderd(kaart) == set(VAN_GEMENGD)
+        assert inhoud() == oude_inhoud
+        datums = gekopieerd_op(kaart)
+        assert len(datums) > 1 and set(datums.values()) == {OUD}
+        anders = {tabel: tabel_stand(gpkg, tabel) for tabel in lees_kopie(gpkg).keys() - {"gemengd"}}
+        voor, qgz = stand(project), Path(kaart.qgz).read_bytes()
+        assert voor["gewijzigd"] is False
+
+        kaart.paneel.ververs.click()
+        melding = kaart.tot_rust()
+
+    assert melding == op.VERVERST.format(lagen=", ".join(VAN_GEMENGD))
+    nieuwe_datums = datums | {("gemengd", "geometrie"): NU}
+
+    def controleer_lagen():
+        assert inhoud() == nieuwe_inhoud
+        assert {naam: laag_op(naam).featureCount() for naam in VAN_GEMENGD} == {
+            naam: len(rijen) for naam, rijen in nieuwe_inhoud.items()
+        }
+        (vlak,) = laag_op("Eén vlak").getFeatures()  # dezelfde rij, met de waarde van nu
+        assert "gewijzigd" in str(vlak["soorten"])
+        assert gekopieerd_op(kaart) == nieuwe_datums
+        assert all(laag.isValid() for laag in project.mapLayers().values())
+        assert not project.isDirty()
+
+    controleer_lagen()
+    assert set(standen_in(kaart.tab).values()) == {ACTUEEL}
+    assert not kaart.paneel.ververs.isEnabled()
+    na = stand(project)
+    for onderdeel in voor.keys() - {"bewerking"}:  # daar staat het aantal rijen in
+        assert na[onderdeel] == voor[onderdeel], onderdeel
+    assert lees_kopie(gpkg)["gemengd"] == Kopie("gemengd", "geometrie", NU, NIEUWER, 6)
+    assert {tabel: tabel_stand(gpkg, tabel) for tabel in anders} == anders
+    assert Path(kaart.qgz).read_bytes() == qgz
+    assert resten(gpkg) == []
+
+    # Opnieuw geopend en uitgelogd: het bestand zelf is ververst, niet alleen wat QGIS toonde.
+    project.clear()
+    kaart.plugin.sessie.huidig = None
+    kaart.plugin.dock.login.sessie_gewijzigd.emit()
+    assert project.read(kaart.qgz)
+    controleer_lagen()
+    assert standen_in(kaart.tab) == datum_per_laag(project)
+    controleer_heel(gpkg)
+
+
+def test_afbreken_halverwege_op_een_echte_map(kaart, monkeypatch):
+    """De taak staat stil terwijl GDAL de tweede tabel schrijft, tot er op Annuleren is geklikt."""
+    gpkg = kaart.gpkg
+    halverwege_, geklikt, gemeld = threading.Event(), threading.Event(), []
+
+    class TaakMetPoort(offline_verversen.VerversTask):
+        def setProgress(self, waarde):
+            gemeld.append(waarde)
+            if waarde > 60:  # de tweede van twee tabellen is begonnen en nog niet klaar
+                halverwege_.set()
+                geklikt.wait(60)
+            super().setProgress(waarde)
+
+    monkeypatch.setattr(projects_tab, "VerversTask", TaakMetPoort)
+    with bron_met(WIJZIG_GEMENGD, HERSTEL_GEMENGD), bron_met(VEEL_EIGENDOM, VEEL_EIGENDOM_WEG):
+        kaart.inloggen(gemengd=NIEUWER, perceel__eigendom=NIEUWER)
+        assert verouderd(kaart) == {*VAN_GEMENGD, "Eigendom"}
+        oud = tabel_stand(gpkg, "perceel__eigendom")
+        try:
+            kaart.paneel.ververs.click()
+            regel = ov.TABEL_REGEL.format(nummer=2, totaal=2, tabel="perceel__eigendom")
+            pomp(lambda: halverwege_.is_set() and kaart.paneel.voortgang.text() == regel, 60)
+            kaart.paneel.annuleren.click()
+        finally:
+            geklikt.set()  # ook als de test faalt: de taak mag niet blijven wachten
+        melding = kaart.tot_rust()
+
+    assert 60 < gemeld[-1] < 90  # GDAL stopte midden in de tabel
+    assert melding == f"{op.VERVERST.format(lagen=', '.join(VAN_GEMENGD))} {op.GESTOPT}"
+    assert verouderd(kaart) == {"Eigendom"}
+    assert {standen_in(kaart.tab)[naam] for naam in VAN_GEMENGD} == {ACTUEEL}
+    assert laag_op("Vlakken").featureCount() == 3
+    assert lees_kopie(gpkg)["gemengd"].gekopieerd_op == NU
+    assert tabel_stand(gpkg, "perceel__eigendom") == oud and oud[2].gekopieerd_op == OUD
+    assert laag_op("Eigendom").featureCount() == 2
+    assert resten(gpkg) == []
+    controleer_heel(gpkg)
+
+
+def test_per_laag_op_een_echte_map(kaart):
+    gpkg = kaart.gpkg
+    with bron_met(PERCEEL_ERBIJ, PERCEEL_WEG), bron_met(WIJZIG_GEMENGD, HERSTEL_GEMENGD):
+        kaart.inloggen()
+        assert set(standen_in(kaart.tab).values()) == {ACTUEEL}
+        assert not kaart.paneel.ververs.isEnabled()
+        anders = {tabel: tabel_stand(gpkg, tabel) for tabel in lees_kopie(gpkg).keys() - {"perceel__geometry"}}
+        datums = gekopieerd_op(kaart)
+        kaart.plugin.dock.show()
+        (menu,) = toon_menu(kaart.paneel, list(standen_in(kaart.tab)).index(NIEUWE_NAAM))
+        (actie,) = menu.actions()
+        assert actie.isEnabled()
+        actie.trigger()
+        menu.close()
+        melding = kaart.tot_rust()
+
+    assert melding == op.VERVERST.format(lagen=NIEUWE_NAAM)
+    assert set(datums.values()) == {OUD}
+    assert gekopieerd_op(kaart) == datums | {("perceel", "geometry"): NU}
+    assert laag_op(NIEUWE_NAAM).featureCount() == 2
+    assert anders and {tabel: tabel_stand(gpkg, tabel) for tabel in anders} == anders
+    assert set(standen_in(kaart.tab).values()) == {ACTUEEL}
+
+
+def test_eigen_laag_in_bewerking_op_een_echte_map(kaart):
+    """Een laag die het lid zelf toevoegde, met een wijziging die nog niet is opgeslagen: na een wissel zou opslaan die
+    in de nieuwe inhoud zetten. De andere verouderde tabel gaat wel door."""
+    gpkg = kaart.gpkg
+    eigen = QgsVectorLayer(f"{gpkg}|layername=gemengd", "Zelf", "ogr")
+    assert eigen.isValid() and kaart.project.addMapLayer(eigen) is not None
+    with bron_met(WIJZIG_GEMENGD, HERSTEL_GEMENGD), bron_met(EIGENDOM_ERBIJ, EIGENDOM_WEG):
+        kaart.inloggen(gemengd=NIEUWER, perceel__eigendom=NIEUWER)
+        oud = tabel_stand(gpkg, "gemengd")
+        assert eigen.startEditing()
+        (rij,) = eigen.getFeatures("\"id\" = 'vlak'")
+        kolom = eigen.fields().indexOf("id")
+        assert eigen.changeAttributeValue(rij.id(), kolom, "van mij")
+
+        kaart.paneel.ververs.click()
+        melding = kaart.tot_rust()
+
+    reden = REDEN_IN_BEWERKING[:-1]
+    assert melding == " ".join((
+        op.VERVERST.format(lagen="Eigendom"),
+        op.NIET_VERVERST.format(lagen="; ".join(f"{naam} ({reden})" for naam in VAN_GEMENGD)),
+    ))
+    assert tabel_stand(gpkg, "gemengd") == oud and oud[2].gekopieerd_op == OUD
+    assert verouderd(kaart) == set(VAN_GEMENGD)
+    assert lees_kopie(gpkg)["perceel__eigendom"] == Kopie("perceel__eigendom", "", NU, NIEUWER, 3)
+    assert laag_op("Eigendom").featureCount() == 3
+    assert eigen.isEditable() and eigen.isModified()
+    assert eigen.getFeature(rij.id())["id"] == "van mij"
+    assert eigen.rollBack()
+    assert resten(gpkg) == []
+    controleer_heel(gpkg)

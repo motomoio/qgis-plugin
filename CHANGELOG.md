@@ -2,6 +2,25 @@
 
 Het formaat volgt [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/); versies volgen [SemVer](https://semver.org/lang/nl/).
 
+## 0.3.2
+
+- Nieuwe knop "Ververs verouderde lagen" bij een offline map in Mijn projecten: haalt de stand van nu op voor de lagen
+  die "verouderd" tonen. Je hebt er een sessie en verbinding voor nodig. Met de rechtermuisknop op een laag ververs je
+  alleen die laag ("Ververs deze laag"). Dat kan ook als hij niet verouderd is; een laag die "onbekend" toont ververs
+  je zo, want de knop neemt die niet mee.
+- De stijl, het filter en de plek van een laag in je project blijven zoals ze zijn. Lagen die dezelfde tabel tonen,
+  worden samen ververst.
+- Bij een fout of na annuleren houdt een laag die nog niet klaar was zijn oude inhoud en datum. Afbreken gaat per tabel:
+  wat al ververst was, blijft ververst.
+- Een laag die in bewerking is, wordt overgeslagen, net als de andere lagen op dezelfde tabel. Sla eerst op of draai je
+  wijzigingen terug.
+- Een laag waarvan het filter op de nieuwe inhoud niet meer werkt, bijvoorbeeld omdat een kolom weg is, wordt niet
+  ververst en houdt zijn oude inhoud. De slotmelding noemt hem.
+- Lagen die niet meer zo in het motomo-project staan, worden niet ververst. De slotmelding noemt ze. De knop noemt ook
+  lagen uit het motomo-project die niet in je kopie zitten; maak een nieuwe offline map om die mee te nemen.
+- Het GeoPackage wordt door verversen niet kleiner, en groeit tijdens het verversen. Wil je een klein bestand, maak dan
+  een nieuwe offline map.
+
 ## 0.3.1
 
 - Nieuwe knop "Maak offline map…" in Mijn projecten: maakt een map met een kopie van het geopende QGIS-project en een
