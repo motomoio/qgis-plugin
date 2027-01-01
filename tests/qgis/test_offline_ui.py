@@ -503,7 +503,10 @@ def test_na_afloop_het_pad_de_tekstkolommen_en_wat_niet_mee_kon(o, monkeypatch):
     assert vraag.text().startswith(ov.OPENEN_VRAAG) and f"<b>A<c & d &amp; e: {REDEN_FILTER}" in vraag.text()
     assert gelezen == []
     vraag.openen.click()
-    assert gelezen == [paden.qgz] and o.tab.offline_vraag is None
+    # Niet binnen de klik: een project openen verwerkt events, en dan ruimt Qt de vraag op terwijl zij haar eigen
+    # klik nog afhandelt (QGIS 3.44.8 op macOS liep daarop vast).
+    assert gelezen == [] and o.tab.offline_vraag is None
+    pomp(lambda: gelezen == [paden.qgz])
 
 
 def test_niet_openen_laat_het_open_project_staan(o):

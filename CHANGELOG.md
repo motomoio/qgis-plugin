@@ -2,7 +2,7 @@
 
 Het formaat volgt [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/); versies volgen [SemVer](https://semver.org/lang/nl/).
 
-## 0.3.0
+## 0.3.1
 
 - Nieuwe knop "Maak offline map…" in Mijn projecten: maakt een map met een kopie van het geopende QGIS-project en een
   GeoPackage met de data van de lagen van motomo, om zonder verbinding mee te werken. Vooraf zie je welke lagen mee
