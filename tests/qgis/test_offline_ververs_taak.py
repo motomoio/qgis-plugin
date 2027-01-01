@@ -1,33 +1,51 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Een tabel in een echte offline map in één keer vervangen door zijn aanbouwtabel (motomoio/core#4840).
+"""Een tabel in een echte offline map in één keer vervangen door zijn aanbouwtabel, en de taak die dat per tabel met de
+inhoud uit de database doet (motomoio/core#4840).
 
-De map komt uit de kopietaak en `schrijf_offline_project`, tegen een echte PostGIS met TLS; de aanbouwtabel is een deel
-van de gekopieerde tabel. Draait met dezelfde database als test_herverbinden.py (CI-job `herverbinden`,
-`scripts/ci/postgis-tls.sh`); zonder die omgeving wordt de module overgeslagen.
+De map komt uit de kopietaak en `schrijf_offline_project`, tegen een echte PostGIS met TLS. Bij de wissel alleen is de
+aanbouwtabel een deel van de gekopieerde tabel; bij de taak wijzigt de test de bron en zet hem terug.
+
+Draait met dezelfde database als test_herverbinden.py (CI-job `herverbinden`, `scripts/ci/postgis-tls.sh`); zonder die
+omgeving wordt de module overgeslagen.
 """
 
 import os
 import sqlite3
-from contextlib import closing
+import threading
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 import pytest
 from osgeo import gdal
 from qgis.core import QgsApplication, QgsFeatureRequest, QgsProject
+from qgis.PyQt.QtCore import Qt
 from test_herverbinden import (
     BEHEER,
     HOST,
     WACHTWOORD,
+    breek_verbindingen_af,
     opgezet,  # noqa: F401 - fixture, voor `opzet`
 )
 from test_offline_herkennen import TOEN, geopend  # noqa: F401 - fixture
-from test_offline_project import opzet  # noqa: F401 - fixture
+from test_offline_kopie_taak import FOUT_WACHTWOORD, bron, draai, geometrieen, login_van
+from test_offline_kopie_taak import gpkg as gpkg_laag
+from test_offline_kopie_taak import logboek as heel_logboek
+from test_offline_kopie_taak import vraag as vraag_bron
+from test_offline_project import (
+    FILTER,
+    opzet,  # noqa: F401 - fixture
+    stand,
+)
+from test_ongeldige_laag import beheer
+from test_projects_tab import pomp
 
+from motomo.core import stijlopslag, tls
+from motomo.core.offline_inventaris import REDEN_BESTAAT_NIET, REDEN_GEEN_LEESRECHT
 from motomo.core.offline_lezen import herlaad, lees_kopie
 from motomo.core.offline_stand import Kopie
-from motomo.core.offline_verversen import AANBOUW, aanbouw_tabel
+from motomo.core.offline_verversen import AANBOUW, REDEN_NIEUW_FILTER, aanbouw_tabel
 from motomo.tasks import offline_verversen
-from motomo.tasks.offline_kopie import Gekopieerd, _gdal_stil, _GdalFout
+from motomo.tasks.offline_kopie import Gekopieerd, KopieFout, _gdal_stil, _GdalFout
 from motomo.tasks.offline_verversen import laat_aanbouw_los, ruim_aanbouw, wissel
 
 pytestmark = [
@@ -297,3 +315,471 @@ def test_alleen_lezen_bestand(gpkg, monkeypatch, capfd):
     finally:
         os.chmod(map_, 0o755)
         os.chmod(gpkg, 0o644)
+
+
+# -- de taak ---------------------------------------------------------------------------------------------
+
+VROEG = "2026-12-30T10:00:00.000Z"
+BRON_GEMENGD = bron("gemengd", "geometrie")
+BRON_EIGENDOM = bron("perceel__eigendom")
+BEIDE = (BRON_GEMENGD, BRON_EIGENDOM)
+VLAK_ERBIJ = (
+    "INSERT INTO motomo_data.gemengd VALUES ('nieuw', ARRAY['x'], '{}', "
+    "'SRID=4326;CURVEPOLYGON(CIRCULARSTRING(5 52, 5.5 52.5, 6 52, 5.5 51.5, 5 52))', NULL)"
+)
+VLAK_WEG = "DELETE FROM motomo_data.gemengd WHERE id = 'nieuw'"
+EIGENDOM_ERBIJ = "INSERT INTO motomo_data.perceel__eigendom VALUES ('p1', 3, '4')"
+EIGENDOM_WEG = "DELETE FROM motomo_data.perceel__eigendom WHERE volgnummer = 3"
+VEEL = 50000  # genoeg om in meer dan één keer opgehaald te worden
+VEEL_ERBIJ = (
+    "INSERT INTO motomo_data.gemengd SELECT 'veel-' || g, NULL, NULL, 'SRID=4326;POINT(5 52)', NULL "
+    f"FROM generate_series(1, {VEEL}) g"
+)
+VEEL_WEG = "DELETE FROM motomo_data.gemengd WHERE id LIKE 'veel-%'"
+
+
+@contextmanager
+def bron_met(heen, terug):
+    """De brondatabase even anders."""
+    beheer(heen)
+    try:
+        yield
+    finally:
+        beheer(terug)
+
+
+@pytest.fixture
+def taak_voor(geopend, monkeypatch):  # noqa: F811
+    """Een ververstaak voor de offline map, met de klok op `NU`; `taak.uitkomst` krijgt wat `klaar` kreeg."""
+    monkeypatch.setattr(offline_verversen, "_nu", lambda: NU)
+
+    def bouw(tabellen=BEIDE, filters=None, bijgewerkt=dict, wachtwoord=WACHTWOORD):
+        taak = offline_verversen.VerversTask(
+            tabellen,
+            geopend.paden.gpkg,
+            filters or {},
+            login_van(wachtwoord=wachtwoord),
+            tls.service_for(geopend.authcfg),
+            bijgewerkt,
+        )
+        taak.uitkomst = []
+        taak.klaar = lambda fout, uitkomst: taak.uitkomst.append((fout, uitkomst))
+        return taak
+
+    return bouw
+
+
+def halverwege(taak, grens, doe):
+    """Roept `doe()` één keer aan terwijl GDAL een tabel schrijft, zodra de voortgang voorbij `grens` is. Geeft de
+    lijst met elke gemelde voortgang."""
+    gemeld, echt = [], taak.setProgress
+
+    def zet(waarde):
+        al_gedaan = any(w > grens for w in gemeld)
+        gemeld.append(waarde)
+        if waarde > grens and not al_gedaan:
+            doe()
+        echt(waarde)
+
+    taak.setProgress = zet
+    return gemeld
+
+
+def bij_tabel(taak, nummer, doe):
+    """Roept `doe()` in de werkthread aan als tabel `nummer` begint."""
+
+    def begonnen(welke, _totaal, _tabel):
+        if welke == nummer:
+            doe()
+
+    taak.tabel_begonnen.connect(begonnen, Qt.ConnectionType.DirectConnection)
+
+
+def tabel_stand(gpkg, tabel):
+    """De inhoud en de kolommen van de tabel en zijn rij in `motomo_kopie`."""
+    (sql,) = vraag(gpkg, f"SELECT sql FROM sqlite_master WHERE type = 'table' AND name = '{tabel}'")
+    return sql, vraag(gpkg, f'SELECT * FROM "{tabel}" ORDER BY fid'), lees_kopie(gpkg)[tabel]
+
+
+def laag_op(naam):
+    (laag,) = QgsProject.instance().mapLayersByName(naam)
+    return laag
+
+
+def namen_van(uitkomst):
+    return [kopie.gpkg_tabel for kopie in uitkomst.ververst]
+
+
+def test_ververst_een_tabel(taak_voor, geopend, monkeypatch):  # noqa: F811
+    project, gpkg = QgsProject.instance(), geopend.paden.gpkg
+    tijden = [{"gemengd": VROEG}, {"gemengd": LATER}]
+    vlakken = laag_op("Vlakken")
+    assert vlakken.featureCount() == 2
+    anders = lees_kopie(gpkg).keys() - {"gemengd"}
+    assert len(anders) > 1
+    voor, qgz = stand(project), Path(geopend.paden.qgz).read_bytes()
+    oude_tabellen = {tabel: tabel_stand(gpkg, tabel) for tabel in anders}
+    begonnen, ververst, herladen = [], [], []
+
+    def herlaad_en_noteer(*wat):
+        herladen.append((wat, threading.current_thread() is threading.main_thread()))
+        herlaad(*wat)
+
+    monkeypatch.setattr(offline_verversen, "herlaad", herlaad_en_noteer)
+    taak = taak_voor((BRON_GEMENGD,), {"gemengd": ("", FILTER)}, lambda: tijden.pop(0))
+    taak.tabel_begonnen.connect(lambda *wat: begonnen.append(wat))
+    taak.tabel_ververst.connect(lambda tabel: ververst.append((tabel, vlakken.featureCount())))
+
+    with bron_met(VLAK_ERBIJ, VLAK_WEG):
+        fout, uitkomst = draai(taak)
+
+    assert fout is None
+    kopie = Gekopieerd("gemengd", "geometrie", "gemengd", 5, VROEG, ("soorten", "details"))
+    assert uitkomst == offline_verversen.Uitkomst((kopie,), (), False)
+    assert begonnen == [(1, 1, "gemengd")] and ververst == [("gemengd", 3)]  # al herladen
+    assert herladen == [((project, gpkg, "gemengd"), True)]  # één keer, op de hoofdthread
+    assert tijden == []
+    assert lees_kopie(gpkg)["gemengd"] == Kopie("gemengd", "geometrie", NU, VROEG, 5)
+    assert vlakken.featureCount() == 3
+    assert sorted(rij["id"] for rij in vlakken.getFeatures()) == ["boogvlak", "nieuw", "vlak"]
+    assert {tabel: tabel_stand(gpkg, tabel) for tabel in anders} == oude_tabellen
+    na = stand(project)
+    for onderdeel in voor.keys() - {"bewerking"}:  # daar staat het aantal rijen in
+        assert na[onderdeel] == voor[onderdeel], onderdeel
+    assert Path(geopend.paden.qgz).read_bytes() == qgz
+    assert resten(gpkg) == []
+    controleer_heel(gpkg)
+
+
+def test_geometrie_blijft_byte_gelijk(taak_voor, geopend):  # noqa: F811
+    with bron_met(VLAK_ERBIJ, VLAK_WEG):
+        fout, _uitkomst = draai(taak_voor((BRON_GEMENGD,)))
+        verwacht = dict(vraag_bron("SELECT id, encode(ST_AsBinary(geometrie, 'NDR'), 'hex') FROM motomo_data.gemengd"))
+    assert fout is None and len(verwacht) == 5
+    laag = gpkg_laag(geopend.paden, "gemengd")
+    assert geometrieen(laag) == verwacht
+    assert laag.crs().authid() == "EPSG:4326"
+
+
+def test_kolom_erbij_in_de_bron(taak_voor):
+    tabel = "ALTER TABLE motomo_data.gemengd"
+    with bron_met(f"{tabel} ADD COLUMN hoogte integer DEFAULT 7", f"{tabel} DROP COLUMN hoogte"):
+        fout, _uitkomst = draai(taak_voor((BRON_GEMENGD,)))
+    assert fout is None
+    vlakken = laag_op("Vlakken")
+    assert "hoogte" in vlakken.fields().names()
+    assert [rij["hoogte"] for rij in vlakken.getFeatures()] == [7, 7]
+
+
+@pytest.mark.parametrize("filter_", [FILTER, "id = 'vlak'"])
+def test_filter_werkt_niet_meer(taak_voor, geopend, filter_):  # noqa: F811
+    """Ook met aanhalingstekens: SQLite leest "id" zonder zo'n kolom als een tekst, zonder fout."""
+    gpkg = geopend.paden.gpkg
+    oud = tabel_stand(gpkg, "gemengd")
+    tabel = "ALTER TABLE motomo_data.gemengd"
+    taak = taak_voor(filters={"gemengd": ("", filter_), "perceel__eigendom": ("",)})
+    with bron_met(f"{tabel} RENAME COLUMN id TO code", f"{tabel} RENAME COLUMN code TO id"):
+        with bron_met(EIGENDOM_ERBIJ, EIGENDOM_WEG):
+            fout, uitkomst = draai(taak)
+
+    assert fout is None
+    assert uitkomst.niet_gewisseld == (("gemengd", REDEN_NIEUW_FILTER),) and not uitkomst.afgebroken
+    assert namen_van(uitkomst) == ["perceel__eigendom"]
+    assert tabel_stand(gpkg, "gemengd") == oud
+    assert laag_op("Eén vlak").featureCount() == 1
+    assert laag_op("Eigendom").featureCount() == 3
+    assert resten(gpkg) == []
+
+
+def test_annuleren_voor_de_wissel(taak_voor, geopend):  # noqa: F811
+    gpkg = geopend.paden.gpkg
+    oud = tabel_stand(gpkg, "perceel__eigendom")
+    taak = taak_voor()
+    bij_tabel(taak, 2, taak.cancel)
+    with bron_met(VLAK_ERBIJ, VLAK_WEG), bron_met(EIGENDOM_ERBIJ, EIGENDOM_WEG):
+        fout, uitkomst = draai(taak)
+
+    assert fout is None and uitkomst.afgebroken
+    assert namen_van(uitkomst) == ["gemengd"] and uitkomst.niet_gewisseld == ()
+    assert laag_op("Vlakken").featureCount() == 3
+    assert tabel_stand(gpkg, "perceel__eigendom") == oud
+    assert resten(gpkg) == []
+
+
+def test_annuleren_na_het_kopieren(taak_voor, geopend):  # noqa: F811
+    """De aanbouwtabel staat er dan al helemaal."""
+    gpkg = geopend.paden.gpkg
+    oud, aanbouw_gezien = tabel_stand(gpkg, "gemengd"), []
+    vragen = []
+
+    def bijgewerkt():
+        vragen.append(1)
+        if len(vragen) == 2:
+            aanbouw_gezien.extend(resten(gpkg))
+            taak.cancel()
+        return {}
+
+    taak = taak_voor((BRON_GEMENGD,), bijgewerkt=bijgewerkt)
+    fout, uitkomst = draai(taak)
+
+    assert aanbouw_gezien
+    assert fout is None and uitkomst == offline_verversen.Uitkomst((), (), True)
+    assert tabel_stand(gpkg, "gemengd") == oud
+    assert resten(gpkg) == []
+
+
+def test_annuleren_tijdens_een_tabel(taak_voor, geopend):  # noqa: F811
+    gpkg = geopend.paden.gpkg
+    oud = tabel_stand(gpkg, "gemengd")
+    taak = taak_voor((BRON_EIGENDOM, BRON_GEMENGD))
+    gemeld = halverwege(taak, 60, taak.cancel)
+    with heel_logboek() as berichten, bron_met(VEEL_ERBIJ, VEEL_WEG), bron_met(EIGENDOM_ERBIJ, EIGENDOM_WEG):
+        fout, uitkomst = draai(taak)
+
+    assert 60 < gemeld[-1] < 90  # GDAL stopte bij de eerste melding na het annuleren
+    assert fout is None and uitkomst.afgebroken
+    assert namen_van(uitkomst) == ["perceel__eigendom"]
+    assert laag_op("Eigendom").featureCount() == 3
+    assert tabel_stand(gpkg, "gemengd") == oud
+    assert resten(gpkg) == []
+    assert berichten == []
+    controleer_heel(gpkg)
+
+
+def test_annuleren_na_de_laatste_wissel_is_niet_afgebroken(taak_voor):
+    taak = taak_voor()
+
+    def ververst(tabel):
+        if tabel == "perceel__eigendom":
+            taak.cancel()
+
+    taak.tabel_ververst.connect(ververst, Qt.ConnectionType.DirectConnection)
+    fout, uitkomst = draai(taak)
+    assert fout is None and not uitkomst.afgebroken
+    assert namen_van(uitkomst) == ["gemengd", "perceel__eigendom"]
+
+
+def test_annuleren_meteen_na_de_start(taak_voor, geopend):  # noqa: F811
+    """Ook als `run` nooit begint komt `klaar`, met een uitkomst."""
+    oud = tabel_stand(geopend.paden.gpkg, "gemengd")
+    taak = taak_voor()
+    QgsApplication.taskManager().addTask(taak)
+    taak.cancel()
+    pomp(lambda: bool(taak.uitkomst), 60)
+    assert taak.uitkomst == [(None, offline_verversen.Uitkomst((), (), True))]
+    assert tabel_stand(geopend.paden.gpkg, "gemengd") == oud
+
+
+def test_verbinding_valt_weg(taak_voor, geopend, capfd):  # noqa: F811
+    gpkg = geopend.paden.gpkg
+    oud = tabel_stand(gpkg, "gemengd")
+    taak = taak_voor((BRON_EIGENDOM, BRON_GEMENGD))
+    with bron_met(VEEL_ERBIJ, VEEL_WEG), bron_met(EIGENDOM_ERBIJ, EIGENDOM_WEG):
+        gemeld = halverwege(taak, 60, breek_verbindingen_af)
+        capfd.readouterr()
+        with heel_logboek() as berichten:
+            fout, uitkomst = draai(taak)
+
+    assert any(60 < waarde < 90 for waarde in gemeld)
+    assert isinstance(fout, KopieFout) and fout.tekst == offline_verversen.MISLUKT
+    assert namen_van(uitkomst) == ["perceel__eigendom"] and not uitkomst.afgebroken
+    assert lees_kopie(gpkg)["perceel__eigendom"] == Kopie("perceel__eigendom", "", NU, None, 3)
+    assert laag_op("Eigendom").featureCount() == 3
+    assert tabel_stand(gpkg, "gemengd") == oud
+    assert resten(gpkg) == []
+    assert berichten == [f"motomo: {offline_verversen.TITEL}: _GdalFout"]
+    uit, err = capfd.readouterr()
+    assert err == ""
+    assert WACHTWOORD not in uit and HOST not in uit
+
+
+def test_geen_verbinding(taak_voor, geopend, spion, capfd):  # noqa: F811
+    bestand = Path(geopend.paden.gpkg)
+    voor, vragen = bestand.read_bytes(), len(spion.vragen)
+    capfd.readouterr()
+    with heel_logboek() as berichten:
+        fout, uitkomst = draai(taak_voor(wachtwoord=FOUT_WACHTWOORD))
+
+    assert isinstance(fout, KopieFout) and fout.tekst == offline_verversen.GEEN_VERBINDING
+    assert fout.__context__ is None and fout.__cause__ is None
+    assert uitkomst == offline_verversen.Uitkomst((), (), False)
+    assert bestand.read_bytes() == voor
+    assert [b for b in berichten if b.startswith("motomo: ")] == [f"motomo: {offline_verversen.TITEL}: _GdalFout"]
+    assert len(spion.vragen) == vragen
+    for tekst in (repr(fout), *berichten, *capfd.readouterr()):
+        assert FOUT_WACHTWOORD not in tekst and HOST not in tekst
+
+
+@pytest.mark.parametrize("soort, tekst", [("Onbereikbaar", "GEEN_VERBINDING"), ("AndereLogin", "ANDERE_LOGIN")])
+def test_qgis_krijgt_geen_verbinding(taak_voor, monkeypatch, soort, tekst):
+    def weiger(*_args):
+        raise getattr(stijlopslag, soort)("geheim")
+
+    monkeypatch.setattr(offline_verversen, "_lees_tabellen_met_login", weiger)
+    with heel_logboek() as berichten:
+        fout, _uitkomst = draai(taak_voor())
+    assert fout.tekst == getattr(offline_verversen, tekst)
+    assert fout.__context__ is None
+    assert berichten == [f"motomo: {offline_verversen.TITEL}: {soort}"]
+
+
+@pytest.fixture
+def geen_bron(monkeypatch):
+    """Elke poging om de database te openen."""
+    pogingen = []
+
+    def open_bron(*args):
+        pogingen.append(args)
+        raise KopieFout("")
+
+    monkeypatch.setattr(offline_verversen, "open_bron", open_bron)
+    return pogingen
+
+
+def test_niet_schrijfbaar(taak_voor, geopend, geen_bron, monkeypatch):  # noqa: F811
+    voor, echt = Path(geopend.paden.gpkg).read_bytes(), gdal.OpenEx
+
+    def open_niet_om_te_schrijven(pad, vlaggen=0, *args, **kwargs):
+        return None if vlaggen & gdal.OF_UPDATE else echt(pad, vlaggen, *args, **kwargs)
+
+    monkeypatch.setattr(gdal, "OpenEx", open_niet_om_te_schrijven)  # als root houdt chmod niets tegen
+    fout, uitkomst = draai(taak_voor())
+    assert fout.tekst == offline_verversen.NIET_SCHRIJFBAAR and geen_bron == []
+    assert uitkomst == offline_verversen.Uitkomst((), (), False)
+    assert Path(geopend.paden.gpkg).read_bytes() == voor
+
+
+def test_map_alleen_lezen(taak_voor, geopend, geen_bron, monkeypatch):  # noqa: F811
+    """Het bestand zelf gaat dan wel open om te schrijven; als root houdt chmod niets tegen."""
+    mappen = []
+
+    def weiger(*_args, **kwargs):
+        mappen.append(kwargs["dir"])
+        raise PermissionError("geheim")
+
+    monkeypatch.setattr(offline_verversen.tempfile, "TemporaryFile", weiger)
+    fout, _uitkomst = draai(taak_voor())
+    assert fout.tekst == offline_verversen.NIET_SCHRIJFBAAR and geen_bron == []
+    assert mappen == [os.path.dirname(geopend.paden.gpkg)]
+
+
+def test_tabel_bestaat_niet_meer(taak_voor, geopend):  # noqa: F811
+    gpkg = geopend.paden.gpkg
+    oud = tabel_stand(gpkg, "gemengd")
+    with bron_met(
+        "ALTER TABLE motomo_data.gemengd RENAME TO gemengd_weg", "ALTER TABLE motomo_data.gemengd_weg RENAME TO gemengd"
+    ), bron_met(EIGENDOM_ERBIJ, EIGENDOM_WEG):
+        fout, uitkomst = draai(taak_voor())
+    assert fout is None
+    assert uitkomst.niet_gewisseld == (("gemengd", REDEN_BESTAAT_NIET),)
+    assert namen_van(uitkomst) == ["perceel__eigendom"]
+    assert tabel_stand(gpkg, "gemengd") == oud
+
+
+@pytest.mark.parametrize("heen, terug, reden", [
+    (
+        "ALTER TABLE motomo_data.gemengd RENAME COLUMN geometrie TO vorm",
+        "ALTER TABLE motomo_data.gemengd RENAME COLUMN vorm TO geometrie",
+        REDEN_BESTAAT_NIET,
+    ),
+    (
+        "REVOKE SELECT ON motomo_data.gemengd FROM meting",
+        "GRANT SELECT ON motomo_data.gemengd TO meting",
+        REDEN_GEEN_LEESRECHT,
+    ),
+])
+def test_tabel_is_niet_meer_te_kopieren(taak_voor, heen, terug, reden):
+    with bron_met(heen, terug):
+        fout, uitkomst = draai(taak_voor())
+    assert fout is None
+    assert uitkomst.niet_gewisseld == (("gemengd", reden),)
+    assert namen_van(uitkomst) == ["perceel__eigendom"]
+
+
+def test_achtergebleven_aanbouw_wordt_opgeruimd(taak_voor, geopend):  # noqa: F811
+    gpkg = geopend.paden.gpkg
+    aanbouw(gpkg, "gemengd", ZONDER_BOOGVLAK)
+    aanbouw(gpkg, "perceel__eigendom", "1 = 1")  # deze tabel doet niet mee
+    fout, uitkomst = draai(taak_voor((BRON_GEMENGD,)))
+    assert fout is None and namen_van(uitkomst) == ["gemengd"]
+    assert len(ids(gpkg, "gemengd")) == 4
+    assert resten(gpkg) == []
+
+
+def test_project_dicht_tijdens_de_taak(taak_voor, geopend):  # noqa: F811
+    taak = taak_voor()
+    taak.tabel_ververst.connect(lambda _tabel: QgsProject.instance().clear())
+    with heel_logboek() as berichten, bron_met(EIGENDOM_ERBIJ, EIGENDOM_WEG):
+        fout, uitkomst = draai(taak)
+    assert fout is None and namen_van(uitkomst) == ["gemengd", "perceel__eigendom"]
+    assert QgsProject.instance().mapLayers() == {}
+    assert lees_kopie(geopend.paden.gpkg)["perceel__eigendom"].rijen == 3
+    assert berichten == []
+
+
+def test_de_volgende_tabel_wacht_op_het_herladen(taak_voor, monkeypatch):
+    """QGIS leest het bestand zonder slot: herladen terwijl de taak schrijft kan een laag ongeldig maken."""
+    tweede, te_vroeg = threading.Event(), []
+
+    def herlaad_traag(*wat):
+        te_vroeg.append(tweede.wait(0.5))
+        herlaad(*wat)
+
+    monkeypatch.setattr(offline_verversen, "herlaad", herlaad_traag)
+    taak = taak_voor()
+    bij_tabel(taak, 2, tweede.set)
+    fout, uitkomst = draai(taak)
+    assert fout is None and len(uitkomst.ververst) == 2
+    assert te_vroeg[0] is False
+
+
+def test_herladen_zonder_terugroep(taak_voor):
+    taak, vlakken = taak_voor((BRON_GEMENGD,)), laag_op("Vlakken")
+    taak.klaar = None
+    with bron_met(VLAK_ERBIJ, VLAK_WEG):
+        QgsApplication.taskManager().addTask(taak)
+        pomp(lambda: vlakken.featureCount() == 3, 60)
+
+
+def test_een_fout_na_de_vastlegging(taak_voor, geopend, monkeypatch):  # noqa: F811
+    """GDAL kan pas bij het sluiten een fout melden; de nieuwe inhoud staat er dan al en telt als ververst."""
+    echt = offline_verversen.wissel
+
+    def wissel_en_faal(*args):
+        echt(*args)
+        raise _GdalFout
+
+    monkeypatch.setattr(offline_verversen, "wissel", wissel_en_faal)
+    with bron_met(VLAK_ERBIJ, VLAK_WEG):
+        fout, uitkomst = draai(taak_voor())
+    assert fout.tekst == offline_verversen.MISLUKT
+    assert namen_van(uitkomst) == ["gemengd"]
+    assert laag_op("Vlakken").featureCount() == 3
+    assert lees_kopie(geopend.paden.gpkg)["gemengd"].gekopieerd_op == NU
+
+
+def test_een_mislukte_wissel(taak_voor, geopend, monkeypatch):  # noqa: F811
+    gpkg = geopend.paden.gpkg
+    oud = tabel_stand(gpkg, "gemengd")
+    herladen = []
+    monkeypatch.setattr(offline_verversen, "_werk_rij_bij", lambda *_args: offline_verversen._eis(1))
+    monkeypatch.setattr(offline_verversen, "herlaad", lambda _project, *wat: herladen.append(wat))
+    with bron_met(VLAK_ERBIJ, VLAK_WEG):
+        fout, uitkomst = draai(taak_voor())
+    assert fout.tekst == offline_verversen.MISLUKT
+    assert uitkomst == offline_verversen.Uitkomst((), (), False)
+    assert herladen == [(gpkg, "gemengd")]
+    assert tabel_stand(gpkg, "gemengd") == oud
+    assert resten(gpkg) == []
+
+
+def test_geen_tekst_van_het_offline_project(taak_voor, geopend, monkeypatch):  # noqa: F811
+    """Kan de controle van het filter de aanbouwtabel niet lezen, dan is dat een gewone fout van het verversen."""
+
+    def onleesbaar(*_args):
+        raise KopieFout("Het offline project kon niet worden geschreven.")
+
+    monkeypatch.setattr(offline_verversen, "_filter_werkt", onleesbaar)
+    fout, _uitkomst = draai(taak_voor(filters={"gemengd": (FILTER,)}))
+    assert fout.tekst == offline_verversen.MISLUKT
+    assert resten(geopend.paden.gpkg) == []

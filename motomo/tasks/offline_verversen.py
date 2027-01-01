@@ -1,17 +1,250 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Een tabel in het GeoPackage van een offline map vervangen door zijn aanbouwtabel, terwijl het project hem open heeft
+"""Verouderde tabellen in het GeoPackage van een offline map verversen, terwijl het project hem open heeft
 (docs/METING.md, "Een tabel verversen in een open GeoPackage").
 
-Alles hier draait in de werkthread, opent en sluit het bestand zelf en geeft geen tekst van GDAL door."""
+Per tabel gaat de inhoud uit de database naar een aanbouwtabel in hetzelfde bestand, en die neemt in één transactie de
+plek van de oude in. Alles draait in de werkthread en raakt geen laag van QGIS aan; alleen het herladen na een wissel
+gebeurt op de hoofdthread. Geen tekst van GDAL, QGIS of de database komt naar buiten (zie `offline_kopie`)."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import os
+import tempfile
+import threading
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 
 from osgeo import gdal, ogr
+from qgis.core import QgsProject, QgsTask
+from qgis.PyQt.QtCore import pyqtSignal, pyqtSlot
 
-from ..core.offline_verversen import AANBOUW, aanbouw_tabel
-from .offline_kopie import MOTOMO_KOPIE, Gekopieerd, _citeer, _gdal_stil, _GdalFout, _log
+from ..api.catalog import DbLogin
+from ..core import stijlopslag
+from ..core.offline_inventaris import Brontabel
+from ..core.offline_lezen import herlaad, lees_kopie
+from ..core.offline_project import _filter_werkt
+from ..core.offline_verversen import AANBOUW, REDEN_NIEUW_FILTER, aanbouw_tabel, verdwenen_kolom
+from . import offline_kopie
+from .offline_kopie import (
+    MOTOMO_KOPIE,
+    Gekopieerd,
+    KopieFout,
+    _citeer,
+    _gdal_stil,
+    _GdalFout,
+    _Geannuleerd,
+    _gekopieerd,
+    _Kolom,
+    _lees_tabellen_met_login,
+    _niet_te_kopieren,
+    _nu,
+    _Tabel,
+    _vroegste,
+    kopieer_tabel,
+    met_bron,
+    open_bron,
+)
+
+TITEL = "motomo: offline map verversen"
+MISLUKT = "Het verversen is mislukt. De lagen die nog niet ververst waren, zijn onveranderd."
+GEEN_VERBINDING = "De database is niet te bereiken of weigerde de login. Er is niets ververst."
+ANDERE_LOGIN = (
+    "QGIS gebruikt nog de verbinding van een ander account. Herstart QGIS en probeer het opnieuw. Er is niets ververst."
+)
+NIET_SCHRIJFBAAR = "Het GeoPackage van deze kopie is niet te beschrijven. Er is niets ververst."
+
+
+@dataclass(frozen=True)
+class Uitkomst:
+    ververst: tuple[Gekopieerd, ...]
+    niet_gewisseld: tuple[tuple[str, str], ...]  # (gpkg_tabel, reden)
+    afgebroken: bool
+
+
+class VerversTask(QgsTask):
+    """Ververst `tabellen` in `gpkg`, een voor een; wat gewisseld is blijft, ook als een latere tabel mislukt.
+
+    `filters` geeft per `gpkg_tabel` de filters van alle lagen op die tabel: werkt er een niet op de nieuwe inhoud, dan
+    blijft de oude staan. `bijgewerkt()` is die van `OfflineKopieTask`. Of een laag op een tabel in bewerking is, gaat
+    de aanroeper vooraf na.
+
+    `tabel_begonnen(nummer, totaal, tabel)` komt voor elke tabel, met `nummer` vanaf 1; `tabel_ververst(gpkg_tabel)` na
+    elke wissel. `klaar(fout, uitkomst)` komt één keer, op de hoofdthread, nadat de lagen herladen zijn. Annuleren is
+    geen fout: dan is `uitkomst.afgebroken` waar."""
+
+    tabel_begonnen = pyqtSignal(int, int, str)
+    tabel_ververst = pyqtSignal(str)
+
+    def __init__(
+        self,
+        tabellen: Sequence[Brontabel],
+        gpkg: str,
+        filters: Mapping[str, Sequence[str]],
+        login: DbLogin,
+        service: str,
+        bijgewerkt: Callable[[], Mapping[str, str | None]],
+    ):
+        super().__init__(TITEL)
+        self._tabellen = tuple(tabellen)
+        self._gpkg = gpkg
+        self._filters = filters
+        self._login = login
+        self._service = service
+        self._bijgewerkt = bijgewerkt
+        self.klaar: Callable[[KopieFout | None, Uitkomst], None] | None = None
+        self.fout: KopieFout | None = None
+        self._ververst: list[Gekopieerd] = []
+        self._niet_gewisseld: list[tuple[str, str]] = []
+        self._te_herladen: list[str] = []
+        self._herladen = threading.Event()
+        self._afgebroken = True  # tot `run` zelf klaar is: geannuleerd voor het begin loopt `run` niet
+        self.tabel_ververst.connect(self._herlaad)
+
+    # -- werkthread --------------------------------------------------------------------------------------
+
+    def run(self) -> bool:
+        tekst = None
+        try:
+            self._ververs()
+        except _Geannuleerd:
+            return False
+        except KopieFout as fout:
+            tekst = fout.tekst
+        except Exception as fout:  # noqa: BLE001 - elke fout wordt een melding, nooit een traceback in QGIS
+            _log(fout)
+            tekst = MISLUKT
+        self._afgebroken = False
+        if tekst is not None:
+            self.fout = KopieFout(tekst)  # buiten de except: zo hangt de oorspronkelijke fout er niet aan
+        return tekst is None
+
+    def _ververs(self) -> None:
+        try:
+            ruim_aanbouw(self._gpkg)
+            # In een map die alleen-lezen is gaat het bestand wel open, maar kan SQLite geen journaal maken.
+            with tempfile.TemporaryFile(dir=os.path.dirname(self._gpkg)):
+                pass
+        except (_GdalFout, OSError) as fout:
+            _log(fout)
+            raise KopieFout(NIET_SCHRIJFBAAR) from None
+        self._stop_bij_annuleren()
+        met_bron(self._open_bron, self._ververs_alles, TITEL)
+
+    def _open_bron(self) -> gdal.Dataset:
+        try:
+            return open_bron(self._login, self._service, TITEL)
+        except KopieFout:  # met de tekst van het maken van een map
+            raise KopieFout(GEEN_VERBINDING) from None
+
+    def _lees_tabellen(self) -> dict[str, _Tabel]:
+        try:
+            return _lees_tabellen_met_login(self._login, self._service)
+        except (stijlopslag.Onbereikbaar, stijlopslag.AndereLogin) as fout:
+            _log(fout)
+            andere = isinstance(fout, stijlopslag.AndereLogin)
+            raise KopieFout(ANDERE_LOGIN if andere else GEEN_VERBINDING) from None
+
+    def _ververs_alles(self, bron: gdal.Dataset) -> None:
+        bekend = self._lees_tabellen()
+        self._stop_bij_annuleren()
+        voor = self._vraag_bijgewerkt()
+        for index, tabel in enumerate(self._tabellen):
+            self.tabel_begonnen.emit(index + 1, len(self._tabellen), tabel.tabel)
+            self._stop_bij_annuleren()
+            reden = _niet_te_kopieren(bekend, tabel)
+            if reden is None:
+                reden, voor = self._ververs_tabel(bron, tabel, bekend[tabel.tabel].kenmerken(), index, voor)
+            if reden is not None:
+                self._niet_gewisseld.append((tabel.gpkg_tabel, reden))
+
+    def _ververs_tabel(
+        self,
+        bron: gdal.Dataset,
+        tabel: Brontabel,
+        kolommen: Sequence[_Kolom],
+        index: int,
+        voor: Mapping[str, str | None],
+    ) -> tuple[str | None, Mapping[str, str | None]]:
+        """(reden om niet te wisselen, de tijden van na het kopiëren). Zonder wissel blijft er geen aanbouwtabel."""
+        gewisseld = False
+        try:
+            begin = _nu()
+            rijen = self._kopieer(bron, tabel, [k.naam for k in kolommen], index)
+            self._stop_bij_annuleren()
+            na = self._vraag_bijgewerkt()
+            if not _filters_werken(self._gpkg, tabel.gpkg_tabel, self._filters.get(tabel.gpkg_tabel, ())):
+                return REDEN_NIEUW_FILTER, na
+            self._stop_bij_annuleren()
+            bijgewerkt = _vroegste(voor.get(tabel.tabel), na.get(tabel.tabel), TITEL)
+            self._wissel(_gekopieerd(tabel, kolommen, rijen, bijgewerkt), begin)
+            gewisseld = True
+            return None, na
+        finally:
+            if not gewisseld:
+                laat_aanbouw_los(self._gpkg, tabel.gpkg_tabel)
+
+    def _kopieer(self, bron: gdal.Dataset, tabel: Brontabel, kolommen: list[str], index: int) -> int:
+        """Schrijft de aanbouwtabel. `_Geannuleerd` als GDAL stopte omdat de gebruiker dat vroeg."""
+        gestopt = False
+
+        def voortgang(deel: float) -> bool:
+            nonlocal gestopt
+            self.setProgress(100 * (index + deel) / len(self._tabellen))
+            gestopt = self.isCanceled()
+            return not gestopt
+
+        try:
+            return kopieer_tabel(bron, tabel, kolommen, self._gpkg, aanbouw_tabel(tabel.gpkg_tabel), True, voortgang)
+        except _GdalFout:
+            if gestopt:
+                raise _Geannuleerd from None
+            raise
+
+    def _wissel(self, kopie: Gekopieerd, gekopieerd_op: str) -> None:
+        self._te_herladen.append(kopie.gpkg_tabel)  # ook na een fout: zie hieronder
+        try:
+            wissel(self._gpkg, kopie, gekopieerd_op)
+        except _GdalFout:
+            # Meldt GDAL pas bij het sluiten een fout, dan staat de nieuwe inhoud er al.
+            rij = (lees_kopie(self._gpkg) or {}).get(kopie.gpkg_tabel)
+            if rij is not None and rij.gekopieerd_op == gekopieerd_op:
+                self._ververst.append(kopie)
+            raise
+        self._ververst.append(kopie)
+        self._herladen.clear()
+        self.tabel_ververst.emit(kopie.gpkg_tabel)
+        # QGIS leest het bestand zonder slot: herladen terwijl de taak de volgende tabel schrijft kan een laag ongeldig
+        # maken. Na annuleren schrijft de taak niets meer, en kan de hoofdthread op het einde van de taak wachten.
+        while not self._herladen.wait(0.1) and not self.isCanceled():
+            pass
+
+    def _vraag_bijgewerkt(self) -> Mapping[str, str | None]:
+        try:
+            return self._bijgewerkt()
+        except Exception:
+            self._stop_bij_annuleren()  # een vraag die door het annuleren mislukt is geen fout
+            raise
+
+    def _stop_bij_annuleren(self) -> None:
+        if self.isCanceled():
+            raise _Geannuleerd
+
+    # -- hoofdthread -------------------------------------------------------------------------------------
+
+    @pyqtSlot(str)
+    def _herlaad(self, gpkg_tabel: str) -> None:
+        if gpkg_tabel in self._te_herladen:
+            self._te_herladen.remove(gpkg_tabel)
+            try:
+                herlaad(QgsProject.instance(), self._gpkg, gpkg_tabel)
+            finally:
+                self._herladen.set()
+
+    def finished(self, _result: bool) -> None:
+        for gpkg_tabel in tuple(self._te_herladen):
+            self._herlaad(gpkg_tabel)
+        if self.klaar is not None:
+            self.klaar(self.fout, Uitkomst(tuple(self._ververst), tuple(self._niet_gewisseld), self._afgebroken))
 
 
 def ruim_aanbouw(gpkg: str) -> None:
@@ -62,6 +295,36 @@ def laat_aanbouw_los(gpkg: str, gpkg_tabel: str) -> None:
         _log(fout)
 
 
+def _filters_werken(gpkg: str, tabel: str, filters: Sequence[str]) -> bool:
+    """Werkt elk filter van de lagen op `tabel` ook op zijn aanbouwtabel? `_GdalFout` als dat niet na te gaan is."""
+    filters = [filter_ for filter_ in filters if filter_]
+    if not filters:
+        return True
+    nieuw = aanbouw_tabel(tabel)
+    kolommen_oud, kolommen_nieuw = _kolommen(gpkg, tabel), _kolommen(gpkg, nieuw)
+    if any(verdwenen_kolom(filter_, kolommen_oud, kolommen_nieuw) for filter_ in filters):
+        return False
+    try:
+        return all(_filter_werkt(gpkg, nieuw, filter_) for filter_ in filters)
+    except KopieFout:  # met de tekst van het offline project
+        raise _GdalFout from None
+
+
+def _kolommen(gpkg: str, tabel: str) -> list[str]:
+    namen = []
+    with _gdal_stil():
+        bestand = gdal.OpenEx(gpkg, gdal.OF_VECTOR, allowed_drivers=["GPKG"])
+        laag = None if bestand is None else bestand.GetLayerByName(tabel)
+        if laag is not None:
+            velden = laag.GetLayerDefn()
+            namen = [velden.GetFieldDefn(i).GetName() for i in range(velden.GetFieldCount())]
+            namen += [laag.GetFIDColumn(), laag.GetGeometryColumn()]
+        velden = laag = bestand = None  # laat het bestand hier los
+    if not namen:
+        raise _GdalFout
+    return namen
+
+
 def _bewerk(gpkg: str, doe: Callable[[gdal.Dataset], None]) -> None:
     """Opent het GeoPackage om te schrijven, laat `doe` erop los en sluit het; elke fout wordt een `_GdalFout`.
 
@@ -110,3 +373,7 @@ def _voer_uit(bestand: gdal.Dataset, sql: str) -> None:
 def _eis(code: int) -> None:
     if code != ogr.OGRERR_NONE:
         raise _GdalFout
+
+
+def _log(fout: BaseException) -> None:
+    offline_kopie._log(fout, TITEL)

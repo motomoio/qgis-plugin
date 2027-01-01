@@ -12,6 +12,7 @@ from motomo.core.offline_verversen import (
     Kandidaat,
     Overgeslagen,
     aanbouw_tabel,
+    verdwenen_kolom,
     verversplan,
 )
 
@@ -115,3 +116,19 @@ def test_niet_in_kopie_kijkt_per_project():
 
 def test_aanbouw_tabel():
     assert aanbouw_tabel("pand__hoogtelijn") == "pand__hoogtelijn__motomo_nieuw"
+
+
+@pytest.mark.parametrize("filter_, verdwenen", [
+    ("\"soort\" = 'a'", True),
+    ("\"SOORT\" = 'a'", True),
+    ("\"naam\" = 'soort'", False),
+    ("\"naam\" = '\"soort\"'", False),
+    ("\"naam\" = 'd''Or' AND \"soort\" IS NULL", True),
+    ('"met ""aanhaling""" = 1', True),
+    ('"naam" = "nooit een kolom"', False),
+    ("", False),
+])
+def test_verdwenen_kolom(filter_, verdwenen):
+    oud, nieuw = ("fid", "naam", "Soort", 'met "aanhaling"'), ("fid", "Naam")
+    assert verdwenen_kolom(filter_, oud, nieuw) is verdwenen
+    assert verdwenen_kolom(filter_, oud, oud) is False

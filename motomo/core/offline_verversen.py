@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 
@@ -18,6 +19,9 @@ REDEN_UIT_PROJECT = "De laag staat zo niet meer in het motomo-project."
 REDEN_IN_BEWERKING = "De laag, of een andere laag op dezelfde tabel, is in bewerking. Sla op of draai terug."
 # Niet `REDEN_FILTER`: die naam staat in offline_inventaris voor het filter bij het maken van de kopie.
 REDEN_NIEUW_FILTER = "Het filter van de laag werkt niet op de nieuwe inhoud."
+
+# Een tekst tussen enkele aanhalingstekens (overslaan) of een naam tussen dubbele (de groep).
+_GENOEMD = re.compile(r"""'(?:[^']|'')*'|"((?:[^"]|"")*)\"""")
 
 
 @dataclass(frozen=True)
@@ -76,6 +80,13 @@ def verversplan(
 
 def aanbouw_tabel(gpkg_tabel: str) -> str:
     return gpkg_tabel + AANBOUW
+
+
+def verdwenen_kolom(filter_: str, oud: Collection[str], nieuw: Collection[str]) -> bool:
+    """Noemt `filter_` tussen dubbele aanhalingstekens een kolom die wel in `oud` en niet in `nieuw` staat? SQLite
+    meldt dat niet: zonder zo'n kolom leest het `"soort"` als de tekst 'soort', en dan is de laag stil leeg."""
+    genoemd = {naam.replace('""', '"').lower() for naam in _GENOEMD.findall(filter_) if naam}
+    return bool(genoemd & {naam.lower() for naam in oud} - {naam.lower() for naam in nieuw})
 
 
 def _tabel(kopie: Kopie) -> tuple[str, str]:
