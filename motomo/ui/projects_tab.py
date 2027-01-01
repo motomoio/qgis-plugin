@@ -19,7 +19,14 @@ en komt er over de verbinding geen melding. Daarna vraagt `_leesrecht_controlere
 nog mag lezen: de catalogus noemt ook tabellen die dat niet mag. Lagen toevoegen of herstellen en een offline map maken
 staan dan uit (`OFFLINE_TIP`): dat hoort in het online project. De namen hiervan: `kopie_paneel`, `_kopie_nummer`,
 `_offline_standen`, `_offline_regel`, `_offline_bijwerken`, `_offline_vergelijken`, `_leesrecht_controleren` en
-`_offline_terugzetten`; alle andere `offline`-namen zijn van "Maak offline map…"."""
+`_offline_terugzetten`; alle andere `offline`-namen zijn van "Maak offline map…".
+
+In dat paneel kan het lid verouderde lagen verversen (#4840), met de knop of per laag. Alles met `kopie_ververs` in de
+naam hoort daarbij (`ververs_als_nodig` en `_ververs_bij_tonen` gaan over het tabblad zelf).
+`_kopie_ververs_voorbereiden` haalt alles vers op en gaat de organisatie na, `_kopie_ververs_controleren` vraagt de
+database om de leesrechten, `_kopie_ververs_starten` maakt het plan opnieuw en start de taak
+(tasks/offline_verversen.py), `_kopie_ververs_klaar` meldt de uitkomst. Elk einde loopt via `_kopie_ververs_rust`; een
+laat antwoord herkent zichzelf aan `_kopie_ververs_nummer`."""
 
 from __future__ import annotations
 
@@ -28,6 +35,7 @@ import os
 import threading
 from collections.abc import Collection, Iterable, Iterator, Mapping
 from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from typing import Callable
 from urllib.parse import quote
 
@@ -72,11 +80,23 @@ from ..core.fill_state import fill_label, klare_tabellen
 from ..core.geometry import geojson_to_wkt
 from ..core.offline_inventaris import Brontabel, Inventaris, NietMee, heeft_motomo_lagen, inventaris, zonder
 from ..core.offline_kopie import Paden, gpkg_tabel, paden
-from ..core.offline_lezen import is_offline, offline_lagen, offline_projecten
+from ..core.offline_lezen import (
+    in_bewerking,
+    is_offline,
+    kandidaten,
+    kopie_bestand,
+    lagen_op,
+    offline_lagen,
+    offline_projecten,
+)
 from ..core.offline_project import schrijf_offline_project
-from ..core.offline_stand import OfflineLaag, bronnen_nu, standen
+from ..core.offline_stand import NIET_BESCHIKBAAR, VEROUDERD, OfflineLaag, bronnen_nu, standen
+from ..core.offline_verversen import REDEN_IN_BEWERKING, Overgeslagen, Verversplan, verversplan
+from ..tasks import offline_verversen
 from ..tasks.ahn import MAP_ONTBREEKT, AhnTask, UitsnedeFout, laagnaam
 from ..tasks.offline_kopie import Gekopieerd, KopieFout, OfflineKopieTask, leesbaar, ruim_map_op
+from ..tasks.offline_verversen import Uitkomst, VerversTask
+from . import offline_paneel as op
 from . import offline_venster as ov
 from .ahn_dialog import KAARTBEELD_ONBEKEND, AhnDialog, AhnKeuze, ahn_foutmelding, standaard_map
 from .bevestigvraag import Bevestigvraag
@@ -192,6 +212,41 @@ def zet_op_foutmelding(fout: BaseException) -> str:
     if isinstance(fout, (layers.ProjectFileError, layers.AuthStoreError)):
         return str(fout)
     return ZET_OP_MISLUKT
+
+
+@dataclass(frozen=True)
+class Foutteksten:
+    """De vaste teksten van één handeling op de database (`fouttekst`)."""
+
+    onbereikbaar: str
+    andere_login: str
+    mislukt: str
+    logboek: str  # het begin van de regel in het logboek
+    dienst: str = "{reden}"  # om de tekst van de dienst van motomo heen
+
+
+OFFLINE_MAKEN = Foutteksten(ov.ONBEREIKBAAR, ov.ANDERE_LOGIN, ov.MISLUKT, "offline map")
+OFFLINE_VERVERSEN = Foutteksten(
+    offline_verversen.GEEN_VERBINDING,
+    offline_verversen.ANDERE_LOGIN,
+    offline_verversen.MISLUKT,
+    "offline map verversen",
+    op.NIETS_VERVERST_REDEN,
+)
+
+
+def fouttekst(fout: BaseException, teksten: Foutteksten) -> str:
+    """Een vaste tekst, of die van de dienst van motomo; nooit de tekst van QGIS, GDAL of de database."""
+    if isinstance(fout, KopieFout):
+        return fout.tekst
+    if isinstance(fout, stijlopslag.Onbereikbaar):
+        return teksten.onbereikbaar
+    if isinstance(fout, stijlopslag.AndereLogin):
+        return teksten.andere_login
+    if isinstance(fout, (ApiError, NotLoggedIn, layers.AuthStoreError)):
+        return teksten.dienst.format(reden=zet_op_foutmelding(fout))
+    QgsMessageLog.logMessage(f"{teksten.logboek}: {type(fout).__name__}", "motomo", Qgis.MessageLevel.Warning)
+    return teksten.mislukt
 
 
 ZONDER_SERVICE = (
@@ -446,6 +501,29 @@ def zoom_naar_wgs84(canvas, extent: QgsRectangle) -> None:
     canvas.refresh()
 
 
+@dataclass(frozen=True)
+class _Opgehaald:
+    """Wat motomo nu over een offline kopie zegt, vlak voor het verversen."""
+
+    database_id: str
+    login: catalog.DbLogin
+    entiteiten: tuple[Entity, ...]
+    # Per project-id de (sleutel, naam) van de lagen in het motomo-project; None als het niet op te halen is.
+    bronlagen: dict[str, tuple[tuple[str, str], ...] | None]
+
+
+@dataclass(frozen=True)
+class _Verversing:
+    """Een plan met wat de taak en de melding erover nodig hebben."""
+
+    plan: Verversplan
+    gpkg: str
+    tabellen: tuple[Brontabel, ...]
+    filters: dict[str, tuple[str, ...]]  # per `gpkg_tabel`, van elke laag erop
+    namen: dict[str, tuple[str, ...]]  # idem
+    tabel_van: dict[str, str]  # per laag-id van motomo in `gpkg`
+
+
 class ProjectsTab(QWidget):
     def __init__(
         self,
@@ -528,6 +606,12 @@ class ProjectsTab(QWidget):
         self._offline_regel = NIET_VERGELEKEN
         self._kopie_nummer = 0  # telt elke vergelijking die vervalt; een ouder antwoord raakt het paneel niet
         self._leesrecht_nummer: int | None = None  # het `_kopie_nummer` van de leesrechtcontrole die nu loopt
+        self._offline_gelezen: tuple[OfflineLaag, ...] = ()  # de lagen die het paneel nu toont
+        # De kopie verversen: "rust", "voorbereiden" (ophalen en leesrechten) of "verversen" (de taak loopt).
+        self.kopie_ververs_stand = "rust"
+        self._kopie_ververs: VerversTask | None = None
+        self._kopie_ververs_nummer = 0  # telt elke verversing die eindigt; een laat antwoord doet dan niets
+        self._kopie_ververs_gewisseld = False  # tijdens de taak ging een ander QGIS-project open
 
         self.kopie_paneel = OfflinePaneel(self)
         self.uitleg = QLabel(UITLEG, self)
@@ -636,6 +720,10 @@ class ProjectsTab(QWidget):
         self.nieuw_project.clicked.connect(lambda: self._nieuw_afgeschermd(self._nieuw_project_openen))
         self.offline.clicked.connect(lambda: self._offline_afgeschermd(self._offline_voorbereiden))
         self.offline_annuleren.clicked.connect(self._offline_annuleren)
+        self.kopie_paneel.ververs_gevraagd.connect(
+            lambda laag_ids: self._kopie_ververs_afgeschermd(self._kopie_ververs_voorbereiden, laag_ids)
+        )
+        self.kopie_paneel.annuleren_gevraagd.connect(self._kopie_ververs_annuleren)
         self.boom.itemSelectionChanged.connect(self._knoppen_bijwerken)
         self.boom.currentItemChanged.connect(lambda *_: self._knoppen_bijwerken())
         self.destroyed.connect(self._beheer.sluit)
@@ -681,6 +769,7 @@ class ProjectsTab(QWidget):
             self._in_catalogus(frozenset())
         self._weergave_bijwerken()
         self._offlineknop_bijwerken()
+        self._verversknop_bijwerken()
 
     def vernieuwen(self) -> None:
         if not self._ingelogd():
@@ -730,6 +819,9 @@ class ProjectsTab(QWidget):
         self.gebied_stand = "rust"
         self.offline_stand = "rust"  # een lopende kopie is geannuleerd en ruimt haar map zelf op
         self._offline = None
+        if self.kopie_ververs_stand != "rust":
+            self._ververs_bij_tonen = True  # een lopende taak is geannuleerd en herlaadt zelf wat al gewisseld was
+            self._kopie_ververs_rust()
         if not self._projecten:
             self._geladen = False
         self._zet_status("")
@@ -777,7 +869,7 @@ class ProjectsTab(QWidget):
         self._in_catalogus(frozenset(e.entity for e in entiteiten))
         if not offline:
             self._controleer()
-        elif kopie_nummer == self._kopie_nummer:
+        elif kopie_nummer == self._kopie_nummer and not self._kopie_wordt_geschreven():
             if self._offline_vergelijken(projecten, entiteiten):
                 self._leesrecht_controleren(projecten, entiteiten, levering)
 
@@ -901,6 +993,7 @@ class ProjectsTab(QWidget):
         self.ahn.setToolTip(KIES_EERST if project is None else AHN_TIP)
         self._losknop_bijwerken(project)
         self._offlineknop_bijwerken()
+        self._verversknop_bijwerken()
         self._entiteitknoppen_bijwerken(project)
         if project is None:
             self.toon_gebied.setEnabled(False)
@@ -1532,12 +1625,16 @@ class ProjectsTab(QWidget):
 
     def _offline_bijwerken(self) -> None:
         """Leest het geopende project opnieuw. Het paneel staat er alleen bij een offline kopie, met of zonder
-        sessie."""
+        sessie. Terwijl de kopie ververst wordt blijven de rijen staan; `_kopie_ververs_klaar` leest ze opnieuw."""
         project = QgsProject.instance()
         offline = is_offline(project)
-        if offline:
-            self.kopie_paneel.toon(offline_lagen(project), self._offline_standen, self._offline_regel)
+        if not offline:
+            self._offline_gelezen = ()
+        elif not self._kopie_wordt_geschreven():
+            self._offline_gelezen = offline_lagen(project)
+            self.kopie_paneel.toon(self._offline_gelezen, self._offline_standen, self._offline_regel)
         self.kopie_paneel.setVisible(offline)
+        self._verversknop_bijwerken()
 
     def _offline_vergelijken(
         self,
@@ -1551,7 +1648,7 @@ class ProjectsTab(QWidget):
         niet is nagegaan, en dan zegt het paneel dat."""
         project = QgsProject.instance()
         van_kopie = {pid for pid, _naam in offline_projecten(project) or ()}
-        if van_kopie and van_kopie.isdisjoint(p.id for p in projecten):
+        if onbekend_bij(projecten, van_kopie):
             self._offline_standen, self._offline_regel = None, ANDERE_ORGANISATIE
         else:
             self._offline_standen = standen(offline_lagen(project), bronnen_nu(entiteiten), onleesbaar or ())
@@ -1752,6 +1849,235 @@ class ProjectsTab(QWidget):
         finally:
             self._knoppen_bijwerken()
 
+    # -- offline kopie verversen --------------------------------------------------------------------------
+
+    def _kopie_wordt_geschreven(self) -> bool:
+        """Schrijft de taak nu in het GeoPackage van het geopende project? Lees het dan niet."""
+        return self._kopie_ververs is not None and not self._kopie_ververs_gewisseld
+
+    def _verversbaar(self) -> tuple[str, frozenset[str]]:
+        """(waarom de knop uit staat of leeg, de laag-id's die per laag ververst kunnen worden)."""
+        standen_nu = self._offline_standen
+        # Een taak die `annuleer` afbrak kan nog even schrijven; een tweede mag er dan niet bij.
+        loopt = any(isinstance(taak, VerversTask) for taak in self._beheer.taken)
+        if not self._ingelogd():
+            return op.TIP_GEEN_SESSIE, frozenset()
+        if self.kopie_ververs_stand != "rust" or loopt:
+            return op.TIP_BEZIG, frozenset()
+        if standen_nu is None:
+            return op.TIP_NIET_VERGELEKEN, frozenset()
+        per_laag = {laag.laag_id: standen_nu.get(laag.laag_id) for laag in self._offline_gelezen if laag.kopie}
+        reden = "" if VEROUDERD in per_laag.values() else op.TIP_NIETS_VEROUDERD
+        return reden, frozenset(laag_id for laag_id, stand in per_laag.items() if stand != NIET_BESCHIKBAAR)
+
+    def _verversknop_bijwerken(self) -> None:
+        self.kopie_paneel.zet_verversen(*self._verversbaar())
+
+    def _kopie_ververs_rust(self) -> None:
+        self.kopie_ververs_stand = "rust"
+        self._kopie_ververs = None
+        self._kopie_ververs_gewisseld = False
+        self._kopie_ververs_nummer += 1
+        self.kopie_paneel.zet_bezig(None)
+        self._verversknop_bijwerken()
+
+    def _kopie_ververs_afgeschermd(self, stap: Callable[..., None], *args) -> None:
+        """Een stap vóór de taak begint. Een fout stopt het verversen met een melding, tenzij het intussen al gestopt
+        was."""
+        nummer = self._kopie_ververs_nummer
+        try:
+            stap(*args)
+        except Exception as fout:  # noqa: BLE001 - elke fout wordt een melding, nooit een traceback in QGIS
+            if nummer == self._kopie_ververs_nummer:
+                self._kopie_ververs_gestopt(fout)
+
+    def _kopie_ververs_gestopt(self, fout: BaseException) -> None:
+        self._kopie_ververs_rust()
+        afgeschermd(self._melding, fouttekst(fout, OFFLINE_VERVERSEN))
+
+    def _kopie_ververs_voorbereiden(self, laag_ids: tuple[str, ...] | None) -> None:
+        """Haalt de stand van nu op; het paneel kan verouderd zijn. `laag_ids` is None voor de knop. Het verzoek komt
+        uitgesteld, dus kan het hier nog wel?"""
+        project = QgsProject.instance()
+        reden, per_laag = self._verversbaar()
+        kan = not reden if laag_ids is None else per_laag.issuperset(laag_ids)
+        if not kan or not is_offline(project):
+            return
+        self.kopie_ververs_stand = "voorbereiden"
+        self.kopie_paneel.zet_bezig(op.VOORBEREIDEN, annuleerbaar=False)
+        self._verversknop_bijwerken()
+        nummer, client = self._kopie_ververs_nummer, self._client
+        van_kopie = {pid for pid, _naam in offline_projecten(project) or ()}
+        van_lagen = {str(kandidaat.project_id) for kandidaat in kandidaten(project)}
+        self._beheer.start(
+            "motomo: verversen voorbereiden",
+            lambda _taak: haal_kopie_op(client, van_kopie, van_lagen),
+            lambda fout, opgehaald: self._kopie_ververs_afgeschermd(
+                self._kopie_ververs_controleren, nummer, laag_ids, fout, opgehaald
+            ),
+        )
+
+    def _kopie_ververs_controleren(
+        self, nummer: int, laag_ids: tuple[str, ...] | None, fout: BaseException | None, opgehaald: _Opgehaald
+    ) -> None:
+        """Op de hoofdthread de auth-configuratie en een eerste plan; in een taak welke tabellen de login mag lezen."""
+        if nummer != self._kopie_ververs_nummer:
+            return
+        if fout is not None:
+            raise fout
+        login = opgehaald.login
+        # Kan het venster voor het hoofdwachtwoord openen; daarbinnen kan alles veranderen.
+        authcfg = layers.ensure_db_authcfg(login, opgehaald.database_id)
+        if nummer != self._kopie_ververs_nummer:
+            return
+        service = tls.service_for(authcfg)
+        if service is None:
+            raise KopieFout(op.GEEN_SERVICE_VERVERSEN)
+        verversing = self._kopie_ververs_plan(laag_ids, opgehaald, {})
+        if not verversing.tabellen:
+            self._kopie_ververs_klaar(verversing, None, None)
+            return
+        self._beheer.start(
+            "motomo: leesrechten nagaan",
+            # In een tupel: QgsTask.fromFunction geeft een leeg (onwaar) resultaat niet door.
+            lambda _taak: (leesbaar(verversing.tabellen, authcfg, service, login),),
+            lambda fout, redenen: self._kopie_ververs_afgeschermd(
+                self._kopie_ververs_starten, nummer, laag_ids, opgehaald, service, fout, redenen
+            ),
+        )
+
+    def _kopie_ververs_plan(
+        self, laag_ids: tuple[str, ...] | None, opgehaald: _Opgehaald, onleesbaar: Mapping[tuple[str, str], str]
+    ) -> _Verversing:
+        """Leest het geopende project en zijn GeoPackage en kiest wat er ververst wordt. `onleesbaar` geeft per paar
+        (brontabel, geometriekolom) waarom de login het niet kan kopiëren."""
+        project = QgsProject.instance()
+        bestand = kopie_bestand(project)
+        # `verversplan` neemt het bestand van de eerste: de lagen in het bestand van de kopie voorop.
+        lagen = sorted(kandidaten(project), key=lambda k: k.gpkg != bestand)
+        gelezen = {k.laag_id: OfflineLaag(k.laag_id, k.naam, k.kopie) for k in lagen}
+        plan = verversplan(
+            lagen,
+            standen(gelezen.values(), bronnen_nu(opgehaald.entiteiten)),
+            opgehaald.bronlagen,
+            {pid: layers.removed_keys(project, pid) for pid in opgehaald.bronlagen},
+            laag_ids,
+        )
+        gpkg = lagen[0].gpkg if lagen else ""
+        tabellen, overgeslagen = [], list(plan.overgeslagen)
+        for tabel in brontabellen(gelezen[laag_id] for laag_id in plan.laag_ids):
+            reden = onleesbaar.get((tabel.tabel, tabel.geometriekolom))
+            if reden is None and in_bewerking(project, gpkg, tabel.gpkg_tabel):
+                reden = REDEN_IN_BEWERKING  # `verversplan` kent alleen de lagen van motomo
+            if reden is None:
+                tabellen.append(tabel)
+            else:
+                overgeslagen += [Overgeslagen(laag_id, gelezen[laag_id].naam, reden) for laag_id in tabel.laag_ids]
+        over = {laag_id for tabel in tabellen for laag_id in tabel.laag_ids}
+        tabel_van = {
+            k.laag_id: gpkg_tabel(k.kopie.brontabel, k.kopie.geometriekolom)
+            for k in lagen
+            if k.kopie is not None and k.gpkg == gpkg
+        }
+        filters, namen = {}, {}
+        for tabel in tabellen:
+            # Ook de eigen lagen van het lid op deze tabel: die krijgen dezelfde nieuwe inhoud.
+            op_tabel = [(k.naam, k.filter) for k in lagen if tabel_van.get(k.laag_id) == tabel.gpkg_tabel]
+            op_tabel += [
+                (laag.name(), laag.subsetString())
+                for laag in lagen_op(project, gpkg, (tabel.gpkg_tabel,))
+                if laag.id() not in tabel_van
+            ]
+            namen[tabel.gpkg_tabel] = tuple(naam for naam, _filter in op_tabel)
+            filters[tabel.gpkg_tabel] = tuple(filter_ for _naam, filter_ in op_tabel if filter_)
+        plan = replace(
+            plan,
+            laag_ids=tuple(laag_id for laag_id in plan.laag_ids if laag_id in over),
+            overgeslagen=tuple(overgeslagen),
+        )
+        return _Verversing(plan, gpkg, tuple(tabellen), filters, namen, tabel_van)
+
+    def _kopie_ververs_starten(
+        self,
+        nummer: int,
+        laag_ids: tuple[str, ...] | None,
+        opgehaald: _Opgehaald,
+        service: str,
+        fout: BaseException | None,
+        redenen: tuple[Mapping[tuple[str, str], str]],
+    ) -> None:
+        if nummer != self._kopie_ververs_nummer:
+            return
+        if fout is not None:
+            raise fout
+        # Opnieuw: intussen kan het lid een laag hebben weggehaald of in bewerking gezet.
+        verversing = self._kopie_ververs_plan(laag_ids, opgehaald, redenen[0])
+        if not verversing.tabellen:
+            self._kopie_ververs_klaar(verversing, None, None)
+            return
+        client = self._client
+        taak = VerversTask(
+            verversing.tabellen,
+            verversing.gpkg,
+            verversing.filters,
+            opgehaald.login,
+            service,
+            lambda: bijgewerkt_per_tabel(client),
+        )
+        taak.tabel_begonnen.connect(self._kopie_ververs_voortgang)
+        # Na `annuleer` komt `_kopie_ververs_klaar` niet meer; de knop wacht dan nog op het einde van de taak.
+        taak.taskCompleted.connect(self._verversknop_bijwerken)
+        taak.taskTerminated.connect(self._verversknop_bijwerken)
+        self._kopie_nummer += 1  # een vergelijking die nog loopt leest het bestand niet meer
+        self._kopie_ververs = taak
+        self.kopie_ververs_stand = "verversen"
+        self.kopie_paneel.zet_bezig(op.VOORBEREIDEN)
+        self._beheer.start_taak(
+            taak,
+            lambda fout, uitkomst: self._kopie_ververs_klaar(verversing, fout, uitkomst),
+            blijft_bij_annuleer=False,
+        )
+        self._verversknop_bijwerken()
+
+    def _kopie_ververs_voortgang(self, nummer: int, totaal: int, tabel: str) -> None:
+        # Op de hoofdthread (een signaal van de taak); na Annuleren blijft de regel dat zeggen.
+        if self._kopie_ververs is not None and self.kopie_paneel.annuleren.isEnabled():
+            self.kopie_paneel.zet_bezig(ov.TABEL_REGEL.format(nummer=nummer, totaal=totaal, tabel=tabel))
+
+    def _kopie_ververs_annuleren(self) -> None:
+        """Binnen de klik: hier niets dat events verwerkt. Eerst de regel: een taak die nog niet begonnen was, meldt
+        zich al tijdens `cancel()` af."""
+        if self._kopie_ververs is None:
+            return
+        self.kopie_paneel.zet_bezig(ov.WORDT_GEANNULEERD, annuleerbaar=False)
+        self._kopie_ververs.cancel()
+
+    def _kopie_ververs_klaar(self, verversing: _Verversing, fout: KopieFout | None, uitkomst: Uitkomst | None) -> None:
+        """Eén melding, en dan vergelijkt het paneel opnieuw. `uitkomst` is None als er geen taak nodig was."""
+        gewisseld = self._kopie_ververs_gewisseld
+        self._kopie_ververs_rust()
+        if gewisseld:  # het paneel is al van het andere project
+            self._melding(op.PROJECT_GEWISSELD)
+            return
+        afgeschermd(self._kopie_ververs_melden, verversing, fout, uitkomst)
+        self._offline_terugzetten()
+        self.vernieuwen()
+
+    def _kopie_ververs_melden(self, verversing: _Verversing, fout: KopieFout | None, uitkomst: Uitkomst | None) -> None:
+        ververst = {kopie.gpkg_tabel for kopie in uitkomst.ververst} if uitkomst else set()
+        # Wat de taak over een tabel meldt geldt voor elke laag erop, ook voor een die zelf werd overgeslagen: die
+        # heeft nu de nieuwe inhoud, of is om dezelfde reden niet ververst.
+        gemeld = ververst | ({tabel for tabel, _reden in uitkomst.niet_gewisseld} if uitkomst else set())
+        overgeslagen = tuple(
+            laag for laag in verversing.plan.overgeslagen if verversing.tabel_van.get(laag.laag_id) not in gemeld
+        )
+        tekst = op.uitkomst_tekst(replace(verversing.plan, overgeslagen=overgeslagen), uitkomst, verversing.namen)
+        if fout is not None:
+            # Of er echt niets ververst is, zegt de tekst van de fout zelf.
+            tekst = fout.tekst if tekst == op.NIETS_VERVERST else f"{fout.tekst} {tekst}"
+        meld = self._succes if ververst and fout is None else self._melding
+        meld(html.escape(tekst, quote=False))  # de berichtenbalk leest HTML; de laagnamen komen van de gebruiker
+
     # -- offline map -------------------------------------------------------------------------------------
 
     def _offlineknop_bijwerken(self) -> None:
@@ -1785,21 +2111,7 @@ class ProjectsTab(QWidget):
         self._offline = None
         self._sluit_offline_vensters()
         afgeschermd(self._knoppen_bijwerken)
-        afgeschermd(self._melding, self._offline_fouttekst(fout))
-
-    @staticmethod
-    def _offline_fouttekst(fout: BaseException) -> str:
-        """Een vaste tekst, of die van de dienst van motomo; nooit de tekst van QGIS, GDAL of de database."""
-        if isinstance(fout, KopieFout):
-            return fout.tekst
-        if isinstance(fout, stijlopslag.Onbereikbaar):
-            return ov.ONBEREIKBAAR
-        if isinstance(fout, stijlopslag.AndereLogin):
-            return ov.ANDERE_LOGIN
-        if isinstance(fout, (ApiError, NotLoggedIn, layers.AuthStoreError)):
-            return zet_op_foutmelding(fout)
-        QgsMessageLog.logMessage(f"offline map: {type(fout).__name__}", "motomo", Qgis.MessageLevel.Warning)
-        return ov.MISLUKT
+        afgeschermd(self._melding, fouttekst(fout, OFFLINE_MAKEN))
 
     def _offline_voorbereiden(self) -> None:
         """Eerst de databaselogin, zoals Zet op, met de projecten en entiteiten van nu: het tabblad kan nog laden
@@ -1930,7 +2242,13 @@ class ProjectsTab(QWidget):
         self._offline[0].cancel()
 
     def _project_gewisseld(self) -> None:
-        """Het QGIS-project is gesloten of een ander gaat open: de offline map hoort bij het vorige en stopt."""
+        """Het QGIS-project is gesloten of een ander gaat open: de offline map, of het verversen ervan, hoort bij het
+        vorige en stopt."""
+        if self._kopie_ververs is not None:
+            self._kopie_ververs_gewisseld = True
+            self._kopie_ververs_annuleren()  # `_kopie_ververs_klaar` meldt het
+        elif self.kopie_ververs_stand != "rust":
+            self._kopie_ververs_gestopt(KopieFout(op.PROJECT_GEWISSELD))
         if self.offline_stand == "rust":
             return
         if self._offline is not None:
@@ -1948,7 +2266,7 @@ class ProjectsTab(QWidget):
                 return
             _taak, doel, inv = lopend
             if fout is not None:
-                self._melding(self._offline_fouttekst(fout))
+                self._melding(fouttekst(fout, OFFLINE_MAKEN))
             elif gekopieerd is not None:
                 self._offline_afronden(doel, inv, gekopieerd)
             elif self._offline_gewisseld:
@@ -1962,7 +2280,7 @@ class ProjectsTab(QWidget):
             erbij = schrijf_offline_project(QgsProject.instance(), doel, gekopieerd, inv)
         except Exception as fout:  # noqa: BLE001 - elke fout wordt een melding, nooit een traceback in QGIS
             ruim_map_op(doel.map)
-            self._melding(self._offline_fouttekst(fout))
+            self._melding(fouttekst(fout, OFFLINE_MAKEN))
             return
         niet_mee: tuple[NietMee, ...] = (*inv.niet_mee, *erbij)
         # De berichtenbalk leest HTML; de laagnamen en het pad komen van de gebruiker.
@@ -2242,6 +2560,33 @@ def bijgewerkt_per_tabel(client: ApiClient) -> dict[str, str | None]:
         return {}
     delen = [deel for entiteit in entiteiten for deel in (entiteit, *entiteit.aspects)]
     return {deel.table: deel.state.updated_at for deel in delen if deel.table and deel.state}
+
+
+def onbekend_bij(projecten: Iterable[Project], van_kopie: Collection[str]) -> bool:
+    """Kent de organisatie geen enkel project van deze kopie? Dan is de kopie van een andere organisatie. Onwaar als
+    de projecten van de kopie onbekend zijn."""
+    return bool(van_kopie) and set(van_kopie).isdisjoint(p.id for p in projecten)
+
+
+def haal_kopie_op(client: ApiClient, van_kopie: Collection[str], van_lagen: Collection[str]) -> _Opgehaald:
+    """In een werkthread: alles wat het verversen van motomo nodig heeft. `van_kopie` zijn de project-id's uit de
+    eigenschap van de kopie, `van_lagen` die van haar lagen; is de eigenschap onleesbaar, dan tellen die van de lagen.
+    De organisatie gaat voor: van een andere wordt de databaselogin niet eens opgevraagd. `KopieFout` als verversen
+    niet kan."""
+    if onbekend_bij(catalog.projects(client), van_kopie or van_lagen):
+        raise KopieFout(op.ANDERE_ORGANISATIE_VERVERSEN)
+    levering = catalog.delivery(client)
+    if levering.state == "not-delivering" or not levering.database_id:
+        raise KopieFout(op.NIETS_VERVERST_REDEN.format(reden=levering_tekst(levering) or LEVERING_ONBEKEND))
+    login = catalog.db_login(client, levering.database_id)
+    bronlagen: dict[str, tuple[tuple[str, str], ...] | None] = {}
+    for pid in sorted({*van_kopie, *van_lagen}):
+        try:
+            bronnen = layers.read_layers(catalog.qgis_project(client, pid))
+            bronlagen[pid] = tuple((bron.key, bron.name) for bron in bronnen)
+        except (ApiError, NotLoggedIn, layers.ProjectFileError):
+            bronlagen[pid] = None
+    return _Opgehaald(levering.database_id, login, catalog.entities(client), bronlagen)
 
 
 def brontabellen(lagen: Iterable[OfflineLaag]) -> tuple[Brontabel, ...]:

@@ -5,7 +5,7 @@ is vergeleken met de catalogus, of de bron nieuwer is. Met de knop en het menu p
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 
 from qgis.PyQt import sip
 from qgis.PyQt.QtCore import QPoint, Qt, QTimer, pyqtSignal
@@ -22,6 +22,8 @@ from qgis.PyQt.QtWidgets import (
 )
 
 from ..core.offline_stand import MOMENTOPNAME, ONBEKEND, OfflineLaag, oudste, tijd_tekst
+from ..core.offline_verversen import Verversplan
+from ..tasks.offline_verversen import Uitkomst
 from .offline_venster import ANNULEREN
 
 KOP = "Offline kopie"
@@ -46,6 +48,25 @@ TIP_NIET_VERGELEKEN = "De kopie is nog niet met motomo vergeleken."
 TIP_NIETS_VEROUDERD = "Geen enkele laag is verouderd."
 TIP_BEZIG = "Er wordt al ververst."
 
+VOORBEREIDEN = "Het verversen wordt voorbereid…"
+VERVERST = "Ververst: {lagen}."
+NIET_VERVERST = "Niet ververst: {lagen}."
+NIET_IN_KOPIE = (
+    "In het motomo-project staan lagen die niet in deze kopie zitten: {lagen}. "
+    "Maak vanuit het online project een nieuwe offline map om ze mee te nemen."
+)
+NIETS_VERVERST = "Er is niets ververst."
+GESTOPT = "Het verversen is gestopt. Wat al ververst was, blijft ververst; de rest is onveranderd."
+PROJECT_GEWISSELD = "Er is een ander QGIS-project geopend. Het verversen is gestopt."
+ANDERE_ORGANISATIE_VERVERSEN = (
+    "Niet ververst: de organisatie waarmee je bent ingelogd kent de projecten van deze kopie niet."
+)
+GEEN_SERVICE_VERVERSEN = (
+    "Verversen kan niet: de beveiligde verbinding met de database is niet ingesteld. Er is niets ververst. "
+    "Zie het logboek."
+)
+NIETS_VERVERST_REDEN = NIETS_VERVERST + " {reden}"  # de reden komt van de dienst van motomo
+
 LAAG_ID = Qt.ItemDataRole.UserRole  # op kolom 0 van elke rij
 
 
@@ -58,6 +79,31 @@ def stand_tekst(laag: OfflineLaag, stand: str | None) -> str:
     if stand == MOMENTOPNAME:
         return MOMENTOPNAME_VAN.format(tijd=tijd_tekst(laag.kopie.gekopieerd_op))
     return stand
+
+
+def uitkomst_tekst(plan: Verversplan, uitkomst: Uitkomst | None, namen: Mapping[str, Sequence[str]]) -> str:
+    """De melding na het verversen; `uitkomst` is None als er geen taak is gestart. `namen` geeft per `gpkg_tabel` de
+    namen van de lagen erop. Een laag in `plan.overgeslagen` staat in de melding als niet ververst: haal er lagen uit
+    waarvan de tabel via een andere laag toch ververst is."""
+
+    def op_tabellen(tabellen: Iterable[str]) -> list[str]:
+        return [naam for tabel in tabellen for naam in namen.get(tabel, (tabel,))]
+
+    ververst = op_tabellen(kopie.gpkg_tabel for kopie in uitkomst.ververst) if uitkomst else []
+    niet = [(laag.naam, laag.reden) for laag in plan.overgeslagen]
+    if uitkomst:
+        niet += [(naam, reden) for tabel, reden in uitkomst.niet_gewisseld for naam in op_tabellen((tabel,))]
+    delen = []
+    if ververst:
+        delen.append(VERVERST.format(lagen=", ".join(ververst)))
+    if niet:
+        lagen = "; ".join(f"{naam} ({reden[:-1] if reden.endswith('.') else reden})" for naam, reden in niet)
+        delen.append(NIET_VERVERST.format(lagen=lagen))
+    if plan.niet_in_kopie:
+        delen.append(NIET_IN_KOPIE.format(lagen=", ".join(plan.niet_in_kopie)))
+    if uitkomst and uitkomst.afgebroken:
+        delen.append(GESTOPT)
+    return " ".join(delen) or NIETS_VERVERST
 
 
 def _stand_tip(laag: OfflineLaag) -> str:

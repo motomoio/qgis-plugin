@@ -17,7 +17,7 @@ from ..tasks.offline_kopie import MOTOMO_KOPIE, _gdal_stil, _GdalFout
 from . import layers
 from .offline_inventaris import _lagen
 from .offline_kopie import gpkg_tabel
-from .offline_project import EIGENSCHAP
+from .offline_project import EIGENSCHAP, KOPIE_PROPERTY
 from .offline_stand import Kopie, OfflineLaag
 from .offline_verversen import Kandidaat
 
@@ -76,18 +76,34 @@ def herlaad(project: QgsProject, gpkg: str, gpkg_tabel: str) -> None:
     """Op de hoofdthread, direct na de wissel van `gpkg_tabel`: herlaadt elke `ogr`-laag op die tabel en op
     `motomo_kopie`, ook een die niet van motomo is. `reload()` is de enige manier die aantal, kolommen en uitsnede
     alle drie bijwerkt (docs/METING.md, "Een tabel verversen in een open GeoPackage")."""
-    for laag in _lagen_op(project, gpkg, (gpkg_tabel, MOTOMO_KOPIE)):
+    for laag in lagen_op(project, gpkg, (gpkg_tabel, MOTOMO_KOPIE)):
         laag.reload()
         laag.triggerRepaint()
 
 
 def herteken(project: QgsProject, gpkg: str, gpkg_tabellen: Collection[str]) -> None:
     """Op de hoofdthread: tekent de lagen op deze tabellen opnieuw, zonder ze te herladen."""
-    for laag in _lagen_op(project, gpkg, gpkg_tabellen):
+    for laag in lagen_op(project, gpkg, gpkg_tabellen):
         laag.triggerRepaint()
 
 
-def _lagen_op(project: QgsProject, gpkg: str, gpkg_tabellen: Collection[str]) -> Iterator[QgsMapLayer]:
+def in_bewerking(project: QgsProject, gpkg: str, gpkg_tabel: str) -> bool:
+    """Op de hoofdthread: staat er een laag op deze tabel in bewerking, ook een die niet van motomo is? Opslaan zou
+    dan een oude wijziging in de nieuwe inhoud zetten (docs/METING.md, "Een tabel verversen in een open
+    GeoPackage")."""
+    return any(laag.isEditable() for laag in lagen_op(project, gpkg, (gpkg_tabel,)))
+
+
+def kopie_bestand(project: QgsProject) -> str | None:
+    """Het GeoPackage van de kopie, geschreven als `Kandidaat.gpkg`: dat van de laag op `motomo_kopie` die bij het
+    maken in het project kwam. None als die laag weg is."""
+    for laag in project.mapLayers().values():
+        if laag.customProperty(KOPIE_PROPERTY) and laag.providerType() == "ogr":
+            return _zelfde_pad(_bron(laag)[0])
+    return None
+
+
+def lagen_op(project: QgsProject, gpkg: str, gpkg_tabellen: Collection[str]) -> Iterator[QgsMapLayer]:
     """Elke geldige `ogr`-laag op een van deze tabellen in `gpkg`, ook een die niet van motomo is."""
     bestand = _zelfde_pad(gpkg)
     for laag in project.mapLayers().values():
