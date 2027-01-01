@@ -155,7 +155,7 @@ def test_van_knop_tot_map(o, tmp_path, monkeypatch, opgeslagen):
     assert f"Drones: {REDEN_GEEN_LEESRECHT}" in o.tab.offline_vraag.text()
     assert_ongewijzigd(voor)
     o.tab.offline_vraag.openen.click()
-    assert geopend == [str(qgz)]
+    pomp(lambda: geopend == [str(qgz)])
     assert_ongewijzigd(voor)
 
     # De map kan naar een ander gaan: er staat niets van de verbinding in.

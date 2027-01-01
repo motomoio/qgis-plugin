@@ -1807,7 +1807,9 @@ class ProjectsTab(QWidget):
         self.offline_vraag = None
         vraag.deleteLater()
         if openen:
-            self._open_project(doel.qgz)
+            # Pas na de klik: een project openen verwerkt events, en dan ruimt Qt de vraag op terwijl zij haar eigen
+            # klik nog afhandelt. QGIS loopt daarop vast.
+            QTimer.singleShot(0, lambda: self._open_project(doel.qgz))
 
     def _gebied_aanpassen(self) -> None:
         project = self._gekozen_project()
