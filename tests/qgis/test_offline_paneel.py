@@ -4,13 +4,15 @@
 test_offline_herkennen.py."""
 
 import json
+import sys
 import threading
 
 import pytest
 from fakes import FakeTokens, json_response
 from qgis.core import QgsApplication, QgsProject, QgsVectorLayer
-from qgis.PyQt.QtCore import QCoreApplication
-from qgis.PyQt.QtWidgets import QPushButton
+from qgis.PyQt import sip
+from qgis.PyQt.QtCore import QCoreApplication, QEvent, Qt
+from qgis.PyQt.QtWidgets import QMenu, QPushButton
 from test_projects_tab import (
     ENTITEITEN,
     PID,
@@ -157,6 +159,157 @@ def test_paneel_als_het_geopackage_weg_is(paneel):
     paneel.toon([], None, op.NIET_VERGELEKEN)
     assert rijen(paneel) == [] and paneel.regel.text() == op.GEEN_LAGEN
     assert paneel.oudste.isHidden()
+
+
+# -- de knop, het menu per rij en de voortgang (motomoio/core#4840) ---------------------------------------
+
+
+def ontvangen(signaal):
+    waarden = []
+    signaal.connect(lambda *args: waarden.append(args))
+    return waarden
+
+
+def toon_menu(paneel, rij):
+    """Rechtsklik op `rij` (None: onder de laatste rij); geeft de menu's die daarna open staan."""
+    boom = paneel.boom
+    plek = (
+        boom.visualItemRect(boom.topLevelItem(rij)).center() if rij is not None else boom.viewport().rect().bottomLeft()
+    )
+    boom.customContextMenuRequested.emit(plek)
+    return [menu for menu in paneel.findChildren(QMenu) if menu.isVisible()]
+
+
+@pytest.fixture
+def getoond(paneel):
+    paneel.toon([PAND, PERCEEL], None, op.NIET_VERGELEKEN)
+    paneel.resize(320, 400)
+    paneel.show()
+    QCoreApplication.processEvents()
+    return paneel
+
+
+def test_knop_volgt_zet_verversen(paneel):
+    assert paneel.ververs.text() == "Ververs verouderde lagen"
+    assert not paneel.ververs.isEnabled() and paneel.ververs.toolTip() == op.TIP_NIET_VERGELEKEN
+
+    paneel.zet_verversen(op.TIP_GEEN_SESSIE, ())
+    assert not paneel.ververs.isEnabled() and paneel.ververs.toolTip() == "Log in om lagen te verversen."
+    paneel.toon([PAND], None, op.NIET_VERGELEKEN)
+    assert not paneel.ververs.isEnabled() and paneel.ververs.toolTip() == op.TIP_GEEN_SESSIE
+
+    paneel.zet_verversen("", ("l1",))
+    tip = "Haal de stand van nu op voor de lagen waarvan de bron nieuwer is."
+    assert paneel.ververs.isEnabled() and paneel.ververs.toolTip() == op.TIP_VERVERS == tip
+    paneel.toon([PAND, PERCEEL], None, op.NIET_VERGELEKEN)
+    assert paneel.ververs.isEnabled() and paneel.ververs.toolTip() == tip
+
+
+def test_klik_geeft_het_signaal_uitgesteld(paneel):
+    waarden = ontvangen(paneel.ververs_gevraagd)
+    paneel.zet_verversen("", ())
+    paneel.ververs.click()
+    assert waarden == []  # niets binnen de afhandeling van de klik
+    pomp(lambda: waarden)
+    QCoreApplication.processEvents()
+    assert waarden == [(None,)]
+
+
+def test_menu_per_rij(getoond):
+    waarden = ontvangen(getoond.ververs_gevraagd)
+    getoond.zet_verversen("", ("l2",))
+    assert getoond.boom.contextMenuPolicy() == Qt.ContextMenuPolicy.CustomContextMenu
+
+    (menu,) = toon_menu(getoond, 1)  # de aanroep is meteen terug: geen geneste lus
+    assert menu.parent() is getoond
+    (actie,) = menu.actions()
+    assert actie.text() == "Ververs deze laag" and actie.isEnabled()
+    actie.trigger()
+    assert waarden == []
+    pomp(lambda: waarden)
+    assert waarden == [(("l2",),)]
+    menu.close()
+
+    (menu,) = toon_menu(getoond, 0)
+    (actie,) = menu.actions()
+    assert actie.text() == op.ACTIE_VERVERS and not actie.isEnabled()
+    menu.close()
+
+    assert toon_menu(getoond, None) == []
+
+
+def test_menu_na_opnieuw_vullen(getoond):
+    waarden = ontvangen(getoond.ververs_gevraagd)
+    getoond.zet_verversen("", ("l2",))
+    (menu,) = toon_menu(getoond, 1)
+    getoond.toon([PAND], {"l1": VEROUDERD}, op.VERGELEKEN)  # de rij van het menu is weg
+    menu.actions()[0].trigger()
+    pomp(lambda: waarden)
+    assert waarden == [(("l2",),)]
+    menu.close()
+
+
+def test_een_gesloten_menu_blijft_niet_hangen(getoond):
+    getoond.zet_verversen("", ("l1",))
+    (menu,) = toon_menu(getoond, 0)
+    menu.close()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    assert sip.isdeleted(menu)
+
+
+@pytest.mark.parametrize("bron", ["knop", "menu"])
+def test_geen_signaal_van_een_vernietigd_paneel(bron):
+    paneel = op.OfflinePaneel()
+    paneel.toon([PAND], None, op.NIET_VERGELEKEN)
+    paneel.zet_verversen("", ("l1",))
+    paneel.show()
+    waarden = ontvangen(paneel.ververs_gevraagd)
+    fouten = []
+    oud, sys.excepthook = sys.excepthook, lambda *fout: fouten.append(fout[0])
+    try:
+        if bron == "knop":
+            paneel.ververs.click()
+        else:
+            toon_menu(paneel, 0)[0].actions()[0].trigger()
+        sip.delete(paneel)
+        for _ in range(3):
+            QCoreApplication.processEvents()
+    finally:
+        sys.excepthook = oud
+    assert waarden == [] and fouten == []
+
+
+def test_voortgang(paneel):
+    waarden = ontvangen(paneel.annuleren_gevraagd)
+    paneel.show()
+    assert not paneel.voortgang.isVisible() and not paneel.annuleren.isVisible()
+
+    paneel.zet_bezig("Tabel 1 van 2: pand")
+    assert paneel.voortgang.isVisible() and paneel.voortgang.text() == "Tabel 1 van 2: pand"
+    assert paneel.annuleren.isVisible() and paneel.annuleren.isEnabled()
+    assert paneel.annuleren.text() == "Annuleren"
+    paneel.toon([PAND], None, op.NIET_VERGELEKEN)  # een nieuwe inhoud laat de voortgang staan
+    assert paneel.voortgang.isVisible() and paneel.voortgang.text() == "Tabel 1 van 2: pand"
+    paneel.annuleren.click()
+    assert waarden == [()]
+
+    paneel.zet_bezig(ov.WORDT_GEANNULEERD, annuleerbaar=False)
+    assert paneel.annuleren.isVisible() and not paneel.annuleren.isEnabled()
+    paneel.zet_bezig(None)
+    assert not paneel.voortgang.isVisible() and not paneel.annuleren.isVisible()
+
+
+def test_smal_dock(getoond):
+    """De knop en een lange tabelnaam drijven de minimale breedte van het paneel niet op."""
+    smal = getoond.minimumSizeHint().width()
+    assert smal < getoond.ververs.sizeHint().width()
+    lang = "Tabel 1 van 2: " + "een_hele_lange_tabelnaam_" * 6
+    getoond.zet_bezig(lang)
+    QCoreApplication.processEvents()
+    assert getoond.minimumSizeHint().width() < 200
+    assert getoond.width() == 320
+    assert getoond.voortgang.toolTip() == lang
+    assert getoond.annuleren.width() >= getoond.annuleren.sizeHint().width()  # de tekst duwt de knop niet weg
 
 
 # -- in Mijn projecten -----------------------------------------------------------------------------------

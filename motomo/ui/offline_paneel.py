@@ -1,15 +1,28 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Het paneel "Offline kopie" in "Mijn projecten": per laag van een offline project wanneer hij is gekopieerd en, als er
-is vergeleken met de catalogus, of de bron nieuwer is. Toont alleen; lezen en vergelijken doet de aanroeper."""
+is vergeleken met de catalogus, of de bron nieuwer is. Met de knop en het menu per rij vraagt het lid om te verversen
+(#4840). Toont en vraagt alleen; lezen, vergelijken en verversen doet de aanroeper."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 
-from qgis.PyQt.QtCore import Qt
-from qgis.PyQt.QtWidgets import QHeaderView, QLabel, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget
+from qgis.PyQt import sip
+from qgis.PyQt.QtCore import QPoint, Qt, QTimer, pyqtSignal
+from qgis.PyQt.QtWidgets import (
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QMenu,
+    QPushButton,
+    QTreeWidget,
+    QTreeWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
 
 from ..core.offline_stand import MOMENTOPNAME, ONBEKEND, OfflineLaag, oudste, tijd_tekst
+from .offline_venster import ANNULEREN
 
 KOP = "Offline kopie"
 KOLOMMEN = ("Laag", "Stand")
@@ -25,6 +38,13 @@ OUDSTE = "Oudste laag: gekopieerd op {tijd}."
 GEKOPIEERD = "gekopieerd op {tijd}"
 MOMENTOPNAME_VAN = MOMENTOPNAME + " van {tijd}"
 BRON_BIJGEWERKT = "bron toen bijgewerkt op {tijd}"
+KNOP_VERVERS = "Ververs verouderde lagen"
+ACTIE_VERVERS = "Ververs deze laag"
+TIP_VERVERS = "Haal de stand van nu op voor de lagen waarvan de bron nieuwer is."
+TIP_GEEN_SESSIE = "Log in om lagen te verversen."
+TIP_NIET_VERGELEKEN = "De kopie is nog niet met motomo vergeleken."
+TIP_NIETS_VEROUDERD = "Geen enkele laag is verouderd."
+TIP_BEZIG = "Er wordt al ververst."
 
 LAAG_ID = Qt.ItemDataRole.UserRole  # op kolom 0 van elke rij
 
@@ -50,6 +70,9 @@ def _stand_tip(laag: OfflineLaag) -> str:
 
 
 class OfflinePaneel(QWidget):
+    ververs_gevraagd = pyqtSignal(object)  # None: de knop; anders een tuple met één laag-id
+    annuleren_gevraagd = pyqtSignal()
+
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self.kop = QLabel(KOP, self)
@@ -67,10 +90,37 @@ class OfflinePaneel(QWidget):
         kop.setStretchLastSection(False)
         kop.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         kop.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self.boom.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.boom.customContextMenuRequested.connect(self._menu)
+        self._per_laag: frozenset[str] = frozenset()
+
+        self.ververs = QPushButton(KNOP_VERVERS, self)
+        self.ververs.setMinimumWidth(1)  # de knop bepaalt niet hoe smal het dock kan
+        self.ververs.clicked.connect(lambda: self._vraag_verversen(None))
+        knoprij = QHBoxLayout()
+        knoprij.addWidget(self.ververs)
+        knoprij.addStretch(1)
+
+        self._voortgangsrij = QWidget(self)
+        self.voortgang = QLabel(self._voortgangsrij)
+        self.voortgang.setTextFormat(Qt.TextFormat.PlainText)
+        self.voortgang.setWordWrap(True)
+        self.voortgang.setMinimumWidth(1)  # een lange tabelnaam is één woord: die verbreedt het paneel niet
+        self.annuleren = QPushButton(ANNULEREN, self._voortgangsrij)
+        self.annuleren.clicked.connect(self.annuleren_gevraagd)
+        rij = QHBoxLayout(self._voortgangsrij)
+        rij.setContentsMargins(0, 0, 0, 0)
+        rij.addWidget(self.voortgang, 1)
+        rij.addWidget(self.annuleren)
+        self._voortgangsrij.hide()
+
         kolom = QVBoxLayout(self)
         kolom.setContentsMargins(0, 0, 0, 0)
         for widget in (self.kop, self.regel, self.oudste, self.boom):
             kolom.addWidget(widget)
+        kolom.addLayout(knoprij)
+        kolom.addWidget(self._voortgangsrij)
+        self.zet_verversen(TIP_NIET_VERGELEKEN, ())
 
     def toon(self, lagen: Sequence[OfflineLaag], standen: Mapping[str, str] | None, regel: str) -> None:
         """Vervangt de inhoud. `standen` (per laag-id) is None als er niet is vergeleken; een laag die erin ontbreekt
@@ -89,3 +139,38 @@ class OfflinePaneel(QWidget):
             rij.setData(0, LAAG_ID, laag.laag_id)
             rij.setToolTip(0, laag.naam)  # in een smal dock past de naam niet naast de datum
             rij.setToolTip(1, _stand_tip(laag))
+
+    def zet_verversen(self, reden: str, per_laag: Collection[str]) -> None:
+        """De knop staat aan als `reden` leeg is, anders is `reden` de uitleg. `per_laag`: de laag-id's waarvoor het
+        menu van de rij verversen aanbiedt."""
+        self.ververs.setEnabled(not reden)
+        self.ververs.setToolTip(reden or TIP_VERVERS)
+        self._per_laag = frozenset(per_laag)
+
+    def zet_bezig(self, tekst: str | None, annuleerbaar: bool = True) -> None:
+        """Toont de voortgang met `tekst`; None haalt hem weg."""
+        self.voortgang.setText(tekst or "")
+        self.voortgang.setToolTip(tekst or "")  # ook leesbaar als een smal dock hem afkapt
+        self.annuleren.setEnabled(annuleerbaar)
+        self._voortgangsrij.setVisible(tekst is not None)
+
+    def _menu(self, plek: QPoint) -> None:
+        rij = self.boom.itemAt(plek)
+        if rij is None:
+            return
+        laag_id = rij.data(0, LAAG_ID)  # niet de rij zelf: `toon` kan de boom vullen terwijl het menu open staat
+        menu = QMenu(self)
+        menu.aboutToHide.connect(menu.deleteLater)
+        actie = menu.addAction(ACTIE_VERVERS)
+        actie.setEnabled(laag_id in self._per_laag)
+        actie.triggered.connect(lambda: self._vraag_verversen((laag_id,)))
+        menu.popup(self.boom.viewport().mapToGlobal(plek))  # geen `exec`: er loopt geen geneste eventlus
+
+    def _vraag_verversen(self, laag_ids: tuple[str, ...] | None) -> None:
+        """Uitgesteld: wie het signaal afhandelt mag events verwerken, en dat mag niet binnen een klik of menukeuze."""
+
+        def geef() -> None:
+            if not sip.isdeleted(self):
+                self.ververs_gevraagd.emit(laag_ids)
+
+        QTimer.singleShot(0, geef)
