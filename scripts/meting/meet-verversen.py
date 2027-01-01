@@ -641,7 +641,7 @@ def punt4(werk):
             uit = {"punt": 4, "geval": f"bewerking op {op}", "wijze": wijze}
             uit["startEditing"] = laag.startEditing()
             fid = next(laag.getFeatures()).id()
-            uit["gewijzigd"] = laag.changeAttributeValue(fid, laag.fields().indexOf("soort"), 2)
+            uit["gewijzigd"] = laag.changeAttributeValue(fid, laag.fields().indexOf("soort"), 9)
             uit["journal_mode"] = boekhouding(pad, "a")["journal_mode"]
             uit["aanbouw"] = aanbouw(pad, "a", wijze)
             uit["wissel"] = wissel(pad, "a", wijze)

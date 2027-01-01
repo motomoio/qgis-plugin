@@ -765,7 +765,8 @@ Gelezen met `sqlite3`, buiten QGIS en GDAL om, terwijl het project het bestand o
 ### 2. De open laag na de wissel
 
 De wissel zelf maakt het project niet vuil, en geen van de drie herlaadwijzen doet dat (`isDirty()` blijft `False`).
-Hernoemen en vullen geven dezelfde tabel; 3.44 en 4.4 ook.
+Hernoemen en vullen geven dezelfde tabel. **3.44 en 4.4 gaven, op macOS en op Linux, in elke cel dezelfde waarde**;
+alleen de duur verschilt en staat er per versie.
 
 | de laag op `a` (verwacht: 2.800 rijen, 440 in het nieuwe deel) | zonder herladen | `dataProvider().reloadData()` | `reload()` | `setDataSource(...)` met dezelfde bron |
 | --- | --- | --- | --- | --- |
@@ -815,20 +816,22 @@ Hernoemen en vullen geven dezelfde tabel; 3.44 en 4.4 ook.
 ### 4. Een laag in bewerking met een niet-opgeslagen wijziging
 
 Zodra een laag in bewerking gaat, staat het bestand in WAL (`journal_mode` `wal`). De laag op `a` is hier niet
-alleen-lezen; de wijziging is `soort` van één rij.
+alleen-lezen; de wijziging zet `soort` van één rij op 9, een waarde die in de oude en de nieuwe inhoud niet voorkomt.
+3.44 en 4.4 gaven, op macOS en op Linux, in elke cel dezelfde uitkomst.
 
 | bewerking op | wissel | opslaan daarna | gevolg |
 | --- | --- | --- | --- |
-| `a`, de tabel die gewisseld wordt | lukt (0,01 s in 3.44 en 4.4) | lukt, zonder waarschuwing | **de oude wijziging staat in de nieuwe inhoud**: de rij met dezelfde `fid` heeft de oude bewerking in `soort` |
+| `a`, de tabel die gewisseld wordt | lukt (0,01 s in 3.44 en 4.4) | lukt, zonder waarschuwing | **de oude wijziging staat in de nieuwe inhoud**: de rij met dezelfde `fid` heeft 9 in `soort` |
 | `b`, een andere tabel in hetzelfde bestand | lukt (0,01 s in 3.44 en 4.4) | lukt | de wijziging staat in `b`; `a` heeft na `reload()` 2.800 rijen |
 
-Hernoemen en vullen doen hier hetzelfde. Er kwam in geen van beide gevallen een melding in het logboek. (In de hele
+Hernoemen en vullen doen hier hetzelfde, ook vullen met dezelfde kolommen. Er kwam in geen van beide gevallen een melding in het logboek. (In de hele
 meting kwam er één melding in het logboek van QGIS, alleen in 4.4.0 op macOS bij de eerste tekening: `SpatiaLite: no
 such table: tbl_srs`. Die gaat over de eigen CRS-database van QGIS, niet over het GeoPackage.)
 
 ### 5. Een tabel zonder geometrie
 
-`t` (50 rijen) vervangen door 80 rijen met andere kolommen, 3.44 en 4.4 gelijk: de wissel lukt met beide
+`t` (50 rijen) vervangen door 80 rijen met andere kolommen. 3.44 en 4.4 gaven, op macOS en op Linux, dezelfde
+uitkomst: de wissel lukt met beide
 wisselwijzen, `gpkg_contents` houdt `t` als `attributes`, er is geen rtree. De laag gedraagt zich als in punt 2:
 zonder herladen nul rijen, na `reloadData()` 80 rijen met de oude kolommen, na `reload()` 80 rijen met de nieuwe.
 
@@ -852,8 +855,10 @@ Het bestand begint op 1,2 MB (5.000 rijen); elke ronde schrijft 7.000 rijen als 
 | 2 | 3,08 MB | 3,09 MB | 3,06 MB | 3,06 MB |
 | 3 | 3,08 MB | 3,09 MB | 3,06 MB | 3,06 MB |
 
-Het bestand krimpt niet en groeit na de tweede ronde ook niet meer: het blijft ongeveer twee keer zo groot als de
-tabel (361 van de 753 pagina's zijn vrij na elke wissel), en de volgende aanbouw gebruikt die ruimte.
+Het bestand krimpt niet en groeit in deze drie rondes van gelijke grootte na de tweede ook niet meer. Vrije pagina's
+na de wissel, in 3.44 op macOS (4.4 en Linux: één of twee pagina's meer): bij hernoemen 256 van 648 na ronde 1 en
+361 van 753 na ronde 2 en 3; bij vullen 360 van 747 na elke ronde. De volgende aanbouw gebruikt die ruimte. Rondes
+van oplopende grootte zijn niet gemeten.
 
 ### Wat dit voor de bouw betekent
 
@@ -876,9 +881,11 @@ tabel (361 van de 753 pagina's zijn vrij na elke wissel), en de volgende aanbouw
 Verder, voor de taken die de wissel en het opruimen bouwen:
 
 - Opruimen van aanbouwtabellen moet eerst kijken of de tabel er is: na een afgebroken kopie is hij er niet (punt 1).
-- Een tekening die loopt op het moment van de wissel is onvolledig (punt 3). Na `reload()` moet de laag dus opnieuw
-  getekend worden.
-- Geen `VACUUM`: het bestand blijft ongeveer twee keer de grootste verversing groot en groeit daarna niet (punt 7).
+- Wat een tekening doet die loopt op het moment van de wissel is **nog niet gemeten** (punt 3 meet een iterator,
+  geen tekenopdracht); dat hoort bij de meting in de desktop. Of de laag na `reload()` opnieuw getekend moet worden,
+  volgt daaruit.
+- Geen `VACUUM` nodig in wat gemeten is: bij drie verversingen van gelijke grootte groeit het bestand na de tweede
+  niet meer (punt 7).
 
 ### Niet gemeten
 
