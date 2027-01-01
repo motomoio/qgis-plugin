@@ -14,8 +14,8 @@ from types import SimpleNamespace
 
 import pytest
 from fakes import FakeTokens, json_response
-from osgeo import gdal
-from qgis.core import QgsApplication, QgsProject
+from osgeo import gdal, ogr
+from qgis.core import QgsApplication, QgsProject, QgsVectorLayer
 from test_herverbinden import (
     BEHEER,
     HOST,
@@ -23,7 +23,7 @@ from test_herverbinden import (
     WACHTWOORD,
     opgezet,  # noqa: F401 - fixture, voor `opzet`
 )
-from test_offline_project import NIEUWE_NAAM, opzet  # noqa: F401 - fixture
+from test_offline_project import FILTER, NIEUWE_NAAM, opzet  # noqa: F401 - fixture
 from test_ongeldige_laag import beheer
 from test_projects_tab import (
     ENTITEITEN,
@@ -41,7 +41,14 @@ from motomo import plugin as plugin_module
 from motomo.api.client import ApiClient
 from motomo.auth.oauth import Session
 from motomo.core import layers, offline_lezen
-from motomo.core.offline_lezen import is_offline, lees_kopie, offline_lagen, offline_projecten
+from motomo.core.offline_lezen import (
+    herlaad,
+    is_offline,
+    kandidaten,
+    lees_kopie,
+    offline_lagen,
+    offline_projecten,
+)
 from motomo.core.offline_project import LAAG_OVER
 from motomo.core.offline_stand import ACTUEEL, NIET_BESCHIKBAAR, VEROUDERD, tijd_tekst
 from motomo.tasks.offline_kopie import MOTOMO_KOPIE, _gdal_stil
@@ -184,6 +191,126 @@ def test_het_online_project_is_niet_offline(opzet):  # noqa: F811
     opzet.maak()
     assert not is_offline(opzet.project)
     assert offline_lagen(opzet.project) == ()
+
+
+def laag_op(project, naam):
+    (laag,) = project.mapLayersByName(naam)
+    return laag
+
+
+def test_kandidaten_van_een_echte_map(geopend):
+    project = QgsProject.instance()
+
+    uit = kandidaten(project)
+
+    lagen = offline_lagen(project)
+    assert [(k.laag_id, k.naam, k.kopie) for k in uit] == [(laag.laag_id, laag.naam, laag.kopie) for laag in lagen]
+    assert all(k.kopie is not None for k in uit)
+    assert {k.gpkg for k in uit} == {os.path.normcase(os.path.abspath(geopend.paden.gpkg))}
+    assert {k.naam: k.filter for k in uit}["Eén vlak"] == FILTER
+
+
+def test_kandidaten(geopend):
+    """Project-id, sleutel, filter en bewerking komen van de laag zelf; het pad is voor elke laag dezelfde tekst."""
+    project = QgsProject.instance()
+    vlakken, lijnen, een_vlak = (laag_op(project, naam) for naam in ("Vlakken", "Lijnen", "Eén vlak"))
+    map_, bestand = os.path.split(geopend.paden.gpkg)
+    omweg = os.path.join(map_, ".", bestand)
+    lijnen.setDataSource(lijnen.source().replace(lijnen.source().split("|")[0], omweg), "Lijnen", "ogr")
+    assert lijnen.isValid() and lijnen.source().startswith(omweg)
+    een_vlak.removeCustomProperty(layers.KEY_PROPERTY)
+    laag_op(project, NIEUWE_NAAM).removeCustomProperty(layers.PROJECT_PROPERTY)
+    vlakken.setReadOnly(False)
+    assert vlakken.startEditing()
+
+    uit = {k.naam: k for k in kandidaten(project)}
+
+    assert vlakken.rollBack()
+    assert NIEUWE_NAAM not in uit
+    assert {naam: (uit[naam].project_id, uit[naam].sleutel) for naam in ("Vlakken", "Lijnen", "Eén vlak")} == {
+        "Vlakken": (PID, "gemengd|geometrie|CurvePolygon"),
+        "Lijnen": (PID, "gemengd|geometrie|MultiCurve"),
+        "Eén vlak": (PID, ""),
+    }
+    assert (uit["Vlakken"].filter, uit["Eén vlak"].filter) == ("", FILTER)
+    assert {naam for naam, k in uit.items() if k.in_bewerking} == {"Vlakken"}
+    assert {k.gpkg for k in uit.values()} == {os.path.normcase(os.path.abspath(geopend.paden.gpkg))}
+
+
+def voeg_toe(gpkg):
+    """Terwijl QGIS het bestand open heeft: een vlak en een lijn erbij in `gemengd`, een rij in `motomo_kopie`."""
+    with _gdal_stil():
+        bestand = gdal.OpenEx(gpkg, gdal.OF_VECTOR | gdal.OF_UPDATE)
+        tabel = bestand.GetLayerByName("gemengd")
+        for wkt in ("POLYGON((5.1 52.1, 5.102 52.1, 5.102 52.1002, 5.1 52.1))", "LINESTRING(5.1 52.1, 5.102 52.1)"):
+            rij = ogr.Feature(tabel.GetLayerDefn())
+            rij["id"] = "vlak"
+            rij.SetGeometry(ogr.CreateGeometryFromWkt(wkt))
+            assert tabel.CreateFeature(rij) == 0
+        kopie = bestand.GetLayerByName(MOTOMO_KOPIE)
+        assert kopie.CreateFeature(ogr.Feature(kopie.GetLayerDefn())) == 0
+        tabel = kopie = rij = bestand = None
+
+
+def lagen_met_eigen_lagen(project, gpkg):
+    """Naast de motomo-lagen: een eigen laag op `gemengd` en een op `motomo_kopie`, zonder eigenschappen."""
+    for naam, tabel in (("Zelf", "gemengd"), ("Kopie", MOTOMO_KOPIE)):
+        laag = QgsVectorLayer(f"{gpkg}|layername={tabel}", naam, "ogr")
+        assert laag.isValid()
+        project.addMapLayer(laag)
+    return ("Vlakken", "Lijnen", "Eén vlak", "Zelf", "Kopie")
+
+
+def toestand(project):
+    """Wat herladen niet mag veranderen."""
+    return (
+        [knoop.layerId() for knoop in project.layerTreeRoot().findLayers()],
+        {
+            laag.id(): (laag.name(), laag.subsetString(), laag.readOnly(), laag.source(), laag.renderer().dump())
+            for laag in project.mapLayers().values()
+            if laag.isSpatial()
+        },
+    )
+
+
+@pytest.mark.parametrize("gewijzigd", [True, False])
+def test_herlaad_toont_de_nieuwe_inhoud(geopend, gewijzigd):
+    project, gpkg = QgsProject.instance(), geopend.paden.gpkg
+    namen = lagen_met_eigen_lagen(project, gpkg)
+    aantallen = {naam: laag_op(project, naam).featureCount() for naam in namen}
+    project.setDirty(gewijzigd)
+    voor = toestand(project)
+    voeg_toe(gpkg)
+    assert {naam: laag_op(project, naam).featureCount() for naam in namen} == aantallen
+    map_, bestand = os.path.split(gpkg)
+
+    herlaad(project, os.path.join(map_, ".", bestand), "gemengd")
+
+    erbij = {"Vlakken": 1, "Lijnen": 1, "Eén vlak": 1, "Zelf": 2, "Kopie": 1}
+    assert {naam: laag_op(project, naam).featureCount() for naam in namen} == {
+        naam: aantallen[naam] + erbij[naam] for naam in namen
+    }
+    assert toestand(project) == voor
+    assert project.isDirty() is gewijzigd
+
+
+def test_herlaad_zonder_zo_n_laag_doet_niets(geopend):
+    project, gpkg = QgsProject.instance(), geopend.paden.gpkg
+    namen = lagen_met_eigen_lagen(project, gpkg)
+    aantallen = {naam: laag_op(project, naam).featureCount() for naam in namen}
+    project.setDirty(False)
+    voor = toestand(project)
+    voeg_toe(gpkg)
+
+    herlaad(project, gpkg + ".weg", "gemengd")
+    assert {naam: laag_op(project, naam).featureCount() for naam in namen} == aantallen
+    herlaad(project, gpkg, "bestaat_niet")
+
+    # Een onbekende tabel herlaadt alleen de lagen op `motomo_kopie`; die op `gemengd` houden hun oude aantal.
+    na = {naam: laag_op(project, naam).featureCount() for naam in namen}
+    assert na == aantallen | {"Kopie": aantallen["Kopie"] + 1}
+    assert toestand(project) == voor
+    assert project.isDirty() is False
 
 
 def datum_per_laag(project):
