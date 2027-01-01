@@ -3,8 +3,9 @@
 (docs/METING.md, "Een tabel verversen in een open GeoPackage").
 
 Per tabel gaat de inhoud uit de database naar een aanbouwtabel in hetzelfde bestand, en die neemt in één transactie de
-plek van de oude in. Alles draait in de werkthread en raakt geen laag van QGIS aan; alleen het herladen na een wissel
-gebeurt op de hoofdthread. Geen tekst van GDAL, QGIS of de database komt naar buiten (zie `offline_kopie`)."""
+plek van de oude in. Alles draait in de werkthread en raakt geen laag van QGIS aan; alleen de vraag vóór een wissel (is
+er een laag in bewerking?) en het herladen erna gebeuren op de hoofdthread. Geen tekst van GDAL, QGIS of de database
+komt naar buiten (zie `offline_kopie`)."""
 
 from __future__ import annotations
 
@@ -16,14 +17,20 @@ from dataclasses import dataclass
 
 from osgeo import gdal, ogr
 from qgis.core import QgsProject, QgsTask
-from qgis.PyQt.QtCore import pyqtSignal, pyqtSlot
+from qgis.PyQt.QtCore import pyqtBoundSignal, pyqtSignal, pyqtSlot
 
 from ..api.catalog import DbLogin
 from ..core import stijlopslag
 from ..core.offline_inventaris import Brontabel
-from ..core.offline_lezen import herlaad, herteken, lees_kopie
+from ..core.offline_lezen import herlaad, herteken, in_bewerking, lees_kopie
 from ..core.offline_project import _filter_werkt
-from ..core.offline_verversen import AANBOUW, REDEN_NIEUW_FILTER, aanbouw_tabel, verdwenen_kolom
+from ..core.offline_verversen import (
+    AANBOUW,
+    REDEN_IN_BEWERKING,
+    REDEN_NIEUW_FILTER,
+    aanbouw_tabel,
+    verdwenen_kolom,
+)
 from . import offline_kopie
 from .offline_kopie import (
     MOTOMO_KOPIE,
@@ -66,18 +73,20 @@ class VerversTask(QgsTask):
     """Ververst `tabellen` in `gpkg`, een voor een; wat gewisseld is blijft, ook als een latere tabel mislukt.
 
     `filters` geeft per `gpkg_tabel` de filters van alle lagen op die tabel: werkt er een niet op de nieuwe inhoud, dan
-    blijft de oude staan. `bijgewerkt()` is die van `OfflineKopieTask`. Of een laag op een tabel in bewerking is, gaat
-    de aanroeper vooraf na.
+    blijft de oude staan. `bijgewerkt()` is die van `OfflineKopieTask`. Is er vlak voor de wissel een
+    laag op de tabel in bewerking, dan blijft de oude inhoud ook staan: opslaan zou een oude wijziging in de nieuwe
+    zetten.
 
     `tabel_begonnen(nummer, totaal, tabel)` komt voor elke tabel, met `nummer` vanaf 1; `tabel_ververst(gpkg_tabel)` na
     elke wissel. `klaar(fout, uitkomst)` komt één keer, op de hoofdthread, nadat de lagen herladen zijn. Annuleren is
     geen fout: dan is `uitkomst.afgebroken` waar.
 
-    De taak wacht na elke wissel zonder bovengrens tot de hoofdthread de lagen herladen heeft. Wie op de hoofdthread op
-    het einde van de taak wacht, annuleert hem dus eerst."""
+    De taak wacht voor en na elke wissel zonder bovengrens op de hoofdthread. Wie daar op het einde van de taak wacht,
+    annuleert hem dus eerst."""
 
     tabel_begonnen = pyqtSignal(int, int, str)
     tabel_ververst = pyqtSignal(str)
+    vraag_bewerking = pyqtSignal(str)  # alleen voor de taak zelf: (gpkg_tabel) naar `_kijk_naar_bewerking`
 
     def __init__(
         self,
@@ -101,8 +110,10 @@ class VerversTask(QgsTask):
         self._niet_gewisseld: list[tuple[str, str]] = []
         self._kapotte_filters: list[tuple[str, str]] = []
         self._te_herladen: list[str] = []
-        self._herladen = threading.Event()
+        self._bezet: bool | None = None  # het antwoord op `vraag_bewerking`; None als dat er niet is
+        self._hoofdthread_klaar = threading.Event()
         self._afgebroken = True  # tot `run` zelf klaar is: geannuleerd voor het begin loopt `run` niet
+        self.vraag_bewerking.connect(self._kijk_naar_bewerking)
         self.tabel_ververst.connect(self._herlaad)
 
     # -- werkthread --------------------------------------------------------------------------------------
@@ -180,7 +191,8 @@ class VerversTask(QgsTask):
             if kapot:
                 self._kapotte_filters += [(tabel.gpkg_tabel, filter_) for filter_ in kapot]
                 return REDEN_NIEUW_FILTER, na
-            self._stop_bij_annuleren()
+            if self._is_in_bewerking(tabel.gpkg_tabel):
+                return REDEN_IN_BEWERKING, na
             bijgewerkt = _vroegste(voor.get(tabel.tabel), na.get(tabel.tabel), TITEL)
             self._wissel(_gekopieerd(tabel, kolommen, rijen, bijgewerkt), begin)
             gewisseld = True
@@ -219,11 +231,26 @@ class VerversTask(QgsTask):
                 self._ververst.append(kopie)
             raise
         self._ververst.append(kopie)
-        self._herladen.clear()
-        self.tabel_ververst.emit(kopie.gpkg_tabel)
-        # QGIS leest het bestand zonder slot: herladen terwijl de taak de volgende tabel schrijft kan een laag ongeldig
-        # maken. Na annuleren schrijft de taak niets meer, en kan de hoofdthread op het einde van de taak wachten.
-        while not self._herladen.wait(0.1) and not self.isCanceled():
+        # Herladen terwijl de taak de volgende tabel schrijft maakte één keer een laag ongeldig (docs/METING.md, "Een
+        # tabel verversen in een open GeoPackage", onder "Niet gemeten").
+        self._laat_hoofdthread(self.tabel_ververst, kopie.gpkg_tabel)
+
+    def _is_in_bewerking(self, gpkg_tabel: str) -> bool:
+        """Vlak voor de wissel, en niet alleen voor de start: het lid kan tijdens het kopiëren gaan bewerken."""
+        self._stop_bij_annuleren()
+        self._bezet = None
+        self._laat_hoofdthread(self.vraag_bewerking, gpkg_tabel)
+        self._stop_bij_annuleren()
+        if self._bezet is None:
+            raise KopieFout(MISLUKT)  # de hoofdthread zette de fout al in het logboek
+        return self._bezet
+
+    def _laat_hoofdthread(self, signaal: pyqtBoundSignal, gpkg_tabel: str) -> None:
+        """Geeft `signaal` en wacht tot het slot ervan op de hoofdthread klaar is, of tot annuleren: dan kan de
+        hoofdthread op het einde van de taak wachten."""
+        self._hoofdthread_klaar.clear()
+        signaal.emit(gpkg_tabel)
+        while not self._hoofdthread_klaar.wait(0.1) and not self.isCanceled():
             pass
 
     def _vraag_bijgewerkt(self) -> Mapping[str, str | None]:
@@ -240,6 +267,15 @@ class VerversTask(QgsTask):
     # -- hoofdthread -------------------------------------------------------------------------------------
 
     @pyqtSlot(str)
+    def _kijk_naar_bewerking(self, gpkg_tabel: str) -> None:
+        try:
+            self._bezet = in_bewerking(QgsProject.instance(), self._gpkg, gpkg_tabel)
+        except Exception as fout:  # noqa: BLE001 - zonder antwoord wisselt de taak niet
+            _log(fout)
+        finally:
+            self._hoofdthread_klaar.set()
+
+    @pyqtSlot(str)
     def _herlaad(self, gpkg_tabel: str) -> None:
         if gpkg_tabel in self._te_herladen:
             self._te_herladen.remove(gpkg_tabel)
@@ -248,7 +284,7 @@ class VerversTask(QgsTask):
             except Exception as fout:  # noqa: BLE001 - het bestand is goed; `klaar` moet nog komen
                 _log(fout)
             finally:
-                self._herladen.set()
+                self._hoofdthread_klaar.set()
 
     def finished(self, _result: bool) -> None:
         for gpkg_tabel in tuple(self._te_herladen):
@@ -281,13 +317,18 @@ def _probeer_te_schrijven(map_: str) -> None:
     """`OSError` als er in `map_` geen bestand te maken is. Eén poging: `tempfile` blijft het op Windows bij een
     weigering met andere namen proberen, vrijwel eindeloos."""
     pad = os.path.join(map_, f".motomo-{uuid.uuid4().hex}.tmp")
-    os.close(os.open(pad, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
-    os.remove(pad)
+    nummer = os.open(pad, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    try:
+        os.close(nummer)
+    finally:
+        os.remove(pad)
 
 
 def wissel(gpkg: str, kopie: Gekopieerd, gekopieerd_op: str) -> None:
     """Zet de aanbouwtabel van `kopie.gpkg_tabel` op zijn plek en werkt de rij in `motomo_kopie` bij, in één
-    transactie: bij een fout blijft het bestand zoals het was en staat de aanbouwtabel er nog.
+    transactie: nooit het een zonder het ander. Bij een fout is het bestand zoals het was en staat de aanbouwtabel er
+    nog, behalve als GDAL pas bij het vastleggen of sluiten een fout meldt: dan kan de nieuwe inhoud er al staan. De rij
+    in `motomo_kopie` zegt welke van de twee het is (zie `VerversTask._wissel`).
 
     Eén poging: GDAL wacht zelf al op een bezet bestand."""
     tabel, nieuw = kopie.gpkg_tabel, aanbouw_tabel(kopie.gpkg_tabel)

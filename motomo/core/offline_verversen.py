@@ -124,11 +124,13 @@ def _niet_in_kopie(
     genoemd: Collection[str],
 ) -> tuple[str, ...]:
     """Kreeg een laag in motomo een ander filter, dan heeft ze daar een andere sleutel (`<tabel>|<kolom>|<filter>`).
-    Staat ze al in `genoemd` (laag-id's), dan is ze niet ook nog "niet in de kopie"."""
+    Staat ze al in `genoemd` (laag-id's), dan is ze niet ook nog "niet in de kopie". Dat geldt niet als motomo haar
+    eigen sleutel nog kent: dan is de laag in motomo een andere, met toevallig dezelfde naam."""
+    in_motomo = {(project_id, sleutel) for project_id, lagen in bronlagen.items() for sleutel, _naam in lagen or ()}
     ander_filter = {
         (k.project_id, f"{k.kopie.brontabel}|{k.kopie.geometriekolom}|", k.naam)
         for k in kandidaten
-        if k.laag_id in genoemd and k.kopie is not None
+        if k.laag_id in genoemd and k.kopie is not None and (k.project_id, k.sleutel) not in in_motomo
     }
 
     def al_genoemd(project_id: str, sleutel: str, naam: str) -> bool:

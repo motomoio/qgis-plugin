@@ -126,6 +126,15 @@ def test_een_genoemde_laag_met_een_ander_filter_is_niet_ook_niet_in_de_kopie():
     assert verversplan(kandidaten, {"a": ACTUEEL}, bronlagen, {}).niet_in_kopie == ("Panden", "Wegen", "Panden")
 
 
+def test_een_laag_die_er_in_motomo_nog_zo_is_verbergt_geen_ontbrekende_laag():
+    """Twee lagen met dezelfde naam op één tabel, met een ander filter: de ene is in bewerking, de andere ontbreekt."""
+    bronlagen = {"p1": (("pand|geometrie|x", "Panden"), ("pand|geometrie|y", "Panden"))}
+    kandidaten = [kandidaat("a", naam="Panden", sleutel="pand|geometrie|x", in_bewerking=True)]
+    plan = verversplan(kandidaten, {"a": VEROUDERD}, bronlagen, {})
+    assert plan.overgeslagen == (Overgeslagen("a", "Panden", REDEN_IN_BEWERKING),)
+    assert plan.niet_in_kopie == ("Panden",)
+
+
 def test_aanbouw_tabel():
     assert aanbouw_tabel("pand__hoogtelijn") == "pand__hoogtelijn__motomo_nieuw"
 

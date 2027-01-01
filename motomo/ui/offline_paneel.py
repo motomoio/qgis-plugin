@@ -60,7 +60,9 @@ NIET_IN_KOPIE = (
 )
 NIETS_VERVERST = "Er is niets ververst."
 GESTOPT = "Het verversen is gestopt. Wat al ververst was, blijft ververst; de rest is onveranderd."
-PROJECT_GEWISSELD = "Er is een ander QGIS-project geopend. Het verversen is gestopt."
+PROJECT_GEWISSELD = (
+    "Er is een ander QGIS-project geopend. Het verversen is gestopt; wat al ververst was, blijft ververst."
+)
 ANDERE_ORGANISATIE_VERVERSEN = (
     "Niet ververst: de organisatie waarmee je bent ingelogd kent de projecten van deze kopie niet."
 )

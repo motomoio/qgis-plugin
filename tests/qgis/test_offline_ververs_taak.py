@@ -760,6 +760,70 @@ def test_na_afloop_opnieuw_getekend(taak_voor):
     assert set(getekend[laatste[0]:]) == {"Vlakken", "Eén vlak"}
 
 
+def test_de_schrijfproef_ruimt_ook_op_als_sluiten_mislukt(tmp_path, monkeypatch):
+    echt = os.close
+
+    def sluit_en_faal(nummer):
+        echt(nummer)
+        raise OSError("geheim")
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "close", sluit_en_faal)
+        with pytest.raises(OSError):
+            offline_verversen._probeer_te_schrijven(str(tmp_path))
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_annuleren_tijdens_de_vraag_naar_een_bewerking(taak_voor, geopend, monkeypatch):  # noqa: F811
+    """De hoofdthread antwoordt niet; de taak komt toch los."""
+    gpkg = geopend.paden.gpkg
+    oud = tabel_stand(gpkg, "gemengd")
+    gekopieerd, door, losgelaten = threading.Event(), threading.Event(), threading.Event()
+
+    def bijgewerkt():
+        if resten(gpkg):
+            gekopieerd.set()
+            door.wait(60)
+        return {}
+
+    def laat_los(*wat):
+        laat_aanbouw_los(*wat)
+        losgelaten.set()
+
+    monkeypatch.setattr(offline_verversen, "laat_aanbouw_los", laat_los)
+    taak = taak_voor(bijgewerkt=bijgewerkt)
+    taak.vraag_bewerking.connect(lambda _tabel: taak.cancel(), Qt.ConnectionType.DirectConnection)
+    QgsApplication.taskManager().addTask(taak)
+    try:
+        pomp(gekopieerd.is_set, 60)
+    finally:
+        door.set()
+    assert losgelaten.wait(30)  # zonder dat deze thread een signaal verwerkt
+    assert taak.isCanceled() and taak.uitkomst == []
+    pomp(lambda: bool(taak.uitkomst), 60)
+    assert taak.uitkomst == [(None, offline_verversen.Uitkomst((), (), True))]
+    assert tabel_stand(gpkg, "gemengd") == oud
+    assert resten(gpkg) == []
+
+
+def test_de_vraag_naar_een_bewerking_mislukt(taak_voor, geopend, monkeypatch):  # noqa: F811
+    """Zonder antwoord geen wissel, en de taak blijft niet hangen."""
+    gpkg = geopend.paden.gpkg
+    oud = tabel_stand(gpkg, "gemengd")
+
+    def faal(*_args):
+        raise RuntimeError("geheim")
+
+    monkeypatch.setattr(offline_verversen, "in_bewerking", faal)
+    with heel_logboek() as berichten:
+        fout, uitkomst = draai(taak_voor())
+    assert fout.tekst == offline_verversen.MISLUKT
+    assert uitkomst == offline_verversen.Uitkomst((), (), False)
+    assert berichten == [f"motomo: {offline_verversen.TITEL}: RuntimeError"]
+    assert tabel_stand(gpkg, "gemengd") == oud
+    assert resten(gpkg) == []
+
+
 def test_tabel_bestaat_niet_meer(taak_voor, geopend):  # noqa: F811
     gpkg = geopend.paden.gpkg
     oud = tabel_stand(gpkg, "gemengd")
@@ -1184,4 +1248,53 @@ def test_eigen_laag_in_bewerking_op_een_echte_map(kaart):
     assert eigen.getFeature(rij.id())["id"] == "van mij"
     assert eigen.rollBack()
     assert resten(gpkg) == []
+    controleer_heel(gpkg)
+
+
+@pytest.mark.parametrize("wanneer", ["tijdens het kopiëren", "na het kopiëren"])
+def test_laag_in_bewerking_tijdens_het_verversen(kaart, monkeypatch, wanneer):
+    """De taak loopt al als het lid een laag op de tweede tabel in bewerking zet. Opslaan daarna komt in de oude
+    inhoud terecht, niet in een nieuwe."""
+    gpkg, bereikt, door = kaart.gpkg, threading.Event(), threading.Event()
+
+    class TaakMetPoort(offline_verversen.VerversTask):
+        def setProgress(self, waarde):
+            if waarde > 60 and wanneer == "tijdens het kopiëren":
+                bereikt.set()
+                door.wait(60)
+            super().setProgress(waarde)
+
+        def _vraag_bijgewerkt(self):
+            if aanbouw_tabel("perceel__eigendom") in resten(gpkg):
+                bereikt.set()
+                door.wait(60)
+            return super()._vraag_bijgewerkt()
+
+    monkeypatch.setattr(projects_tab, "VerversTask", TaakMetPoort)
+    eigen = QgsVectorLayer(f"{gpkg}|layername=perceel__eigendom", "Zelf", "ogr")
+    assert eigen.isValid() and kaart.project.addMapLayer(eigen) is not None
+    with bron_met(WIJZIG_GEMENGD, HERSTEL_GEMENGD), bron_met(VEEL_EIGENDOM, VEEL_EIGENDOM_WEG):
+        kaart.inloggen(gemengd=NIEUWER, perceel__eigendom=NIEUWER)
+        oud = tabel_stand(gpkg, "perceel__eigendom")
+        try:
+            kaart.paneel.ververs.click()
+            pomp(bereikt.is_set, 60)
+            assert not eigen.isEditable() and eigen.startEditing()
+        finally:
+            door.set()
+        melding = kaart.tot_rust()
+
+    reden = REDEN_IN_BEWERKING[:-1]
+    assert melding == " ".join((
+        op.VERVERST.format(lagen=", ".join(VAN_GEMENGD)),
+        op.NIET_VERVERST.format(lagen=f"Eigendom ({reden}); Zelf ({reden})"),
+    ))
+    assert tabel_stand(gpkg, "perceel__eigendom") == oud and oud[2].gekopieerd_op == OUD
+    assert lees_kopie(gpkg)["gemengd"].gekopieerd_op == NU
+    # Niet `featureCount()`: QGIS telt ook zonder verversen verkeerd als een andere laag in het bestand in bewerking is.
+    assert inhoud()["Vlakken"] == ["boogvlak", "nieuw", "vlak"]
+    assert resten(gpkg) == []
+    (rij,) = eigen.getFeatures("\"volgnummer\" = 1")
+    assert eigen.changeAttributeValue(rij.id(), eigen.fields().indexOf("aard"), "van mij") and eigen.commitChanges()
+    assert vraag(gpkg, 'SELECT count(*), max(aard) FROM "perceel__eigendom"') == [(2, "van mij")]
     controleer_heel(gpkg)
