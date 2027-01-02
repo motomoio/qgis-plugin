@@ -1019,6 +1019,13 @@ elkaar gedraaid met de gewone code: met uitstellen bleef in 135 runs één keer 
 in 135. Uitstellen sluit het dus niet uit, en dat het helpt is niet aangetoond. Een kale keten van twee taken
 zonder de plugin gaf het in 50.000 rondes per versie niet.
 
+**Opgelost in 0.3.3 (motomoio/core#4910).** `tryTake` loopt alleen op de hoofdthread, en een taak die een draad al
+heeft opgepakt staat niet meer in de rij. `voeg_toe` in `motomo/ui/taken.py` geeft de taak daarom aan de
+taakbeheerder en blijft op de hoofdthread, zonder events te verwerken, tot de taak niet meer `Queued` is (hooguit
+0,05 s; gewoonlijk minder dan een milliseconde). Daarmee: 424 runs van hetzelfde testbestand in `qgis/qgis:4.4.0`,
+geen enkele taak bleef hangen. Is er geen draad vrij, dan blijft de taak in de rij en kan het nog steeds; dat is niet
+gemeten.
+
 **Niet gemeten.** Hoe vaak het in QGIS-desktop gebeurt, en of het op QGIS 3.44.16 even vaak gebeurt (24 runs, geen
 enkele keer; de code van QGIS is op dit punt gelijk). macOS en Windows. De ene keer dat het met uitstellen toch
 gebeurde, is niet met het meetlaagje vastgelegd: langs welke weg de taak daar uit de rij ging, is niet bekend.
