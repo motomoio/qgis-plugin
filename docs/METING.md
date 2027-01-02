@@ -739,7 +739,7 @@ de plugin daar geprobeerd (macOS, 3.44.8, een kopie van vier tabellen, de groots
 tijdens het verversen van drie tabellen is de kaart 25 keer in- en uitgezoomd. Geen laag werd ongeldig, elke laag
 telde na afloop het aantal rijen van de bron, het logboek bleef leeg op de slotmelding na en de hoofdthread haperde
 nooit langer dan 0,04 s. Een laag die tijdens het verversen in bewerking ging, hield haar tabel tegen; de al ververste
-lagen telden daarna het goede aantal (in docker telden ze 0, zie "Niet gemeten").
+lagen telden daarna het goede aantal (in een test in docker telden ze 0 tot ze opnieuw herladen; niet verklaard).
 **Windows was niet beschikbaar en is niet gemeten.**
 
 ### 1. Commit, rollback en een afgebroken kopie
