@@ -739,7 +739,8 @@ de plugin daar geprobeerd (macOS, 3.44.8, een kopie van vier tabellen, de groots
 tijdens het verversen van drie tabellen is de kaart 25 keer in- en uitgezoomd. Geen laag werd ongeldig, elke laag
 telde na afloop het aantal rijen van de bron, het logboek bleef leeg op de slotmelding na en de hoofdthread haperde
 nooit langer dan 0,04 s. Een laag die tijdens het verversen in bewerking ging, hield haar tabel tegen; de al ververste
-lagen telden daarna het goede aantal (in een test in docker telden ze 0 tot ze opnieuw herladen; niet verklaard).
+lagen telden daarna het goede aantal (in een test in docker telden ze 0; de oorzaak staat onder "Telling op 0 en een
+taak die nooit start").
 **Windows was niet beschikbaar en is niet gemeten.**
 
 ### 1. Commit, rollback en een afgebroken kopie
@@ -911,3 +912,113 @@ Verder, voor de taken die de wissel en het opruimen bouwen:
   Een laag die op dat moment herlaadt kan zo ongeldig worden. De oorzaak is niet bewezen. De taak wacht daarom na elke
   wissel tot de lagen herladen zijn; sindsdien is de melding niet meer gezien.
 - QGIS 4.0.2.
+
+## Telling op 0 en een taak die nooit start (2027-01-02, motomoio/core#4904)
+
+Twee dingen die bij de bouw van het verversen zijn gezien en toen niet verklaard. Beide komen uit QGIS zelf; de
+plugin maakt de kans erop groter. Gemeten op Linux (docker, QGIS 3.44.16 en 4.4.0, GDAL 3.12.2); punt 1 ook in
+QGIS-desktop op macOS (3.44.8, GDAL 3.12.0), met dezelfde uitkomst.
+
+### 1. Een laag telt 0 rijen nadat een andere laag in bewerking ging
+
+```sh
+docker run --rm -e QT_QPA_PLATFORM=offscreen -v "$PWD/scripts/meting:/w:ro" qgis/qgis:3.44.16 python3 /w/meet-telling.py
+docker run --rm -e QT_QPA_PLATFORM=offscreen -v "$PWD/scripts/meting:/w:ro" qgis/qgis:4.4.0 python3 /w/meet-telling.py
+```
+
+**Oorzaak.** QGIS opent een GeoPackage om te lezen zonder vergrendeling (`CPL_DEBUG=ON`: "open in nolock mode"). Gaat
+een laag in dat bestand in bewerking, dan zet QGIS het bestand in WAL. Een verbinding die zonder vergrendeling open
+stond kan daarna niet meer lezen: GDAL meldt `unable to open database file`. Alleen GDAL, zonder QGIS:
+
+| geopend met | na de overgang naar WAL, dezelfde verbinding | een nieuwe verbinding |
+|---|---|---|
+| `NOLOCK=NO` | leest alle rijen | leest alle rijen |
+| `NOLOCK=YES` | **`unable to open database file`** | leest alle rijen |
+
+De rijen van een laag leest QGIS met een andere verbinding; die blijven komen. Het aantal rijen en de uitsnede rekent
+QGIS uit met de vastgelopen verbinding, en een fout daarbij wordt een antwoord: 0 rijen bij een laag met
+`|geometrytype=` (QGIS telt dan rij voor rij), -1 bij een laag met alleen een filter, een lege uitsnede bij beide. Een
+laag op de hele tabel heeft er geen last van: die leest het aantal uit `gpkg_ogr_contents`. Wat al was uitgerekend
+blijft goed; het gaat om wat ná de overgang wordt uitgerekend. Een laag zes rijen, waarvan vier punten:
+
+| laag op `a` | volgorde | `featureCount()` | rijen gelezen | uitsnede |
+|---|---|---|---|---|
+| `geometrytype=Point` | `reload()`, niet geteld, laag op `b` in bewerking | **0** | 4 | goed |
+| `geometrytype=Point` | `reload()`, geteld, laag op `b` in bewerking | 4 | 4 | goed |
+| `geometrytype=Point` | laag op `b` in bewerking en terug, dan `reload()` | **0** | 4 | **leeg** |
+| alleen een filter | `reload()`, niet geteld, laag op `b` in bewerking | **-1** | 6 | **leeg** |
+| alleen een filter | `reload()`, geteld, laag op `b` in bewerking | 6 | 6 | goed |
+| alleen een filter | laag op `b` in bewerking en terug, dan `reload()` | **-1** | 6 | **leeg** |
+| hele tabel | alle drie | 6 | 6 | goed |
+
+Het vervangen van de tabel speelt geen rol: de tabel hierboven is zonder vervangen gemeten. `reload()` doet het:
+die gooit het aantal en de uitsnede weg, en de verbinding blijft dezelfde.
+
+**Wat de plugin ermee te maken heeft.** Na elke vervangen tabel roept de plugin `reload()` aan op de lagen erop
+(`motomo/core/offline_lezen.py`, `herlaad`). Twee wegen leiden dan naar een verkeerd aantal:
+
+- een laag gaat in bewerking nadat een tabel ververst is en voordat QGIS de lagen erop opnieuw heeft geteld (rij 1 en
+  4). In `tests/qgis/test_offline_ververs_taak.py`, `test_laag_in_bewerking_tijdens_het_verversen` gebeurt precies
+  dat. Met `laag.featureCount()` en `laag.extent()` direct na `reload()` in `herlaad` telde die test weer goed (als
+  proef gedraaid, niet ingebouwd);
+- in dezelfde sessie van QGIS is eerder een laag in het bestand in bewerking gezet en weer uitgezet, en daarna wordt
+  ververst (rij 3 en 6). Tellen direct na `reload()` helpt hier niet: de verbinding is dan al vastgelopen.
+
+In QGIS-desktop bleef de telling bij de proef van stap 4 goed omdat de lagen daar geteld waren voordat de laag in
+bewerking ging. De drie rijen met `geometrytype=Point` zijn ook in de Python-console van die desktop gemeten, met
+dezelfde uitkomst.
+
+**Herstel.** Zolang de laag die in bewerking was bestaat, herstelt niets wat geprobeerd is de laag: `reload()`,
+`dataProvider().reloadData()`, `setDataSource()` met dezelfde bron, en de provider in en uit de bewerkstand zetten
+gaven alle vier weer 0. Is die andere laag weg, dan telt de laag na elk van de vier weer 4. Het project opnieuw
+openen is dus de weg terug.
+
+**Niet gemeten.** Wat een gebruiker ervan ziet in de attributentabel, bij "Toon aantal objecten" en bij "Zoom naar
+laag". Waarom de volgorde "in bewerking, wijziging opslaan, dan `reload()`" in een losse proef wel goed telde. Of de
+melding "gpkg_contents is missing" uit de meting van stap 4 (onder "Niet gemeten") dezelfde oorzaak heeft: een
+verbinding zonder vergrendeling geeft na de overgang naar WAL ook die tekst als ze de tabellenlijst nog moest lezen.
+Windows.
+
+### 2. Een taak die in de wachtrij blijft staan
+
+In CI viel `tests/qgis/test_offline_ververs_ui.py::test_kapot_filter_van_een_laag[False]` één keer om (QGIS 4.4.0):
+na de klik op "Ververs verouderde lagen" kwam de taak niet. Het is geen traagheid. In het image `qgis/qgis:4.4.0`,
+op twee kernen, is dat testbestand herhaald: in 17 van ongeveer 860 runs (60 tests per run) viel er één test om,
+telkens een andere, en de taak kwam dan ook na twee minuten niet. Gewoonlijk start ze binnen 0,1 s (2.430 keer
+gemeten, ook in de hele testreeks op één kern).
+
+**Wat er dan te zien is.** De taak `motomo: leesrechten nagaan` (één keer `motomo: projecten laden`) staat in de
+taakbeheerder van QGIS met de status `Queued`, de draadpool van de taakbeheerder heeft geen enkele draad aan het
+werk, en een proefrunnable die op dat moment aan dezelfde pool wordt gegeven loopt meteen. De taak staat dus niet meer
+in de rij van de pool.
+
+**Oorzaak.** `QgsTaskManager` bewaart per taak een pointer naar de runnable die hij aan de pool gaf
+(`TaskInfo::runnable`). De pool gooit die runnable weg zodra hij gelopen heeft; de pointer blijft staan. Bij elke
+statuswijziging van de taak en bij het opruimen roept de taakbeheerder `QThreadPool::tryTake` aan met die pointer
+(`taskStatusChanged`, `cleanupAndDeleteTask` in `src/core/qgstaskmanager.cpp`; gelezen in `release-3_44`,
+`release-4_0` en `master`, op dit punt gelijk). Voegt de afronding van taak A (`on_finished`) taak B toe, dan krijgt
+de runnable van B soms het geheugenadres dat net van A is vrijgekomen. Ruimt de taakbeheerder daarna A op, dan haalt
+`tryTake` met het oude adres de runnable van B uit de rij, als geen draad hem intussen had opgepakt. B wordt nooit
+opnieuw aangeboden.
+
+Vastgelegd met `scripts/meting/taak-uit-de-rij.c`, dat `QThreadPool::start` en `tryTake` onthoudt. In 124 runs
+bleef twee keer een taak hangen, en beide keren waren dit de laatste twee aanroepen:
+
+```
+start   0x39c09f0                       +297.658 ms    (de runnable van de nieuwe taak, op het adres van de vorige)
+tryTake 0x39c09f0 UIT DE RIJ GEHAALD    +297.686 ms
+```
+
+**Wat de plugin ermee te maken heeft.** De plugin start op veel plekken een taak vanuit de afronding van de vorige
+(`TaakBeheer.start` in `motomo/ui/taken.py`): projecten laden, vergelijken, en bij het verversen
+`verversen voorbereiden`, dan `leesrechten nagaan`, dan de taak zelf. Blijft er een hangen, dan komt zijn afronding
+nooit. Bij het verversen blijft het paneel dan op "voorbereiden" staan, zonder knop om te stoppen.
+
+**Geprobeerd.** Het toevoegen uitstellen tot na de afronding (`QTimer.singleShot(0, …)` rond `addTask`), naast
+elkaar gedraaid met de gewone code: met uitstellen bleef in 135 runs één keer een taak hangen, zonder ook één keer
+in 135. Uitstellen sluit het dus niet uit, en dat het helpt is niet aangetoond. Een kale keten van twee taken
+zonder de plugin gaf het in 50.000 rondes per versie niet.
+
+**Niet gemeten.** Hoe vaak het in QGIS-desktop gebeurt, en of het op QGIS 3.44.16 even vaak gebeurt (24 runs, geen
+enkele keer; de code van QGIS is op dit punt gelijk). macOS en Windows. De ene keer dat het met uitstellen toch
+gebeurde, is niet met het meetlaagje vastgelegd: langs welke weg de taak daar uit de rij ging, is niet bekend.
