@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from typing import Callable
 
-from qgis.core import QgsApplication, QgsTask
+from qgis.core import QgsTask
 from qgis.PyQt.QtCore import QObject, QUrl, pyqtSignal
 from qgis.PyQt.QtGui import QDesktopServices
 from qgis.PyQt.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
@@ -15,6 +15,7 @@ from ..api.errors import ApiError
 from ..auth.loopback import LoginCancelled, LoginTimedOut
 from ..auth.oauth import OAuthSession
 from ..auth.store import SessionStoreError
+from .taken import voeg_toe
 
 NIET_INGELOGD = "Niet ingelogd"
 HERVATTEN = "Sessie hervatten…"
@@ -93,7 +94,7 @@ class LoginPanel(QWidget):
         self._hervat_taak = QgsTask.fromFunction(
             "motomo: sessie hervatten", lambda task: self._session.refresh(), on_finished=self._hervat_klaar
         )
-        QgsApplication.taskManager().addTask(self._hervat_taak)
+        voeg_toe(self._hervat_taak)
 
     def _hervat_klaar(self, fout: BaseException | None, resultaat=None) -> None:
         # Geen melding bij een mislukking: een verlopen sessie meldt `sessie_verlopen` zelf.
@@ -140,7 +141,7 @@ class LoginPanel(QWidget):
             return self._session.login(cancelled=task.isCanceled)
 
         self._task = QgsTask.fromFunction("motomo: inloggen", werk, on_finished=self._klaar)
-        QgsApplication.taskManager().addTask(self._task)
+        voeg_toe(self._task)
         self.refresh_state()
 
     def _wisselen(self) -> None:
