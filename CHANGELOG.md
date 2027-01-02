@@ -2,6 +2,13 @@
 
 Het formaat volgt [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/); versies volgen [SemVer](https://semver.org/lang/nl/).
 
+## 0.3.3
+
+- Opgelost: soms begon een stap van de plugin nooit. Mijn projecten bleef dan laden, of het verversen van een offline
+  map bleef op "voorbereiden" staan zonder knop om te stoppen, tot je het project opnieuw opende of QGIS herstartte.
+  De oorzaak zit in de taakbeheerder van QGIS, die een taak in zeldzame gevallen uit zijn wachtrij haalt voordat hij
+  begonnen is. De plugin wacht nu tot elke taak is begonnen voordat hij verdergaat.
+
 ## 0.3.2
 
 - Nieuwe knop "Ververs verouderde lagen" bij een offline map in Mijn projecten: haalt de stand van nu op voor de lagen

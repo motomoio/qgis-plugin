@@ -4,9 +4,30 @@ nooit een widget aan nadat het tabblad is afgesloten of zijn taken heeft geannul
 
 from __future__ import annotations
 
+import time
 from typing import Any, Callable
 
 from qgis.core import QgsApplication, QgsTask
+
+# Zo lang wacht `voeg_toe` hooguit tot een draad de taak oppakt. Gewoonlijk duurt dat minder dan een milliseconde;
+# de grens geldt als alle draden van de taakbeheerder bezet zijn en de taak terecht in de rij blijft.
+OPPAKKEN = 0.05
+
+
+def voeg_toe(taak: QgsTask) -> None:
+    """Geeft de taak aan de taakbeheerder van QGIS en wacht tot een draad hem heeft opgepakt, zonder events te
+    verwerken.
+
+    De taakbeheerder bewaart per taak het adres van de runnable die hij aan zijn draadpool gaf, ook nadat de pool
+    die heeft weggegooid, en roept bij elke statuswijziging en bij het opruimen `QThreadPool::tryTake` aan met dat
+    adres. Krijgt de runnable van een nieuwe taak hetzelfde adres, dan haalt QGIS die nieuwe taak uit de rij en start
+    hij nooit (docs/METING.md, "Een taak die in de wachtrij blijft staan"). Dat gebeurt alleen op de hoofdthread en
+    alleen zolang de taak nog in de rij staat. Daarom blijft de hoofdthread hier tot de taak loopt.
+    """
+    QgsApplication.taskManager().addTask(taak)
+    einde = time.monotonic() + OPPAKKEN
+    while taak.status() == QgsTask.TaskStatus.Queued and time.monotonic() < einde:
+        time.sleep(0.0002)  # geeft de GIL vrij; `processEvents` zou de taakbeheerder juist laten opruimen
 
 
 class TaakBeheer:
@@ -50,7 +71,7 @@ class TaakBeheer:
 
         taak = QgsTask.fromFunction(naam, werk, on_finished=afgerond)
         self.taken.add(taak)
-        QgsApplication.taskManager().addTask(taak)
+        voeg_toe(taak)
         return taak
 
     def start_taak(
@@ -74,7 +95,7 @@ class TaakBeheer:
         self.taken.add(taak)
         if blijft_bij_annuleer:
             self._blijvend.add(taak)
-        QgsApplication.taskManager().addTask(taak)
+        voeg_toe(taak)
         return taak
 
     def bij_annuleren(self, terug: Callable[[], None]) -> None:
