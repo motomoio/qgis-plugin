@@ -734,7 +734,12 @@ dan met een tweede GDAL-verbinding gewisseld, op twee manieren:
 **De vier runs (macOS 3.44.8 en 4.4.0, Linux 3.44.16 en 4.4.0) gaven in alle 43 gevallen dezelfde uitkomst**, op de
 tijden, een paar pagina's bestandsgrootte en het aantal beeldpunten van het standaardsymbool na. In de tabellen
 staan daarom alleen de tijden van macOS per versie naast elkaar; Linux zat er steeds vlakbij.
-**In de draaiende QGIS-desktop (met een kaartvenster) zijn punt 2, 3 en 4 nog niet gemeten.**
+**In de draaiende QGIS-desktop (met een kaartvenster) is het meetscript voor punt 2, 3 en 4 niet gedraaid.** Wel is
+de plugin daar geprobeerd (macOS, 3.44.8, een kopie van vier tabellen, de grootste 93.128 vlakken, alle lagen zichtbaar):
+tijdens het verversen van drie tabellen is de kaart 25 keer in- en uitgezoomd. Geen laag werd ongeldig, elke laag
+telde na afloop het aantal rijen van de bron, het logboek bleef leeg op de slotmelding na en de hoofdthread haperde
+nooit langer dan 0,04 s. Een laag die tijdens het verversen in bewerking ging, hield haar tabel tegen; de al ververste
+lagen telden daarna het goede aantal (in docker telden ze 0, zie "Niet gemeten").
 **Windows was niet beschikbaar en is niet gemeten.**
 
 ### 1. Commit, rollback en een afgebroken kopie
