@@ -18,6 +18,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from types import ModuleType
+from typing import TypeVar
 
 from osgeo import gdal, ogr
 from qgis.core import Qgis, QgsDataSourceUri, QgsMessageLog, QgsProviderConnectionException, QgsTask
@@ -33,6 +34,8 @@ MISLUKT = "De offline map maken is mislukt. Probeer het later opnieuw."
 GEEN_VERBINDING = "De database is niet te bereiken of weigerde de login. Er is geen offline map gemaakt."
 MAP_BESTAAT = "De map voor de offline kopie bestaat al. Kies een andere map of haal de oude eerst weg."
 MAP_NIET_GEMAAKT = "De map voor de offline kopie kon niet worden gemaakt. Mag je daar schrijven?"
+
+_T = TypeVar("_T")
 
 MOTOMO_KOPIE = "motomo_kopie"  # de tabel in het GeoPackage met één rij per kopie
 
@@ -90,6 +93,9 @@ class _Tabel:
     kolommen: tuple[_Kolom, ...]
     leesbaar: bool
 
+    def kenmerken(self) -> list[_Kolom]:
+        return [k for k in self.kolommen if not k.geometrie]
+
 
 def leesbaar(tabellen: Sequence[Brontabel], authcfg: str, service: str, login: DbLogin) -> dict[tuple[str, str], str]:
     """Buiten de hoofdthread: per paar (tabel, geometriekolom) dat niet te kopiëren is de reden; leeg als alles kan.
@@ -101,19 +107,70 @@ def leesbaar(tabellen: Sequence[Brontabel], authcfg: str, service: str, login: D
     uri = QgsDataSourceUri()
     uri.setConnection(service, login.database, "", "", QgsDataSourceUri.SslMode.SslPrefer, authcfg)
     bekend = _lees_tabellen(uri, login.username)
-    redenen = {}
-    for bron in tabellen:
-        tabel = bekend.get(bron.tabel)
-        if tabel is None:
-            reden = REDEN_BESTAAT_NIET
-        elif not tabel.leesbaar:
-            reden = REDEN_GEEN_LEESRECHT
-        elif bron.geometriekolom and not _heeft_geometrie(tabel, bron.geometriekolom):
-            reden = REDEN_BESTAAT_NIET
-        else:
-            continue
-        redenen[(bron.tabel, bron.geometriekolom)] = reden
-    return redenen
+    redenen = {(bron.tabel, bron.geometriekolom): _niet_te_kopieren(bekend, bron) for bron in tabellen}
+    return {paar: reden for paar, reden in redenen.items() if reden is not None}
+
+
+def open_bron(login: DbLogin, service: str, titel: str = TITEL) -> gdal.Dataset:
+    """De klantdatabase met GDAL; `KopieFout(GEEN_VERBINDING)` als dat niet lukt. `titel` is die van de logregel."""
+    delen = {"service": service, "dbname": login.database, "user": login.username, "password": login.password}
+    tekst = " ".join(f"{sleutel}={_libpq(waarde)}" for sleutel, waarde in delen.items())
+    bron = None
+    try:
+        with _gdal_stil():
+            bron = gdal.OpenEx(f"PG:{tekst}", gdal.OF_VECTOR)
+    except _GdalFout as fout:
+        _log(fout, titel)
+    if bron is None:
+        raise KopieFout(GEEN_VERBINDING)
+    return bron
+
+
+def kopieer_tabel(
+    bron: gdal.Dataset,
+    tabel: Brontabel,
+    kolommen: list[str],
+    doel: str,
+    doel_tabel: str,
+    bijwerken: bool,
+    voortgang: Callable[[float], bool],
+) -> int:
+    """Schrijft de tabel als `doel_tabel` in het GeoPackage `doel` en geeft het aantal rijen; met `bijwerken` bestaat
+    het bestand al. `voortgang(deel)` geeft `False` om te stoppen. Elke fout, ook stoppen, is een `_GdalFout`."""
+    velden = kolommen + ([tabel.geometriekolom] if tabel.geometriekolom else [])
+    herkomst = f"{_citeer(stijlen.SCHEMA)}.{_citeer(tabel.tabel)}"
+    opties = ["-f", "GPKG", "-nln", doel_tabel]
+    opties += ["-sql", " ".join(("SELECT", ", ".join(_citeer(v) for v in velden), "FROM", herkomst))]
+    if bijwerken:
+        opties.append("-update")
+
+    def meld(deel: float, _tekst: str, _data: object) -> int:
+        return 1 if voortgang(deel) else 0
+
+    with _gdal_stil():
+        bestand = gdal.VectorTranslate(doel, bron, options=opties, callback=meld)
+        if bestand is None:
+            raise _GdalFout
+        rijen = bestand.GetLayerByName(doel_tabel).GetFeatureCount()
+        bestand = None  # sluit het bestand hier, zodat een fout daarbij ook telt
+    return rijen
+
+
+def met_bron(openen: Callable[[], gdal.Dataset], doe: Callable[[gdal.Dataset], _T], titel: str = TITEL) -> _T:
+    """`doe(bron)`, waarna de verbinding in stilte sluit, ook na een fout."""
+    bron = openen()
+    try:
+        return doe(bron)
+    except Exception as fout:
+        # De traceback houdt `bron` anders open tot na het stille sluiten hieronder.
+        traceback.clear_frames(fout.__traceback__)
+        raise
+    finally:
+        try:
+            with _gdal_stil():
+                bron = None  # sluit de verbinding
+        except _GdalFout as fout:
+            _log(fout, titel)  # alles is dan al gelezen: geen reden om de kopie te laten mislukken
 
 
 class OfflineKopieTask(QgsTask):
@@ -181,92 +238,41 @@ class OfflineKopieTask(QgsTask):
     def _kopieer(self) -> tuple[Gekopieerd, ...]:
         # GDAL eerst: lukt verbinden niet, dan probeert QGIS het niet ook nog. Die zou om een login vragen en de
         # melding van de server in het logboek zetten.
-        bron = self._open_bron()
-        try:
-            return self._kopieer_alles(bron)
-        except Exception as fout:
-            # De traceback houdt `bron` anders open tot na het stille sluiten hieronder.
-            traceback.clear_frames(fout.__traceback__)
-            raise
-        finally:
-            try:
-                with _gdal_stil():
-                    bron = None  # sluit de verbinding
-            except _GdalFout as fout:
-                _log(fout)  # alles is dan al gelezen: geen reden om de kopie te laten mislukken
+        return met_bron(self._open_bron, self._kopieer_alles)
+
+    def _open_bron(self) -> gdal.Dataset:
+        return open_bron(self._login, self._service)
 
     def _kopieer_alles(self, bron: gdal.Dataset) -> tuple[Gekopieerd, ...]:
-        login = self._login
-        uri = QgsDataSourceUri()
-        uri.setConnection(
-            self._service, login.database, login.username, login.password, QgsDataSourceUri.SslMode.SslPrefer
-        )
-        bekend = _lees_tabellen(uri, login.username)
+        bekend = _lees_tabellen_met_login(self._login, self._service)
         gekopieerd, regels = [], []
         self._stop_bij_annuleren()
         voor = self._bijgewerkt()
         for index, tabel in enumerate(self._tabellen):
             self.tabel_begonnen.emit(index + 1, len(self._tabellen), tabel.tabel)
             self._stop_bij_annuleren()
-            begin = datetime.now(timezone.utc)
-            kolommen = [k for k in bekend[tabel.tabel].kolommen if not k.geometrie]
+            begin = _nu()
+            kolommen = bekend[tabel.tabel].kenmerken()
             rijen = self._kopieer_tabel(bron, tabel, [k.naam for k in kolommen], index)
             self._stop_bij_annuleren()
             na = self._bijgewerkt()
-            kopie = Gekopieerd(
-                tabel.tabel,
-                tabel.geometriekolom,
-                tabel.gpkg_tabel,
-                rijen,
-                _vroegste(voor.get(tabel.tabel), na.get(tabel.tabel)),
-                tuple(k.naam for k in kolommen if wordt_tekst(k.soort)),
-            )
+            kopie = _gekopieerd(tabel, kolommen, rijen, _vroegste(voor.get(tabel.tabel), na.get(tabel.tabel)))
             gekopieerd.append(kopie)
-            regels.append((kopie, begin.strftime("%Y-%m-%dT%H:%M:%SZ")))
+            regels.append((kopie, begin))
             voor = na
         _schrijf_motomo_kopie(self._paden.part, regels)
         self._stop_bij_annuleren()
         os.rename(self._paden.part, self._paden.gpkg)
         return tuple(gekopieerd)
 
-    def _open_bron(self) -> gdal.Dataset:
-        delen = {
-            "service": self._service,
-            "dbname": self._login.database,
-            "user": self._login.username,
-            "password": self._login.password,
-        }
-        tekst = " ".join(f"{sleutel}={_libpq(waarde)}" for sleutel, waarde in delen.items())
-        bron = None
-        try:
-            with _gdal_stil():
-                bron = gdal.OpenEx(f"PG:{tekst}", gdal.OF_VECTOR)
-        except _GdalFout as fout:
-            _log(fout)
-        if bron is None:
-            raise KopieFout(GEEN_VERBINDING)
-        return bron
-
     def _kopieer_tabel(self, bron: gdal.Dataset, tabel: Brontabel, kolommen: list[str], index: int) -> int:
         """Schrijft de tabel in het GeoPackage in aanbouw en geeft het aantal rijen."""
-        velden = kolommen + ([tabel.geometriekolom] if tabel.geometriekolom else [])
-        herkomst = f"{_citeer(stijlen.SCHEMA)}.{_citeer(tabel.tabel)}"
-        opties = ["-f", "GPKG", "-nln", tabel.gpkg_tabel]
-        opties += ["-sql", " ".join(("SELECT", ", ".join(_citeer(v) for v in velden), "FROM", herkomst))]
-        if index:
-            opties.append("-update")
 
-        def voortgang(deel: float, _tekst: str, _data: object) -> int:
+        def voortgang(deel: float) -> bool:
             self.setProgress(100 * (index + deel) / len(self._tabellen))
-            return 0 if self.isCanceled() else 1
+            return not self.isCanceled()
 
-        with _gdal_stil():
-            doel = gdal.VectorTranslate(self._paden.part, bron, options=opties, callback=voortgang)
-            if doel is None:
-                raise _GdalFout
-            rijen = doel.GetLayerByName(tabel.gpkg_tabel).GetFeatureCount()
-            doel = None  # sluit het bestand hier, zodat een fout daarbij ook telt
-        return rijen
+        return kopieer_tabel(bron, tabel, kolommen, self._paden.part, tabel.gpkg_tabel, index > 0, voortgang)
 
     def _stop_bij_annuleren(self) -> None:
         if self.isCanceled():
@@ -371,16 +377,47 @@ def _lees_tabellen(uri: QgsDataSourceUri, gebruiker: str) -> dict[str, _Tabel]:
     return {tabel: _Tabel(tuple(k), rechten[tabel]) for tabel, k in kolommen.items()}
 
 
+def _lees_tabellen_met_login(login: DbLogin, service: str) -> dict[str, _Tabel]:
+    """Als `_lees_tabellen`, met de gebruikersnaam en het wachtwoord in de verbinding zelf."""
+    uri = QgsDataSourceUri()
+    uri.setConnection(service, login.database, login.username, login.password, QgsDataSourceUri.SslMode.SslPrefer)
+    return _lees_tabellen(uri, login.username)
+
+
+def _niet_te_kopieren(bekend: Mapping[str, _Tabel], bron: Brontabel) -> str | None:
+    """De reden waarom `bron` niet te kopiëren is; None als het kan."""
+    tabel = bekend.get(bron.tabel)
+    if tabel is None:
+        return REDEN_BESTAAT_NIET
+    if not tabel.leesbaar:
+        return REDEN_GEEN_LEESRECHT
+    if bron.geometriekolom and not _heeft_geometrie(tabel, bron.geometriekolom):
+        return REDEN_BESTAAT_NIET
+    return None
+
+
 def _heeft_geometrie(tabel: _Tabel, kolom: str) -> bool:
     return any(k.geometrie and k.naam == kolom for k in tabel.kolommen)
 
 
-def _vroegste(voor: str | None, na: str | None) -> str | None:
+def _gekopieerd(
+    tabel: Brontabel, kolommen: Sequence[_Kolom], rijen: int, bron_bijgewerkt: str | None
+) -> Gekopieerd:
+    tekst = tuple(k.naam for k in kolommen if wordt_tekst(k.soort))
+    return Gekopieerd(tabel.tabel, tabel.geometriekolom, tabel.gpkg_tabel, rijen, bron_bijgewerkt, tekst)
+
+
+def _nu() -> str:
+    """Het moment voor `gekopieerd_op`."""
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _vroegste(voor: str | None, na: str | None, titel: str = TITEL) -> str | None:
     """Als `vroegste`; een tijdstip dat niet te lezen is telt als onbekend en breekt de kopie niet af."""
     try:
         return vroegste(voor, na)
     except (TypeError, ValueError) as fout:
-        _log(fout)
+        _log(fout, titel)
         return None
 
 
@@ -394,5 +431,5 @@ def _libpq(waarde: str) -> str:
     return "'" + waarde.replace("\\", "\\\\").replace("'", "\\'") + "'"
 
 
-def _log(fout: BaseException) -> None:
-    QgsMessageLog.logMessage(f"{TITEL}: {type(fout).__name__}", "motomo", Qgis.MessageLevel.Warning)
+def _log(fout: BaseException, titel: str = TITEL) -> None:
+    QgsMessageLog.logMessage(f"{titel}: {type(fout).__name__}", "motomo", Qgis.MessageLevel.Warning)

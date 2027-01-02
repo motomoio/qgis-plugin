@@ -2,6 +2,33 @@
 
 Het formaat volgt [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/); versies volgen [SemVer](https://semver.org/lang/nl/).
 
+## 0.3.2
+
+- Nieuwe knop "Ververs verouderde lagen" bij een offline map in Mijn projecten: haalt de stand van nu op voor de lagen
+  die "verouderd" tonen. Je hebt er een sessie en verbinding voor nodig. Met de rechtermuisknop op een laag ververs je
+  alleen die laag ("Ververs deze laag"). Dat kan ook als hij niet verouderd is. De knop neemt alleen lagen die
+  "verouderd" tonen; een laag die "onbekend" of "momentopname van …" toont, ververs je per laag met de rechtermuisknop.
+- De stijl, het filter en de plek van een laag in je project blijven zoals ze zijn. Lagen die dezelfde tabel tonen,
+  worden samen ververst.
+- Bij een fout of na annuleren houdt een laag die nog niet klaar was zijn oude inhoud en datum. Afbreken gaat per tabel:
+  wat al ververst was, blijft ververst.
+- Sluit je het paneel van motomo, log je uit of open je een ander QGIS-project, dan stopt het verversen; wat al ververst
+  was, blijft ververst.
+- Is een laag in bewerking, dan wordt zijn tabel overgeslagen, ook voor de andere lagen op die tabel. Dat geldt ook als je
+  de laag in bewerking zet terwijl het verversen loopt en zijn tabel nog niet ververst is. Sla eerst op of draai je
+  wijzigingen terug.
+- Werkt het filter van een laag niet meer op de nieuwe inhoud, bijvoorbeeld omdat een kolom weg is, dan wordt die tabel
+  niet ververst: alle lagen erop houden hun oude inhoud, ook een laag zonder filter. Dat geldt ook als het filter op een
+  laag staat die je zelf hebt toegevoegd. De slotmelding noemt welke laag het is.
+- Blijkt bij het verversen dat een tabel er in de database niet meer is of dat je hem niet meer mag lezen, dan wordt die
+  tabel niet ververst; de slotmelding noemt de reden. Een laag die al "bron niet meer beschikbaar" toont, kun je niet
+  verversen.
+- Lagen die niet meer zo in het motomo-project staan, worden niet ververst; ze tonen wel nieuwe inhoud als een andere
+  laag dezelfde tabel ververst. De slotmelding noemt ze. De knop noemt ook lagen uit het motomo-project die niet in je
+  kopie zitten; maak een nieuwe offline map om die mee te nemen.
+- Het GeoPackage wordt door verversen niet kleiner, en groeit tijdens het verversen. Wil je een klein bestand, maak dan
+  een nieuwe offline map.
+
 ## 0.3.1
 
 - Nieuwe knop "Maak offline map…" in Mijn projecten: maakt een map met een kopie van het geopende QGIS-project en een

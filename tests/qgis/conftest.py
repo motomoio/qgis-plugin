@@ -69,6 +69,28 @@ def lagen_zonder_database(request):
     stijlopslag.maak_standaard, stijlopslag.geen_standaard = maak_standaard, geen_standaard
 
 
+@pytest.fixture(autouse=True)
+def verbindingen_dicht(request):
+    """Sluit na elke test met de database wat de logins van de leden nog open hebben. De verbindingspool van QGIS houdt
+    een ongebruikte verbinding 60 seconden vast, per verbindingstekst, en die is hier per test anders (een eigen
+    `authcfg`); legen kan niet vanuit Python. Op een snelle machine liepen zo meer dan 97 verbindingen op, en dan
+    weigert PostgreSQL de volgende. Opgezet vóór de fixtures van een testmodule, dus dit loopt nadat die hun lagen
+    weghaalden."""
+    yield
+    host, beheer = os.environ.get("MOTOMO_TEST_PG"), os.environ.get("MOTOMO_TEST_PG_BEHEER")
+    if not (host and beheer and request.node.get_closest_marker("echte_lagen")):
+        return
+    import psycopg2
+
+    c = psycopg2.connect(host=host, dbname="klant", user="postgres", password=beheer, sslmode="require")
+    c.autocommit = True
+    c.cursor().execute(
+        "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity "
+        "WHERE backend_type = 'client backend' AND usename <> 'postgres'"
+    )
+    c.close()
+
+
 class Spion(QgsCredentials):
     """Elk venster "Enter Credentials" komt hier binnen in plaats van op het scherm; het antwoord is annuleren."""
 
