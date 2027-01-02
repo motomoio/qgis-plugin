@@ -1022,7 +1022,7 @@ zonder de plugin gaf het in 50.000 rondes per versie niet.
 **Opgelost in 0.3.3 (motomoio/core#4910).** `tryTake` loopt alleen op de hoofdthread, en een taak die een draad al
 heeft opgepakt staat niet meer in de rij. `voeg_toe` in `motomo/ui/taken.py` geeft de taak daarom aan de
 taakbeheerder en blijft op de hoofdthread, zonder events te verwerken, tot de taak niet meer `Queued` is (hooguit
-0,05 s; gewoonlijk minder dan een milliseconde). Daarmee: 424 runs van hetzelfde testbestand in `qgis/qgis:4.4.0`,
+0,05 s; gemeten over 1.000 taken per versie in docker: mediaan 0,5 ms, langste 7 ms). Daarmee: 424 runs van hetzelfde testbestand in `qgis/qgis:4.4.0`,
 geen enkele taak bleef hangen. Is er geen draad vrij, dan blijft de taak in de rij en kan het nog steeds; dat is niet
 gemeten.
 
